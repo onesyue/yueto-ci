@@ -481,7 +481,8 @@ class ReleasePrTest(unittest.TestCase):
                 sys.modules.pop("release_yaml", None)
             self.assertTrue(url.endswith("/42"))
             closed = [item[3] for item in calls if item[1:3] == ["pr", "close"]]
-            self.assertEqual(closed, ["7", "8"])
+            # 2026-11-29: an older revision's open PR (#9) is superseded too.
+            self.assertEqual(closed, ["7", "8", "9"])
             for item in calls:
                 if item[1:3] == ["pr", "close"]:
                     self.assertNotIn("--delete-branch", item)
@@ -563,3 +564,51 @@ class ReleasePrTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SupersedeOlderRevisionsTest(unittest.TestCase):
+    """2026-11-29: every promote closes all other open release PRs of its service."""
+
+    REV = "a" * 40
+
+    def _run_supersede(self, heads):
+        payload = json.dumps([
+            {"number": n, "url": f"https://github.com/onesyue/yueto/pull/{n}", "headRefName": h}
+            for n, h in heads
+        ])
+        calls = []
+
+        def fake_run(args, *, check=True, capture=False, text=False):
+            calls.append(list(args))
+            return subprocess.CompletedProcess(args, 0, stdout=payload if "list" in args else "", stderr="")
+
+        original = release_pr._run
+        release_pr._run = fake_run
+        try:
+            keep = release_pr.release_branch("yue-bot", self.REV, "46241079979", "1")
+            release_pr._supersede_stale_prs("yue-bot", self.REV, keep, "46241079979")
+        finally:
+            release_pr._run = original
+        return [c[3] for c in calls if c[:3] == ["gh", "pr", "close"]], keep
+
+    def test_older_revisions_and_other_runs_are_closed(self):
+        keep = f"release/yue-bot-{'a' * 12}-r46241079979-1"
+        closed, kept = self._run_supersede([
+            (501, f"release/yue-bot-{'b' * 12}-r46229571668-1"),   # older revision
+            (459, f"release/yue-bot-{'c' * 12}"),                  # older, pre-run-id name
+            (510, f"release/yue-bot-{'a' * 12}-r46200000000-1"),   # same revision, other run
+            (511, keep),                                            # this run
+        ])
+        self.assertEqual(kept, keep)
+        self.assertEqual(sorted(closed), ["459", "501", "510"])
+
+    def test_other_services_and_non_release_branches_stay_open(self):
+        closed, _ = self._run_supersede([
+            (471, f"release/yueboard-{'d' * 12}-r46160949479-1"),
+            (480, f"release/yueops-web-{'e' * 12}-r46189998963-1"),
+            (481, f"release/checkin-api-{'e' * 12}-r46189998963-1"),
+            (479, "chore/infra-hosts-option-a-20261129"),
+            (509, "release/yuelink-1.3.206-ledger-20261129"),
+            (512, f"release/yue-bot-x-{'f' * 12}"),
+        ])
+        self.assertEqual(closed, [])
