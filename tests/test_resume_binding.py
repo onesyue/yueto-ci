@@ -406,3 +406,31 @@ class AttestationDiagnosticTest(unittest.TestCase):
         with patch.object(B.subprocess, "run", side_effect=error), \
              self.assertRaisesRegex(ValueError, "checkin-api: Error: verification failed no matching attestations"):
             B.GitHub.provenance(object.__new__(B.GitHub), candidate)
+
+
+class ArtifactSizeTest(unittest.TestCase):
+    def _archive(self, payload: dict) -> tuple[bytes, dict]:
+        output = io.BytesIO()
+        with zipfile.ZipFile(output, 'w', zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr('evidence.json', json.dumps(payload))
+        raw = output.getvalue()
+        item = {'id': 7, 'name': 'e', 'expired': False, 'digest': 'sha256:' + B.sha(raw),
+                'workflow_run': {'id': 5, 'head_sha': 'p'}}
+        return raw, item
+
+    def test_large_uncompressed_validation_evidence_is_accepted(self) -> None:
+        # 2026-11-30: the real verdict was 12.5 MB uncompressed, 1.3 MB zipped.
+        payload = {'ordinary': [f'test_id_{i:06d}' for i in range(400000)]}
+        raw, item = self._archive(payload)
+        self.assertGreater(len(json.dumps(payload)), 2 * 1024 * 1024)
+        api = type('Api', (), {'raw': lambda self, path: raw})()
+        values, authority = B.artifact(api, [item], 'e', '5', 'p', {'evidence.json'})
+        self.assertEqual(len(values['evidence.json']['ordinary']), 400000)
+        self.assertEqual(authority['sha256'], item['digest'])
+
+    def test_file_over_the_cap_is_still_refused(self) -> None:
+        raw, item = self._archive({'x': 1})
+        api = type('Api', (), {'raw': lambda self, path: raw})()
+        with patch.object(B, 'ARTIFACT_FILE_MAX_BYTES', 4), \
+             self.assertRaisesRegex(ValueError, 'unexpected artifact archive contents'):
+            B.artifact(api, [item], 'e', '5', 'p', {'evidence.json'})

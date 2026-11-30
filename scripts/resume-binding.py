@@ -164,6 +164,14 @@ def successful_job(jobs, name):
     return matches[0]
 
 
+# The compressed archive stays capped at 4 MiB and its sha256 is pinned to the Actions
+# artifact digest. The uncompressed cap tracks the suite: the validation verdict's
+# per-test records were 12.5 MB (1.3 MB compressed) on 2026-11-30, so the old 2 MiB
+# per-file cap refused every resume at 'unexpected artifact archive contents'.
+ARTIFACT_ARCHIVE_MAX_BYTES = 4 * 1024 * 1024
+ARTIFACT_FILE_MAX_BYTES = 64 * 1024 * 1024
+
+
 def artifact(api, artifacts, name, run_id, policy, filenames):
     matches = [item for item in artifacts if item.get("name") == name]
     require(len(matches) == 1, "missing or duplicate exact artifact")
@@ -173,11 +181,11 @@ def artifact(api, artifacts, name, run_id, policy, filenames):
             and item["workflow_run"].get("head_sha") == policy
             and DIGEST.fullmatch(item.get("digest", "")), "artifact authority is missing or differs")
     raw = api.raw(f"actions/artifacts/{item['id']}/zip")
-    require(len(raw) <= 4 * 1024 * 1024 and "sha256:" + sha(raw) == item["digest"], "artifact archive digest differs")
+    require(len(raw) <= ARTIFACT_ARCHIVE_MAX_BYTES and "sha256:" + sha(raw) == item["digest"], "artifact archive digest differs")
     with zipfile.ZipFile(io.BytesIO(raw)) as archive:
         records = archive.infolist()
         require(len(records) == len(filenames) and {r.filename for r in records} == set(filenames)
-                and all(r.file_size <= 2 * 1024 * 1024 for r in records), "unexpected artifact archive contents")
+                and all(r.file_size <= ARTIFACT_FILE_MAX_BYTES for r in records), "unexpected artifact archive contents")
         values = {name: json.loads(archive.read(name)) for name in filenames}
     return values, {"id": item["id"], "name": name, "sha256": item["digest"]}
 
