@@ -342,7 +342,7 @@ else:
         self.assertIn('map(.ref = $source)', prepare['run'])
         login = next(s for s in jobs['plan']['steps'] if s.get('name') == 'Authenticate read-only original OCI proof retrieval')
         self.assertEqual(login['if'], "steps.plan.outputs.resume == 'true'")
-        self.assertEqual(login['with']['password'], '${{ github.token }}')
+        self.assertEqual(login['with']['password'], '${{ secrets.YUETO_CI_PAT }}')
         self.assertEqual(jobs['plan']['permissions']['packages'], 'read')
 
     @unittest.skipUnless(os.name == 'posix' and os.uname().sysname == 'Linux', 'actual native protocol join requires Linux')
