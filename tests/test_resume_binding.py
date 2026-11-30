@@ -397,3 +397,12 @@ else:
         next(j for j in jobs if j['name'] == 'validate-yueops-native')['conclusion'] = 'skipped'
         with self.assertRaisesRegex(ValueError, 'did not succeed'):
             B.verify_publication(self.args, self.api)
+
+
+class AttestationDiagnosticTest(unittest.TestCase):
+    def test_gh_failure_names_the_service_and_stderr(self) -> None:
+        error = subprocess.CalledProcessError(1, ["gh"], output="", stderr="Error: verification failed\n  no matching attestations")
+        candidate = {"service": "checkin-api", "image": "ghcr.io/onesyue/checkin-api", "digest": "sha256:" + "a" * 64}
+        with patch.object(B.subprocess, "run", side_effect=error), \
+             self.assertRaisesRegex(ValueError, "checkin-api: Error: verification failed no matching attestations"):
+            B.GitHub.provenance(object.__new__(B.GitHub), candidate)

@@ -107,12 +107,21 @@ class GitHub:
         return raw
 
     def provenance(self, candidate):
-        result = subprocess.run([
-            "gh", "attestation", "verify", f"oci://{candidate['image']}@{candidate['digest']}",
-            "--repo", REPOSITORY, "--bundle-from-oci", "--signer-workflow", "github.com/onesyue/yueto-ci/.github/workflows/build.yml",
-            "--cert-oidc-issuer", ACTIONS_OIDC_ISSUER,
-            "--predicate-type", SLSA_PROVENANCE_PREDICATE, "--format", "json",
-        ], check=True, capture_output=True, text=True, timeout=GH_ATTESTATION_TIMEOUT_SECONDS)
+        try:
+            result = subprocess.run([
+                "gh", "attestation", "verify", f"oci://{candidate['image']}@{candidate['digest']}",
+                "--repo", REPOSITORY, "--bundle-from-oci", "--signer-workflow", "github.com/onesyue/yueto-ci/.github/workflows/build.yml",
+                "--cert-oidc-issuer", ACTIONS_OIDC_ISSUER,
+                "--predicate-type", SLSA_PROVENANCE_PREDICATE, "--format", "json",
+            ], check=True, capture_output=True, text=True, timeout=GH_ATTESTATION_TIMEOUT_SECONDS)
+        except subprocess.CalledProcessError as error:
+            # CalledProcessError's text omits stderr, so a refused resume named no cause
+            # (run 46351642065, 2026-11-30). Name the service and the last stderr lines;
+            # gh prints no credentials.
+            detail = " ".join((error.stderr or "").split())[-400:]
+            raise ValueError(
+                f"gh attestation verify exited {error.returncode} for {candidate.get('service', '?')}: "
+                f"{detail or 'no stderr'}") from error
         verify_provenance(json.loads(result.stdout), candidate)
 
 
