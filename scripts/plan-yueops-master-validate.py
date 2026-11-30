@@ -127,7 +127,8 @@ def plan(*, token: str, ref: str, source_token: str | None = None, versions_for=
         raise PlanError("GH_SOURCE_TOKEN is required to resolve yueops master")
     if versions_for is None:
         rescan = load_sibling("plan-rescan-targets.py")
-        versions_for = rescan.fetch_versions
+        def versions_for(service: str) -> list[dict]:
+            return rescan.fetch_versions(service, satisfied=rescan.has_promoted_marker)
     source = resolve_source_sha(commit_token, ref=ref)
     try:
         versions = versions_for(PROMOTED_SERVICE)

@@ -58,7 +58,7 @@ class Response(io.BytesIO):
 
 
 class RescanPaginationTest(unittest.TestCase):
-    def fetch(self, replies: list, *, limit: int | None = None):
+    def fetch(self, replies: list, *, limit: int | None = None, satisfied=None):
         calls = []
 
         def request(req, timeout):
@@ -74,10 +74,10 @@ class RescanPaginationTest(unittest.TestCase):
         with patch.dict(os.environ, {"GH_API_TOKEN": "test-read-only"}), \
              patch.object(PLANNER.urllib.request, "urlopen", side_effect=request):
             if limit is None:
-                result = PLANNER.fetch_versions("yue-node")
+                result = PLANNER.fetch_versions("yue-node", satisfied=satisfied)
             else:
                 with patch.object(PLANNER, "MAX_VERSION_PAGES", limit):
-                    result = PLANNER.fetch_versions("yue-node")
+                    result = PLANNER.fetch_versions("yue-node", satisfied=satisfied)
         return result, calls
 
     def test_real_page_two_promoted_digest_is_not_omitted(self) -> None:
@@ -130,6 +130,53 @@ class RescanPaginationTest(unittest.TestCase):
                             for url in calls))
         self.assertTrue(all(urlsplit(url).netloc == "api.github.com" for url in calls))
         self.assertTrue(all(parse_qs(urlsplit(url).query)["per_page"] == ["100"] for url in calls))
+
+    # yueops-web had far more than 100 pages of untagged versions (2026-11-30),
+    # so full enumeration hit the page limit and every official and ship plan
+    # job failed. The planners need only the newest promotions.
+    def _huge_catalog(self, newest: list[dict], pages: int = 3000):
+        """Replies for a catalog whose targets sit on page one; any read past
+        the early-stop margin raises IndexError (the test fails)."""
+        link = (f'<https://api.github.com/user/47652916/packages/container/yue-node/versions?per_page=100&page=2>;'
+                f' rel="next", <https://api.github.com/user/47652916/packages/container/yue-node/versions'
+                f'?per_page=100&page={pages}>; rel="last"')
+        replies = [([*newest, *filler(1, 100 - len(newest))], link)]
+        for page in range(2, 2 + PLANNER.EARLY_STOP_MARGIN_PAGES):
+            nxt = (f'<https://api.github.com/user/47652916/packages/container/yue-node/versions'
+                   f'?per_page=100&page={page + 1}>; rel="next", <https://api.github.com/user/47652916/'
+                   f'packages/container/yue-node/versions?per_page=100&page={pages}>; rel="last"')
+            replies.append((filler(page * 1000, 100), nxt))
+        return replies
+
+    def test_rescan_stops_after_the_target_set_plus_margin_on_a_huge_catalog(self) -> None:
+        replies = self._huge_catalog([promotion(0), promotion(1), promotion(2)])
+        versions, calls = self.fetch(replies, limit=100, satisfied=PLANNER.has_rescan_targets)
+        self.assertEqual(len(calls), 1 + PLANNER.EARLY_STOP_MARGIN_PAGES)
+        selected = PLANNER.select_digests("yue-node", versions)
+        self.assertEqual([role for _, role in selected], ["latest", "promoted-1", "promoted-2"])
+
+    def test_baseline_lookup_needs_one_promotion_marker_not_the_catalog(self) -> None:
+        replies = self._huge_catalog([promotion(1)])
+        versions, calls = self.fetch(replies, limit=100, satisfied=PLANNER.has_promoted_marker)
+        self.assertEqual(len(calls), 1 + PLANNER.EARLY_STOP_MARGIN_PAGES)
+        self.assertTrue(PLANNER.has_promoted_marker(versions))
+
+    def test_early_stop_still_fails_closed_when_the_targets_are_not_found_within_the_cap(self) -> None:
+        with self.assertRaisesRegex(PLANNER.PlanError, "page limit"):
+            self.fetch([(filler(1), next_link(2)), (filler(101), next_link(3))], limit=2,
+                       satisfied=PLANNER.has_rescan_targets)
+
+    def test_early_stop_needs_latest_and_three_promotions(self) -> None:
+        self.assertFalse(PLANNER.has_rescan_targets([promotion(1), promotion(2), *filler(1, 5)]))
+        self.assertFalse(PLANNER.has_rescan_targets([promotion(0), promotion(1)]))
+        self.assertTrue(PLANNER.has_rescan_targets([promotion(0), promotion(1), promotion(2)]))
+
+    def test_target_set_found_at_the_cap_is_returned_without_the_margin(self) -> None:
+        versions, calls = self.fetch(
+            [([promotion(0), promotion(1), promotion(2)], next_link(2)), (filler(1), next_link(3))],
+            limit=2, satisfied=PLANNER.has_rescan_targets)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(len(versions), 103)
 
     def test_terminal_page_below_bound_returns_complete_inventory(self) -> None:
         versions, _ = self.fetch([(filler(1), next_link(2)), ([promotion(0)], "")], limit=2)

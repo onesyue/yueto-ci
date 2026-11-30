@@ -115,7 +115,47 @@ def read_version_page(service: str, page: int, token: str) -> tuple[object, str]
         ) from exc
 
 
-def fetch_versions(service: str) -> list[dict]:
+# GitHub lists package versions newest first, and both planners only need the
+# newest few promotion markers (and ``:latest``). Once those are in hand, read
+# this many further pages as a margin against a re-tagged older version whose
+# ``updated_at`` outranks its list position, then stop. A catalog of ten
+# thousand untagged versions (yueops-web, 2026-11-30) must not decide whether
+# CI can plan.
+EARLY_STOP_MARGIN_PAGES = 3
+
+
+def _promoted_digests(versions: list[dict]) -> set[str]:
+    found: set[str] = set()
+    for version in versions:
+        tags = (((version.get("metadata") or {}).get("container") or {}).get("tags")) or []
+        if isinstance(tags, list) and any(
+                isinstance(tag, str) and tag.startswith("promoted-") for tag in tags):
+            found.add(str(version.get("name")))
+    return found
+
+
+def has_promoted_marker(versions: list[dict]) -> bool:
+    """Enough for the migration-baseline lookup: one promotion marker."""
+    return bool(_promoted_digests(versions))
+
+
+def has_rescan_targets(versions: list[dict]) -> bool:
+    """Enough for the rescan plan: ``:latest`` plus ``PROMOTED_DEPTH`` promotions."""
+    has_latest = any(
+        "latest" in ((((version.get("metadata") or {}).get("container") or {}).get("tags")) or [])
+        for version in versions)
+    return has_latest and len(_promoted_digests(versions)) >= PROMOTED_DEPTH
+
+
+def fetch_versions(service: str, *, satisfied=None) -> list[dict]:
+    """Read the package's versions, newest first.
+
+    Without ``satisfied`` the whole catalog is enumerated and any gap fails
+    closed. With it, enumeration is sequential and ends ``EARLY_STOP_MARGIN_PAGES``
+    pages after ``satisfied(versions)`` first holds. ``MAX_VERSION_PAGES``
+    stays as the safety net: a target set that is not found within it still
+    fails closed.
+    """
     token = os.environ.get("GH_API_TOKEN", "")
     if not token:
         raise PlanError("GH_API_TOKEN is required to enumerate promoted digests")
@@ -155,11 +195,17 @@ def fetch_versions(service: str) -> list[dict]:
             pending[page_number] = pool.submit(read_version_page, service, page_number, token)
 
         schedule(1)
+        satisfied_at: int | None = None
         for page in range(1, MAX_VERSION_PAGES + 1):
             payload, link = pending.pop(page).result()
             complete, relations = consume(page, payload, link)
             if complete:
                 return versions
+            if satisfied is not None:
+                if satisfied_at is None and satisfied(versions):
+                    satisfied_at = page
+                if satisfied_at is not None and page >= satisfied_at + EARLY_STOP_MARGIN_PAGES:
+                    return versions
             nxt = page + 1
             if nxt > MAX_VERSION_PAGES:
                 break
@@ -167,10 +213,14 @@ def fetch_versions(service: str) -> list[dict]:
             # those together. Without it, request only the next page so a
             # finite catalog is not probed past its end.
             schedule(nxt)
+            if satisfied is not None:
+                continue  # sequential: never prefetch pages the target set may not need
             last = relations.get("last")
             if last is not None and last > nxt:
                 for extra in range(nxt + 1, min(last, MAX_VERSION_PAGES) + 1):
                     schedule(extra)
+    if satisfied_at is not None:
+        return versions  # target set found; only the margin was cut short by the cap
     raise PlanError(f"{service}: package versions page limit reached before complete enumeration")
 
 
@@ -258,7 +308,8 @@ def main() -> int:
         def versions_for(name: str) -> list[dict]:
             return json.loads((args.versions_dir / f"{name}.json").read_text(encoding="utf-8"))
     else:
-        versions_for = fetch_versions
+        def versions_for(name: str) -> list[dict]:
+            return fetch_versions(name, satisfied=has_rescan_targets)
     try:
         matrix = plan(services, versions_for)
     except (PlanError, OSError, ValueError, KeyError) as exc:
