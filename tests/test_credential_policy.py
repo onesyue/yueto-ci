@@ -81,11 +81,11 @@ class CredentialSwitchPolicyTest(unittest.TestCase):
     def test_registry_calls_use_the_job_github_token(self) -> None:
         workflows = _workflows()
         build = workflows["build.yml"]
-        # Toolchain image and own-package logins keep the job token; service
-        # packages owned by other repositories are covered by
-        # test_service_package_access_falls_back_to_the_source_pat.
+        # The toolchain image login keeps the job token; service packages owned by
+        # other repositories (including the resume readback of the original images)
+        # are covered by test_service_package_access_falls_back_to_the_source_pat.
         self.assertIn("username: ${{ github.actor }}", build)
-        self.assertIn("password: ${{ github.token }}", build)
+        self.assertIn("password: ${{ secrets.GITHUB_TOKEN }}", build)
         rescan = workflows["image-rescan.yml"]
         self.assertIn("GH_API_TOKEN: ${{ secrets.YUETO_CI_PAT }}", rescan)
         self.assertIn("username: onesyue", rescan)
@@ -112,8 +112,8 @@ class CredentialSwitchPolicyTest(unittest.TestCase):
         plan = plan[: plan.index("        run: |")]
         self.assertIn("GHCR_USER: " + gated_user, plan)
         self.assertIn("GHCR_PASSWORD: " + gated_pass, plan)
-        self.assertEqual(build.count("username: " + gated_user), 3)
-        self.assertEqual(build.count("password: " + gated_pass), 3)
+        self.assertEqual(build.count("username: " + gated_user), 4)
+        self.assertEqual(build.count("password: " + gated_pass), 4)
         self.assertEqual(build.count("GHCR_PASSWORD: " + gated_pass), 2)
 
     def test_ghcr_consumers_declare_the_package_scope_they_need(self) -> None:
