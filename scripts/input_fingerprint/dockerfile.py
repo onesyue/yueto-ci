@@ -12,6 +12,7 @@ class DockerfileFacts:
     def __init__(self) -> None:
         self.sources: list[str] = []          # context-relative COPY/ADD/bind sources
         self.external_images: list[str] = []
+        self.build_args: list = []            # [name, static default or None]
         self.syntax = ""
         self.caveats: list[str] = []
         self.problems: list[str] = []         # any entry => unknown
@@ -107,6 +108,21 @@ def parse_dockerfile(text: str) -> DockerfileFacts:
                 facts.problems.append(f"FROM image not digest-pinned: {image}")
             else:
                 facts.external_images.append(image)
+        elif instr == "ARG":
+            tokens = rest.split()
+            if not tokens:
+                facts.problems.append("ARG without a name")
+                continue
+            for token in tokens:
+                name, sep, default = token.partition("=")
+                name = name.strip()
+                if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+                    facts.problems.append(f"ARG name is not a token: {name}")
+                    continue
+                if sep and "$" in default:
+                    facts.problems.append(f"ARG {name} default uses a variable")
+                    continue
+                facts.build_args.append([name, default if sep else None])
         elif instr in ("COPY", "ADD"):
             args = _split_args(rest)
             flags = [a for a in args if a.startswith("--")]

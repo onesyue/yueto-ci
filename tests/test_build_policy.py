@@ -2738,7 +2738,12 @@ class BuildPolicyTest(unittest.TestCase):
         )[0]
         self.assertIn("secrets.YUETO_CI_PAT", release_job)
         self.assertIn("repository: onesyue/yueto", release_job)
-        self.assertNotIn("needs.publish.result", release_job)
+        self.assertIn("inputs.open_release_pr", release_job)
+        self.assertIn("needs.publish.result == 'success'", release_job)
+        self.assertRegex(
+            self.workflow,
+            r"(?m)^      open_release_pr:\n(?:        .+\n)+?        default: false$",
+        )
         self.assertIn("release.yaml", self.readme)
         self.assertIn("scripts/ship.sh", self.readme)
 

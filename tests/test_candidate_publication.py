@@ -158,7 +158,7 @@ class PublicationWiringTest(unittest.TestCase):
         self.assertNotIn('promotion_tag_args=', build)
         self.assertLess(build.index("Generate signed GitHub build provenance"),
                         build.index("Record verified candidate digest"))
-        self.assertIn("CANDIDATE_DIGEST: ${{ steps.build.outputs.digest }}", build)
+        self.assertIn("CANDIDATE_DIGEST: ${{ steps.image_digest.outputs.digest }}", build)
         for job in (build, publish):
             self.assertIn("CANDIDATE_SOURCE_SHA: ${{ matrix.ref }}", job)
             self.assertIn('[ "$(git rev-parse HEAD)" = "$CANDIDATE_SOURCE_SHA" ]', job)
@@ -196,7 +196,7 @@ class PublicationWiringTest(unittest.TestCase):
             ("    needs: [build, plan, validate, validation-evidence, ops-service-selection]\n", "    needs: [build, plan, validate]\n"),
             ("    needs: [build, plan, validate, validation-evidence, ops-service-selection]\n", "    needs: [plan, validate, validation-evidence]\n"),
             ("candidate-receipt.py read", "candidate-receipt.py write"),
-            ("CANDIDATE_DIGEST: ${{ steps.build.outputs.digest }}", "CANDIDATE_DIGEST: latest"),
+            ("CANDIDATE_DIGEST: ${{ steps.image_digest.outputs.digest }}", "CANDIDATE_DIGEST: latest"),
             ("digest-mismatch: error", "digest-mismatch: warn"),
             ("bash scripts/freeze-build-plan.sh", "cat"),
             ("candidate-artifact.py select", "echo skipped"),

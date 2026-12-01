@@ -165,11 +165,38 @@ class DispatchGuard(unittest.TestCase):
         self.assertIsNone(REMOTE.admit([p(1, 'yueboard', 'd' * 40)], 'yueops', self.SOURCE, self.POLICY))
         self.assertIsNone(REMOTE.admit([p(1, 'yueops', 'd' * 40, status='completed')], 'yueops',
                                        self.SOURCE, self.POLICY))
+        green = p(6, 'yueops', self.SOURCE, status='completed') | {'conclusion': 'success'}
+        self.assertEqual(REMOTE.admit([green], 'yueops', self.SOURCE, self.POLICY)['databaseId'], 6)
         self.assertEqual(REMOTE.admit([p(7, 'yueops', self.SOURCE)], 'yueops', self.SOURCE, self.POLICY)['databaseId'], 7)
         with self.assertRaisesRegex(ValueError, 'already has a pending official run 8; wait for it, not dispatched'):
             REMOTE.admit([p(8, 'yueops', 'd' * 40)], 'yueops', self.SOURCE, self.POLICY)
         with self.assertRaisesRegex(ValueError, 'another policy revision'):
             REMOTE.admit([p(9, 'yueops', self.SOURCE, policy='b' * 40)], 'yueops', self.SOURCE, self.POLICY)
+
+    def test_completed_green_run_short_circuits_without_dispatch(self):
+        green = self.pending(11, 'yueops', self.SOURCE, status='completed') | {'conclusion': 'success'}
+        calls = []
+
+        def gh(*args):
+            calls.append(args)
+            if args[0] == 'api':
+                return self.POLICY
+            raise AssertionError(f'unexpected gh call: {args}')
+
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(REMOTE, 'gh', side_effect=gh), \
+                patch.object(REMOTE, 'pending_dispatches', return_value=[]), \
+                patch.object(REMOTE, 'runs', return_value=[green]), \
+                patch.object(REMOTE.subprocess, 'run') as watch:
+            self.assertEqual(
+                REMOTE.dispatch('branch', self.POLICY, self.SOURCE, 'e' * 40, Path(directory), board='b' * 40),
+                0,
+            )
+            watch.assert_not_called()
+            receipt = json.loads((Path(directory) / 'dispatch.json').read_text())
+            self.assertEqual((receipt['reused'], receipt['run_id'], receipt['short_circuited']), (True, '11', True))
+            self.assertEqual(json.loads((Path(directory) / 'result.json').read_text()), green)
+        self.assertFalse(any(args[:2] == ('workflow', 'run') for args in calls))
 
     def test_pending_same_request_is_reused_without_dispatch(self):
         row = self.pending(5, 'yueboard', self.SOURCE)

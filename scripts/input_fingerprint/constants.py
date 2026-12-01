@@ -15,6 +15,8 @@ ROOT = Path(__file__).resolve().parents[2]
 FEEDBACK_SCHEMA = "yue-affected-feedback/1"
 FULL_GATES = ["validate", "validation-evidence"]
 BUILD_JOB = re.compile(r"(?ms)^  build:[ \t]*\n.*?(?=^  [A-Za-z0-9_-]+:[ \t]*$|\Z)")
+IDENTITY_BUILD_ARGS = ("VERSION", "COMMIT", "BUILD_TIME")
+TOOLCHAIN_PIN_FILES = ("scripts/install-verified-buildx.sh",)
 
 
 class Unknown(Exception):

@@ -17,10 +17,12 @@ from .constants import (
     BUILD_JOB,
     FEEDBACK_SCHEMA,
     FULL_GATES,
+    IDENTITY_BUILD_ARGS,
     RECIPE_SCHEMA,
     ROOT,
     SCHEMA,
     SHA40,
+    TOOLCHAIN_PIN_FILES,
     Unknown,
 )
 from .dockerfile import parse_dockerfile, selected
@@ -122,6 +124,14 @@ def compute(source, rev: str, entry: dict) -> dict:
             dead = [path for path in dead if in_unit(path)]
             if ignore_path and not in_unit(ignore_path):
                 ignore_path = ""
+        context_rows = sorted(
+            [path, mode, oid]
+            for path, (mode, kind, oid) in tree.items()
+            if kind in ("blob", "commit") and not rules.ignored(path)
+        )
+        if scope is not None:
+            context_rows = [row for row in context_rows if in_unit(row[0])]
+        context_tree = _digest(context_rows)
         if not files:
             raise Unknown("no build-context file selected (scan floor)")
         payload = {
@@ -139,6 +149,10 @@ def compute(source, rev: str, entry: dict) -> dict:
             dead_ignore_files=dead,
             sources=sorted(set(facts.sources)),
             external_images=sorted(set(facts.external_images)),
+            base_images=sorted(set(facts.external_images)),
+            build_args=list(facts.build_args),
+            context_tree=context_tree,
+            context_count=len(context_rows),
             file_count=len(files),
             files=files,
         )
@@ -147,15 +161,79 @@ def compute(source, rev: str, entry: dict) -> dict:
     return result
 
 
-def recipe(entry: dict, workflow_text: str) -> dict:
+def static_build_args(job: str) -> list | None:
+    """Classify one build-args block. Identity values stay out of the key.
+
+    VERSION, COMMIT and BUILD_TIME are source identity: a reused image keeps
+    the revision it was built with, so a different runtime SHA is not an input.
+    Other name=value lines are values. Lines that still contain an Actions
+    expression are recorded as text. Missing identity names are unprovable.
+    """
+    lines = job.splitlines()
+    start = None
+    base_indent = 0
+    for index, line in enumerate(lines):
+        stripped = line.lstrip(" ")
+        if stripped.startswith("build-args:"):
+            start = index
+            base_indent = len(line) - len(stripped)
+            break
+    if start is None:
+        return None
+    classified: list = []
+    seen: set[str] = set()
+    for line in lines[start + 1:]:
+        if not line.strip():
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        if indent <= base_indent:
+            break
+        raw = line.strip()
+        name, sep, value = raw.partition("=")
+        if sep and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) and name in IDENTITY_BUILD_ARGS:
+            classified.append(["source-identity", name])
+            seen.add(name)
+            continue
+        if "${{" in raw:
+            classified.append(["expression", raw])
+            continue
+        if not sep or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+            return None
+        classified.append(["value", name, value])
+    if seen != set(IDENTITY_BUILD_ARGS):
+        return None
+    return classified
+
+
+def _toolchain_pins(toolchain: dict) -> list | None:
+    if set(toolchain) != set(TOOLCHAIN_PIN_FILES):
+        return None
+    pins = []
+    for path in TOOLCHAIN_PIN_FILES:
+        text = toolchain[path]
+        if not isinstance(text, str):
+            return None
+        pins.append([path, hashlib.sha256(text.encode()).hexdigest()])
+    return pins
+
+
+def recipe(entry: dict, workflow_text: str, toolchain: dict | None = None) -> dict:
     match = BUILD_JOB.search(workflow_text)
     if not match:
         return {"schema": RECIPE_SCHEMA, "unknown": "build job not found in build.yml"}
     stable = {k: v for k, v in entry.items() if k != "ref"}
-    return {
-        "schema": RECIPE_SCHEMA,
-        "fingerprint": _digest({"schema": RECIPE_SCHEMA, "service": stable, "build_job": match.group(0).rstrip()}),
-    }
+    job = match.group(0).rstrip()
+    payload: dict = {"schema": RECIPE_SCHEMA, "service": stable, "build_job": job}
+    if toolchain is not None:
+        pins = _toolchain_pins(toolchain)
+        if pins is None:
+            return {"schema": RECIPE_SCHEMA, "unknown": "toolchain pins are not provable"}
+        args = static_build_args(job)
+        if args is None:
+            return {"schema": RECIPE_SCHEMA, "unknown": "build args are not provable"}
+        payload["toolchain_pins"] = pins
+        payload["build_args"] = args
+    return {"schema": RECIPE_SCHEMA, "fingerprint": _digest(payload)}
 
 
 def compare(base: dict, head: dict) -> str:

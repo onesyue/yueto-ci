@@ -151,6 +151,61 @@ class PlanYueopsMasterValidateTest(unittest.TestCase):
         self.assertEqual(self.select_existing.select(source, runs[:2] + runs[3:]), ("pending", 4))
         self.assertEqual(self.select_existing.select(source, runs[:1]), ("failed", 1))
 
+    def test_plan_prefers_desired_revision_from_release_ledger(self) -> None:
+        planner = self.planner
+        ledger_yaml = (
+            "schema: 2\n"
+            "desired:\n"
+            "  generation: 515\n"
+            "  production:\n"
+            "    yueops-web:\n"
+            f"      revision: {'f' * 40}\n"
+        )
+        self.assertEqual(planner.parse_desired_revision(ledger_yaml), "f" * 40)
+
+        def fail_if_called(_name):
+            raise AssertionError("GHCR fallback must not run when release ledger desired is available")
+
+        with mock.patch.object(planner, "resolve_source_sha", lambda *a, **k: "c" * 40), mock.patch.object(
+            planner, "resolve_board_revision", lambda: "d" * 40
+        ):
+            payload = planner.plan(
+                token="t",
+                ref="master",
+                versions_for=fail_if_called,
+                desired_for=lambda _tok: "f" * 40,
+            )
+        self.assertEqual(payload["migration_base"], "f" * 40)
+
+    def test_select_existing_supports_service_flag_and_ops_group_reuse(self) -> None:
+        source = "c" * 40
+        runs = [
+            {
+                "databaseId": 9,
+                "displayTitle": f"Build & publish images yueops {source} [nonce:{'a' * 32}]",
+                "status": "completed",
+                "conclusion": "success",
+            },
+            {
+                "databaseId": 10,
+                "displayTitle": f"Build & publish images yueboard {source} [mode:validate]",
+                "status": "in_progress",
+                "conclusion": "",
+            },
+        ]
+        self.assertEqual(
+            self.select_existing.select(source, runs, service="yueops-web"),
+            ("success", 9),
+        )
+        self.assertEqual(
+            self.select_existing.select(source, runs, service="yueboard"),
+            ("pending", 10),
+        )
+        self.assertEqual(
+            self.select_existing.select(source, runs, service="yue-node"),
+            ("none", None),
+        )
+
     def test_select_existing_never_redispatches_a_red_sha(self) -> None:
         source = "e" * 40
         title = f"Build & publish images yueops {source} [nonce:{'a' * 32}]"

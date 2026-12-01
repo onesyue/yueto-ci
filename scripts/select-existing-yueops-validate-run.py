@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
-"""Decide whether an official yueops validation_only run already covers SOURCE.
+"""Decide whether an official validation run already covers (service, SOURCE).
 
 Reads a ``gh run list --json databaseId,displayTitle,conclusion,status``
 payload from stdin. Prints ``success <id>``, ``pending <id>``, ``failed <id>``
-or ``none``. Only titles for this exact yueops SHA are considered.
+or ``none``. Defaults ``--service`` to ``yueops`` for CLI compatibility while
+supporting ``yueops``, ``yueops-web``, ``checkin-api``, ``yue-bot``,
+``yueboard`` and ``yue-node`` (with single Ops services also accepting a
+green/pending ``yueops`` group run on the same SHA).
 
 A finished red run means the SHA *has run*: the hourly schedule reports it
 and never dispatches the same SHA again (owner t1520u/t1525u: one build per
@@ -12,22 +15,35 @@ head). Only a cancelled run (superseded, never a verdict) leaves ``none``.
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import re
 import sys
 
 SHA = re.compile(r"^[0-9a-f]{40}$")
+OPS_SINGLE_SERVICES = frozenset({"yueops-web", "checkin-api", "yue-bot"})
+SUPPORTED_SERVICES = frozenset({"yueops", *OPS_SINGLE_SERVICES, "yueboard", "yue-node"})
 # Finished verdicts that are not success. "cancelled"/"skipped" are not verdicts.
 RED = frozenset({"failure", "timed_out", "startup_failure", "action_required"})
 TITLE = re.compile(
-    r"^Build & publish images yueops ([0-9a-f]{40})(?: \[nonce:[0-9a-f]{32}\])?$"
+    r"^Build & publish images ([a-z0-9-]+) ([0-9a-f]{40})"
+    r"(?: \[nonce:[0-9a-f]{32}\])?(?: \[mode:[a-z0-9_-]+\])?$"
 )
 
 
-def select(source: str, runs: list[dict]) -> tuple[str, int | None]:
+def _matching_services(service: str) -> tuple[str, ...]:
+    if service not in SUPPORTED_SERVICES:
+        raise SystemExit(f"unsupported service {service!r}")
+    if service in OPS_SINGLE_SERVICES:
+        return (service, "yueops")
+    return (service,)
+
+
+def select(source: str, runs: list[dict], *, service: str = "yueops") -> tuple[str, int | None]:
     if SHA.fullmatch(source) is None:
         raise SystemExit("SOURCE must be a 40-hex SHA")
+    allowed = set(_matching_services(service))
     pending: list[int] = []
     successes: list[int] = []
     failures: list[int] = []
@@ -37,7 +53,7 @@ def select(source: str, runs: list[dict]) -> tuple[str, int | None]:
         if not isinstance(title, str) or not isinstance(run_id, int) or run_id < 1:
             continue
         match = TITLE.fullmatch(title)
-        if match is None or match.group(1) != source:
+        if match is None or match.group(1) not in allowed or match.group(2) != source:
             continue
         status = row.get("status")
         conclusion = row.get("conclusion")
@@ -56,8 +72,19 @@ def select(source: str, runs: list[dict]) -> tuple[str, int | None]:
     return "none", None
 
 
-def main() -> int:
-    source = os.environ.get("SOURCE", "")
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument(
+        "--service",
+        default=os.environ.get("SERVICE", "yueops") or "yueops",
+        help="target service or group (default: yueops)",
+    )
+    parser.add_argument(
+        "--source",
+        default=os.environ.get("SOURCE", ""),
+        help="exact 40-hex commit SHA (default: $SOURCE)",
+    )
+    args = parser.parse_args(argv)
     try:
         payload = json.load(sys.stdin)
     except json.JSONDecodeError as exc:
@@ -66,7 +93,7 @@ def main() -> int:
     if not isinstance(payload, list):
         print("malformed run list: expected a JSON array", file=sys.stderr)
         return 2
-    decision, run_id = select(source, payload)
+    decision, run_id = select(args.source, payload, service=args.service)
     if run_id is None:
         print("none")
     else:

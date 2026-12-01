@@ -49,9 +49,16 @@ jobs:
 
       - name: Resolve sibling lock
         id: siblings
+        env:
+          GH_API_TOKEN: ${{ secrets.YUETO_CI_PAT }}
         run: |
           set -euo pipefail
-          python3 .ci-receiver/scripts/update-siblings-lock.py --github-output --lock .ci-receiver/ci/siblings.lock >> "$GITHUB_OUTPUT"
+          lock_out="${RUNNER_TEMP:?}/siblings.out"
+          python3 .ci-receiver/scripts/update-siblings-lock.py --github-output --lock .ci-receiver/ci/siblings.lock > "$lock_out"
+          deployed_yueops="$(python3 .ci-receiver/scripts/resolve-deployed-yueops-revision.py --lock .ci-receiver/ci/siblings.lock)"
+          [[ "$deployed_yueops" =~ ^[0-9a-f]{40}$ ]]
+          grep -v '^yueops=' "$lock_out" >> "$GITHUB_OUTPUT"
+          printf 'yueops=%s\n' "$deployed_yueops" >> "$GITHUB_OUTPUT"
 
       - name: Check out the canonical YueOps verdict source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

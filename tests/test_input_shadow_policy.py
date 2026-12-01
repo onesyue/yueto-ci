@@ -692,8 +692,15 @@ class EvidenceProbeTest(unittest.TestCase):
         # merge (926b47c) landed before the ship of the same yueops SHA, and the
         # ship re-ran all 40 validation jobs.
         self.current["head_sha"] = "d" * 40
-        self.compare = self.release_only(("scripts/release_pr.py", "tests/test_release_pr.py"))
-        self.assertEqual(self.decide(), self.run)
+        for paths in (
+            ("scripts/release_pr.py", "tests/test_release_pr.py"),
+            ("README.md", "docs/contract-facts.md"),
+            (".github/workflows/weekly-vuln-sbom.yml", "scripts/install-verified-govulncheck.sh"),
+            (".github/workflows/alert-chain-deadman.yml", "deadman/canonical/yueops-producer.json"),
+        ):
+            with self.subTest(paths=paths):
+                self.compare = self.release_only(paths)
+                self.assertEqual(self.decide(), self.run)
 
     def test_policy_change_that_validation_reads_forces_full_validation(self):
         self.current["head_sha"] = "d" * 40
@@ -765,21 +772,27 @@ class EvidenceProbeTest(unittest.TestCase):
                 body = json.dumps(jobs[job])
                 for path in reach:
                     self.assertNotRegex(body, pattern(path), f"reused job {job} reaches {entry} via {path.name}")
+        for prefix in EV.POST_VALIDATION_PREFIXES:
+            matched = [p for p in root.rglob("*") if p.is_file() and p.relative_to(root).as_posix().startswith(prefix)]
+            self.assertTrue(matched, f"post-validation prefix matched nothing: {prefix}")
+            for job in reused:
+                self.assertNotIn(f".ci-policy/{prefix}", json.dumps(jobs[job]))
         # yueto-ci's own tests are never run by a reused job.
         for job in reused:
             self.assertNotRegex(json.dumps(jobs[job]), r"\.ci-policy/tests|pytest[^\n]*\btests/test_release_pr")
 
-    def test_host_image_binds_only_jobs_on_the_hosted_vm(self):
-        # 11-27 46008995415: a staged VM image rollout put 5 of 40 container
-        # validation jobs on an older VM image; the ship then re-ran everything.
+    def test_host_image_binds_major_family_on_hosted_vm_jobs(self):
+        # Minor VM patches (e.g. 20260901.100.1 vs 20260907.300.1 on ubuntu-24.04)
+        # reuse cleanly; a different major family (ubuntu-22.04) or missing header rejects.
         seen = []
-        older = self.log.replace("20260907.300.1", "20260901.100.1")
+        older_patch = self.log.replace("20260907.300.1", "20260901.100.1")
+        wrong_major = self.log.replace("Image: ubuntu-24.04", "Image: ubuntu-22.04")
 
         def get(path, raw=False, limit=None):
             if path.startswith("actions/jobs/") and path.endswith("/logs") and limit:
                 job = next(j for j in self.jobs if path == f"actions/jobs/{j['id']}/logs")
                 seen.append(job["name"])
-                return older if job["name"].startswith(("validate-", "select-")) else self.log
+                return older_patch
             return self.get(path, raw, limit)
         self.assertEqual(EV.reusable_run(self.current, mock.Mock(get=get), self.NOW), self.run)
         self.assertEqual(sorted(seen), ["plan", "validation-evidence"])
@@ -787,10 +800,12 @@ class EvidenceProbeTest(unittest.TestCase):
             def drifted(path, raw=False, limit=None, host_job=host_job):
                 if limit:
                     job = next(j for j in self.jobs if path == f"actions/jobs/{j['id']}/logs")
-                    return older if job["name"] == host_job else self.log
+                    return wrong_major if job["name"] == host_job else self.log
                 return self.get(path, raw, limit)
             with self.subTest(host_job=host_job):
                 self.assertIsNone(EV.reusable_run(self.current, mock.Mock(get=drifted), self.NOW))
+        with mock.patch.dict(self.current, {"runner_arch": "ARM64"}):
+            self.assertIsNone(self.decide())
 
     def test_container_jobs_exempt_from_host_image_are_digest_pinned(self):
         workflow = (Path(__file__).resolve().parents[1] / EV.WORKFLOW_PATH).read_text()
@@ -849,9 +864,10 @@ class EvidenceProbeTest(unittest.TestCase):
     def test_workflow_decision_and_publish_receipt(self):
         jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
         steps = {step.get("id"): step for step in jobs["plan"]["steps"]}
-        self.assertEqual(steps["evidence"]["env"]["REUSE_YUE_NODE"], "${{ vars.YUETO_REUSE_YUE_NODE }}")
-        self.assertEqual(steps["evidence"]["env"]["REUSE_YUEOPS"], "${{ vars.YUETO_REUSE_YUEOPS }}")
-        self.assertEqual(steps["evidence"]["env"]["REUSE_YUEBOARD"], "${{ vars.YUETO_REUSE_YUEBOARD }}")
+        self.assertEqual(steps["evidence"]["env"]["REUSE_YUE_NODE"], "${{ vars.YUETO_REUSE_YUE_NODE || 'true' }}")
+        self.assertEqual(steps["evidence"]["env"]["REUSE_YUEOPS"], "${{ vars.YUETO_REUSE_YUEOPS || 'true' }}")
+        self.assertEqual(steps["evidence"]["env"]["REUSE_YUEBOARD"], "${{ vars.YUETO_REUSE_YUEBOARD || 'true' }}")
+        self.assertEqual(steps["evidence"]["env"]["VALIDATION_ONLY"], "${{ inputs.validation_only && 'true' || 'false' }}")
         self.assertIn("steps.plan.outputs.resume != 'true'", steps["identity"]["if"])
         self.assertIn("evidence_run == ''", jobs["validate"]["if"])
         self.assertIn("evidence_run == ''", jobs["ops-service-selection"]["if"])
@@ -883,8 +899,14 @@ class EvidenceProbeTest(unittest.TestCase):
                 self.assertEqual(outfile.read_text().splitlines(), ["attempt=1", "run=7"])
                 self.assertIn("REPRODUCED_BY_IDENTITY", (root / "summary").read_text())
                 outfile.unlink()
-                # Unset or empty variable = default ON (t1525u): reuse is found again.
-                for override in ({"REUSE_YUEOPS": ""}, {"REUSE_YUEOPS": "TRUE"}):
+                # validation_only=true reuses a prior green run on the same validation identity,
+                # and a single Ops service (yue-bot) reuses a green service=yueops run!
+                for override in (
+                    {"REUSE_YUEOPS": ""},
+                    {"REUSE_YUEOPS": "TRUE"},
+                    {"EVIDENCE_PROMOTE": "false", "VALIDATION_ONLY": "true", "EVIDENCE_BUILDS": "[]"},
+                    {"EVIDENCE_SERVICE": "yue-bot"},
+                ):
                     with mock.patch.dict(os.environ, override):
                         EV.main()
                     self.assertEqual(outfile.read_text().splitlines(), ["attempt=1", "run=7"])

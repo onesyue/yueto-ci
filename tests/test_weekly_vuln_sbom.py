@@ -568,6 +568,19 @@ class VerifiedScannerInstallerTest(unittest.TestCase):
                 """
                 printf 'go %s\\n' "$*" >> "$CALLS"
                 [ "$1" = install ] || exit 97
+                case "${GOPROXY:-}" in
+                  file://*,https://proxy.golang.org)
+                    proxy_dir="${GOPROXY#file://}"
+                    proxy_dir="${proxy_dir%%,*}"
+                    ;;
+                  *)
+                    echo "unexpected GOPROXY: ${GOPROXY:-}" >&2
+                    exit 96
+                    ;;
+                esac
+                mod_v="$proxy_dir/golang.org/x/vuln/@v"
+                [ -f "$mod_v/list" ] && grep -qx 'v1.8.0' "$mod_v/list" || exit 95
+                [ -f "$mod_v/v1.8.0.mod" ] && [ -f "$mod_v/v1.8.0.info" ] && [ -f "$mod_v/v1.8.0.zip" ] || exit 94
                 mkdir -p "${GOBIN:?}"
                 printf '#!/bin/bash\\necho govulncheck version v1.8.0\\n' > "$GOBIN/govulncheck"
                 chmod +x "$GOBIN/govulncheck"

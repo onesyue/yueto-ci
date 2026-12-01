@@ -41,6 +41,16 @@ on:
         required: true
         type: boolean
         default: false
+      force_rebuild:
+        description: 'rebuild even when build inputs match the promoted image'
+        required: true
+        type: boolean
+        default: false
+      open_release_pr:
+        description: 'legacy opt-in: open a release/* pull request after promotion (default false; ship.sh seals release records directly)'
+        required: true
+        type: boolean
+        default: false
       yueboard_contract_ref:
         description: 'exact YueBoard wire contract SHA for node and Ops validation; defaults to the promoted revision'
         required: false
@@ -79,13 +89,12 @@ env:
   # keep its runner for 120 and starved every queued premerge (2026-11-26).
   OPS_PYTEST_STEP_TIMEOUT_MINUTES: "25"
 
-# One queue per (target, source ref). A duplicate dispatch for the same ref
-# waits behind the running one (a newer pending duplicate replaces an older
-# pending one) and never interrupts a run mid-flight; different refs of the
-# same target no longer evict each other's pending runs. Image publication is
-# still serialized per service by the job-level verified-image-* groups.
+# One queue per (target, source ref) shared across validate-only, build, and
+# promote runs. A promote=true dispatch for a SHA already running validation_only
+# waits behind that in-flight validation and reuses its evidence instead of
+# double-running 40 jobs simultaneously, while never interrupting a run mid-flight.
 concurrency:
-  group: ${{ inputs.validation_only && 'validate-only' || 'build' }}-${{ github.event.inputs.service || github.event.client_payload.service || 'all' }}-${{ github.event.inputs.ref || 'registry-default' }}
+  group: build-${{ github.event.inputs.service || github.event.client_payload.service || 'all' }}-${{ github.event.inputs.ref || 'registry-default' }}
   cancel-in-progress: false
 
 jobs:
@@ -607,10 +616,11 @@ jobs:
           EVIDENCE_SELECTION: ${{ steps.ops_scope.outputs.ops_selection_matrix || '[]' }}
           EVIDENCE_BUILDS: ${{ steps.ops_scope.outputs.matrix || steps.plan.outputs.matrix }}
           EVIDENCE_PROMOTE: ${{ steps.plan.outputs.promote }}
+          VALIDATION_ONLY: ${{ inputs.validation_only && 'true' || 'false' }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-          REUSE_YUE_NODE: ${{ vars.YUETO_REUSE_YUE_NODE }}
-          REUSE_YUEOPS: ${{ vars.YUETO_REUSE_YUEOPS }}
-          REUSE_YUEBOARD: ${{ vars.YUETO_REUSE_YUEBOARD }}
+          REUSE_YUE_NODE: ${{ vars.YUETO_REUSE_YUE_NODE || 'true' }}
+          REUSE_YUEOPS: ${{ vars.YUETO_REUSE_YUEOPS || 'true' }}
+          REUSE_YUEBOARD: ${{ vars.YUETO_REUSE_YUEBOARD || 'true' }}
         run: |
           timeout 90s python3 scripts/verification-evidence.py decide ||
             echo 'Evidence lookup unavailable. Running full validation.'
@@ -1844,8 +1854,100 @@ jobs:
               >> "$GITHUB_OUTPUT"
           fi
 
+      # Reuse the promoted digest only when the input fingerprint and the build
+      # recipe match and this run has re-verified the existing cosign signature
+      # and GitHub build provenance. Any doubt falls through to a real build.
+      # A reused image keeps its original signature and provenance.
+      - name: Reuse the promoted image when its inputs match
+        id: reuse
+        env:
+          FORCE_REBUILD: ${{ inputs.force_rebuild && 'true' || 'false' }}
+          SERVICE: ${{ matrix.service }}
+          IMAGE: ${{ steps.meta.outputs.image }}
+          GHCR_USER: onesyue
+          GHCR_PASSWORD: ${{ secrets.YUETO_CI_PAT }}
+          GH_TOKEN: ${{ secrets.YUETO_CI_PAT }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          decision=build
+          digest=""
+          reason=planner
+          builder=""
+          if [[ "$FORCE_REBUILD" == "true" ]]; then
+            reason=force_rebuild
+          else
+            plan="$(python3 .ci-policy/scripts/input-fingerprint.py reuse-plan \
+              --repo "$PWD" \
+              --rev HEAD \
+              --service "$SERVICE" \
+              --policy "$PWD/.ci-policy" \
+              --force-rebuild false)" || plan=""
+            parsed="$(jq -er '[.decision, .digest, .reason, .builder] | @tsv' <<<"$plan")" || parsed=""
+            if [[ -n "$parsed" ]]; then
+              IFS=$'\t' read -r decision digest reason builder <<<"$parsed"
+            fi
+          fi
+          if [[ "$decision" == "reuse" && ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            decision=build
+            digest=""
+            reason=digest
+          fi
+          if [[ "$decision" == "reuse" && ! "$builder" =~ ^[0-9a-f]{40}$ ]]; then
+            decision=build
+            digest=""
+            reason=builder
+          fi
+          if [[ "$decision" == "reuse" ]]; then
+            verified=false
+            if bash .ci-policy/scripts/install-cosign.sh \
+              && source .ci-policy/scripts/ci-retry.sh \
+              && verify_cosign verify \
+                --certificate-identity "https://github.com/${GITHUB_WORKFLOW_REF}" \
+                --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+                "${IMAGE}@${digest}" >/dev/null \
+              && python3 .ci-policy/scripts/release_pr.py attestation-args \
+                --image "$IMAGE" --digest "$digest" >"${RUNNER_TEMP}/reuse-attestation.argv" \
+              && [[ -s "${RUNNER_TEMP}/reuse-attestation.argv" ]]; then
+              attest_argv=()
+              while IFS= read -r arg || [[ -n "$arg" ]]; do
+                attest_argv+=("$arg")
+              done <"${RUNNER_TEMP}/reuse-attestation.argv"
+              if [[ ${#attest_argv[@]} -gt 0 ]] \
+                && "${attest_argv[@]}" >"${RUNNER_TEMP}/reuse-attestation.json" \
+                && python3 .ci-policy/scripts/input-fingerprint.py confirm-provenance \
+                  --digest "$digest" --builder "$builder" \
+                  <"${RUNNER_TEMP}/reuse-attestation.json"; then
+                verified=true
+              fi
+            fi
+            if [[ "$verified" != true ]]; then
+              decision=build
+              digest=""
+              reason=signature-or-provenance
+              builder=""
+            fi
+          fi
+          if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            digest=""
+          fi
+          if [[ ! "$reason" =~ ^[A-Za-z][A-Za-z0-9_-]{0,79}$ ]]; then
+            reason=planner
+          fi
+          {
+            if [[ "$decision" == "reuse" ]]; then
+              printf 'reuse=true\n'
+            else
+              printf 'reuse=false\n'
+            fi
+            printf 'digest=%s\n' "$digest"
+            printf 'reason=%s\n' "$reason"
+          } >>"$GITHUB_OUTPUT"
+          printf 'decision=%s reason=%s\n' "$decision" "$reason"
+
       - name: Build & push
         id: build
+        if: steps.reuse.outputs.reuse != 'true'
         uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
         with:
           context: ${{ matrix.context }}
@@ -1865,15 +1967,32 @@ jobs:
           cache-to: ${{ steps.meta.outputs.cache_to }}
           provenance: mode=max
 
+      - name: Select verified image digest
+        id: image_digest
+        env:
+          REUSE: ${{ steps.reuse.outputs.reuse }}
+          REUSE_DIGEST: ${{ steps.reuse.outputs.digest }}
+          BUILT_DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          if [[ "$REUSE" == "true" ]]; then
+            digest="$REUSE_DIGEST"
+          else
+            digest="$BUILT_DIGEST"
+          fi
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          printf 'digest=%s\n' "$digest" >>"$GITHUB_OUTPUT"
+
       # Syft 1.42+ no longer serializes package-level architecture properties
       # into CycloneDX. Resolve the index ourselves and scan the unique native
       # manifest for each declared production platform instead of trusting a
       # filename or a mutable tag to identify the SBOM's architecture.
       - name: Resolve exact OCI platform manifests
         id: platform_manifests
+        if: steps.reuse.outputs.reuse != 'true'
         env:
           IMAGE: ${{ steps.meta.outputs.image }}
-          DIGEST: ${{ steps.build.outputs.digest }}
+          DIGEST: ${{ steps.image_digest.outputs.digest }}
           EXPECTED_ARCHITECTURES: ${{ contains(matrix.platforms, 'arm64') && 'amd64,arm64' || 'amd64' }}
         run: |
           set -euo pipefail
@@ -1906,7 +2025,7 @@ jobs:
         env:
           TRIVY_PLATFORM: linux/amd64
         with:
-          image-ref: ${{ steps.meta.outputs.image }}@${{ steps.build.outputs.digest }}
+          image-ref: ${{ steps.meta.outputs.image }}@${{ steps.image_digest.outputs.digest }}
           format: table
           exit-code: '1'
           ignore-unfixed: true
@@ -1923,7 +2042,7 @@ jobs:
         env:
           TRIVY_PLATFORM: linux/arm64
         with:
-          image-ref: ${{ steps.meta.outputs.image }}@${{ steps.build.outputs.digest }}
+          image-ref: ${{ steps.meta.outputs.image }}@${{ steps.image_digest.outputs.digest }}
           format: table
           exit-code: '1'
           ignore-unfixed: true
@@ -1948,12 +2067,15 @@ jobs:
       # being performed, and a version whose verifier can be talked out of
       # checking identity has no business signing our production digests.
       - name: Install cosign
+        if: steps.reuse.outputs.reuse != 'true'
         run: bash .ci-policy/scripts/install-cosign.sh
 
       - name: Install Syft
+        if: steps.reuse.outputs.reuse != 'true'
         run: bash .ci-policy/scripts/install-verified-syft.sh
 
       - name: Generate platform SBOMs
+        if: steps.reuse.outputs.reuse != 'true'
         env:
           IMAGE: ${{ steps.meta.outputs.image }}
           AMD64_DIGEST: ${{ steps.platform_manifests.outputs.amd64_digest }}
@@ -1974,10 +2096,11 @@ jobs:
           fi
 
       - name: Validate complete platform SBOM set
+        if: steps.reuse.outputs.reuse != 'true'
         env:
           EXPECTED_ARCHITECTURES: ${{ contains(matrix.platforms, 'arm64') && 'amd64,arm64' || 'amd64' }}
           IMAGE: ${{ steps.meta.outputs.image }}
-          DIGEST: ${{ steps.build.outputs.digest }}
+          DIGEST: ${{ steps.image_digest.outputs.digest }}
           AMD64_DIGEST: ${{ steps.platform_manifests.outputs.amd64_digest }}
           ARM64_DIGEST: ${{ steps.platform_manifests.outputs.arm64_digest }}
         run: |
@@ -2059,8 +2182,9 @@ jobs:
       # OIDC 与 Fulcio 都是外部控制面。每次 sign/attest 尝试获取新 token，并对
       # 明确传输错误和 registry 可见性延迟做有界重试；4xx 与验证拒绝立即失败。
       - name: Sign & attest image (Sigstore keyless)
+        if: steps.reuse.outputs.reuse != 'true'
         env:
-          DIGEST: ${{ steps.build.outputs.digest }}
+          DIGEST: ${{ steps.image_digest.outputs.digest }}
           IMAGE: ${{ steps.meta.outputs.image }}
           EXPECTED_ARCHITECTURES: ${{ contains(matrix.platforms, 'arm64') && 'amd64,arm64' || 'amd64' }}
         run: |
@@ -2110,10 +2234,11 @@ jobs:
             <<<"$SPDX_ATTESTATIONS"
 
       - name: Generate signed GitHub build provenance
+        if: steps.reuse.outputs.reuse != 'true'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-name: ${{ steps.meta.outputs.image }}
-          subject-digest: ${{ steps.build.outputs.digest }}
+          subject-digest: ${{ steps.image_digest.outputs.digest }}
           push-to-registry: true
           create-storage-record: false
 
@@ -2122,7 +2247,7 @@ jobs:
           CANDIDATE_SERVICE: ${{ matrix.service }}
           CANDIDATE_REPOSITORY: ${{ matrix.repo }}
           CANDIDATE_SOURCE_SHA: ${{ matrix.ref }}
-          CANDIDATE_DIGEST: ${{ steps.build.outputs.digest }}
+          CANDIDATE_DIGEST: ${{ steps.image_digest.outputs.digest }}
           VALIDATION_KIND: ${{ matrix.validation }}
           BOARD: ${{ needs.plan.outputs.yueboard_contract_ref }}
           MIGRATION_BASE: ${{ github.event.inputs.migration_base }}
@@ -2828,7 +2953,10 @@ jobs:
 
   release-pr:
     needs: [publish, plan]
-    if: always() && !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.promote == 'true' && needs.plan.outputs.has_builds == 'true' && !inputs.validation_only
+    # Disabled on normal promotions (AGENTS.md no-PR rule; ship.sh writes and
+    # GPG-seals release/<svc>.yaml directly). Opt-in only via open_release_pr,
+    # and gated on publish success so a failed publish never enters release-pr.
+    if: always() && !cancelled() && inputs.open_release_pr && needs.publish.result == 'success' && needs.plan.result == 'success' && needs.plan.outputs.promote == 'true' && needs.plan.outputs.has_builds == 'true' && !inputs.validation_only
     runs-on: ${{ fromJSON(github.event_name == 'workflow_dispatch' && github.event.inputs.runner == 'yue-local-release' && '["self-hosted","Linux","X64","yue-local-release"]' || '["ubuntu-24.04"]') }}
     timeout-minutes: 20
     permissions:
@@ -2923,7 +3051,7 @@ jobs:
           bash .ci-policy/scripts/sign-release-blob.sh "yueto/release/${service}.yaml"
 
       - name: Open release pull request
-        if: steps.render.outputs.status == 'rendered'
+        if: inputs.open_release_pr && steps.render.outputs.status == 'rendered'
         env:
           GH_TOKEN: ${{ secrets.YUETO_CI_PAT }}
           RECEIPT: ${{ runner.temp }}/promoted/promoted.json
@@ -2931,7 +3059,9 @@ jobs:
           set -euo pipefail
           python3 .ci-policy/scripts/release_pr.py open \
             --receipt "$RECEIPT" \
-            --yueto-root yueto
+            --yueto-root yueto || {
+            echo "::warning::release-pr legacy helper did not open a pull request; publish already succeeded"
+          }
 
   abort-on-build-failure:
     # Fail fast across jobs: as soon as any candidate image build fails, cancel the

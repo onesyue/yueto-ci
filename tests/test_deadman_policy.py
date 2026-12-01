@@ -476,6 +476,32 @@ def test_ops_host_address_is_not_baked_outside_the_inventory() -> None:
     )
     assert tracked.stdout.strip() == ""
 
+def test_deployed_yueops_resolver_prefers_release_ledger_and_falls_back_to_lock() -> None:
+    resolver_path = ROOT / "scripts" / "resolve-deployed-yueops-revision.py"
+    spec = importlib.util.spec_from_file_location("_resolve_deployed_yueops", resolver_path)
+    assert spec is not None and spec.loader is not None
+    resolver = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = resolver
+    spec.loader.exec_module(resolver)
+
+    lock = ROOT / "ci" / "siblings.lock"
+    locked = next(
+        line.split()[1]
+        for line in lock.read_text(encoding="utf-8").splitlines()
+        if line.startswith("onesyue/yueops ")
+    )
+    desired = "2f2c00618224ddd49c4414ea0e303a3b940a2d2d"
+    assert resolver.resolve_deployed_or_locked(lock, "tok", desired_reader=lambda _t: desired) == desired
+    assert resolver.resolve_deployed_or_locked(lock, "", desired_reader=lambda _t: desired) == locked
+    assert resolver.resolve_deployed_or_locked(
+        lock,
+        "tok",
+        desired_reader=lambda _t: (_ for _ in ()).throw(RuntimeError("api down")),
+    ) == locked
+    assert resolver.resolve_deployed_or_locked(lock, "tok", desired_reader=lambda _t: "bad") == locked
+    assert "resolve-deployed-yueops-revision.py" in WORKFLOW.read_text(encoding="utf-8")
+
+
 def load_tests(
     loader: unittest.TestLoader, tests: unittest.TestSuite, pattern: str | None
 ) -> unittest.TestSuite:

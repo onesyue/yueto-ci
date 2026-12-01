@@ -54,13 +54,16 @@ with zipfile.ZipFile(archive) as bundle:
     json.dumps({"Version": version, "Time": "2026-01-01T00:00:00Z"}),
     encoding="utf-8",
 )
+(dest_path / "list").write_text(f"{version}\n", encoding="utf-8")
 PY
 install_dir="$RUNNER_TEMP/govulncheck-bin"
 install -d -m 0755 "$install_dir"
-# go install from the verified zip is what stamps Main.Version. A local
-# go build of the extracted tree reports govulncheck@v0.0.0 and fails the pin.
+# go install from the verified zip is what stamps Main.Version. Go 1.27.4 reads
+# @v/list for deprecation metadata on the target module; transitive modules not
+# present in file://${proxy} fall through to proxy.golang.org and are verified
+# against the SHA-256-pinned golang.org/x/vuln go.sum.
 GOBIN="$install_dir" \
-GOPROXY="file://${proxy}" \
+GOPROXY="file://${proxy},https://proxy.golang.org" \
 GOSUMDB='sum.golang.org' \
 GOTOOLCHAIN=local \
   go install "golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION}"

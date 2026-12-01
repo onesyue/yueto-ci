@@ -45,8 +45,23 @@ def pending_dispatches() -> list[dict]:
     return [row for row in rows if row.get("status") in PENDING]
 
 
+def _matches_exact_title(title: str, repo: str, source: str) -> bool:
+    return bool(
+        re.fullmatch(
+            rf"Build & publish images {re.escape(repo)} {re.escape(source)}"
+            r"(?: \[nonce:[0-9a-f]{32}\])?(?: \[mode:[a-z0-9_-]+\])?",
+            title,
+        )
+    )
+
+
 def admit(rows: list[dict], repo: str, source: str, policy: str) -> dict | None:
-    """Reuse a pending run for this exact request, or refuse while the service is busy."""
+    """Reuse an already-green or pending run for this exact request, or refuse while busy."""
+    for row in rows:
+        if (row.get("status") == "completed" and row.get("conclusion") == "success"
+                and row.get("headSha") == policy
+                and _matches_exact_title(str(row.get("displayTitle", "")), repo, source)):
+            return row
     prefix = f"Build & publish images {repo} "
     mine = [row for row in rows if row.get("status") in PENDING
             and str(row.get("displayTitle", "")).startswith(prefix)]
@@ -93,18 +108,34 @@ def dispatch(branch: str, policy: str, source: str, base: str, output: Path, *, 
     remote = gh("api", f"repos/{REPO}/commits/{branch}", "--jq", ".sha").strip()
     if remote != policy:
         raise ValueError("push the exact local policy commit before dispatching")
-    before = {row["databaseId"] for row in runs(branch)}
-    reused = admit(pending_dispatches(), repo, source, policy)
+    branch_rows = runs(branch)
+    before = {row["databaseId"] for row in branch_rows}
+    candidates = list(branch_rows) + [
+        row for row in pending_dispatches() if row.get("databaseId") not in before
+    ]
+    reused = admit(candidates, repo, source, policy)
     if reused:
-        request = reused["displayTitle"].rsplit("[nonce:", 1)[1].rstrip("]")
+        raw_title = str(reused.get("displayTitle", ""))
+        request = (
+            raw_title.rsplit("[nonce:", 1)[1].split("]", 1)[0]
+            if "[nonce:" in raw_title
+            else "reused"
+        )
         before.discard(reused["databaseId"])
     else:
         request = uuid.uuid4().hex
-    title = f"Build & publish images {repo} {source} [nonce:{request}]"
     output.mkdir(parents=True, exist_ok=True)
     receipt = output / "dispatch.json"
     intent = {"repository": repo, "request": request, "reused": bool(reused), "policy_revision": policy, "source_revision": source,
               "migration_base": base, "board_revision": board, "branch": branch, "prior_runs": sorted(before)}
+    if reused and reused.get("status") == "completed" and reused.get("conclusion") == "success":
+        run_id = str(reused["databaseId"])
+        receipt.write_text(json.dumps(intent | {"run_id": run_id, "short_circuited": True}, indent=2) + "\n")
+        (output / "result.json").write_text(json.dumps(reused, indent=2) + "\n")
+        (output / "failures.txt").write_text("")
+        print(f"ci-check: reusing green run {run_id} ({GITHUB_HTTPS_ORIGIN}/{REPO}/actions/runs/{run_id})", file=sys.stderr)
+        return 0
+    title = f"Build & publish images {repo} {source} [nonce:{request}]"
     receipt.write_text(json.dumps(intent, indent=2) + "\n")
     fields = ["-f", f"service={repo}", "-f", f"ref={source}",
               "-f", "validation_only=true", "-f", "promote=false",

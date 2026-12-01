@@ -84,6 +84,7 @@ from input_fingerprint.shadow import (
     workflow_at,
 )
 from input_fingerprint.tree import GitHubTree, LocalGit
+from input_fingerprint.reuse import confirm_provenance_command, reuse_plan_command
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
@@ -118,12 +119,25 @@ def main(argv: list[str] | None = None) -> int:
     f.add_argument("--run-id", default=os.environ.get("GITHUB_RUN_ID", ""))
     f.add_argument("--run-attempt", default=os.environ.get("GITHUB_RUN_ATTEMPT", ""))
     f.add_argument("--output", required=True, type=Path)
+    r = sub.add_parser("reuse-plan", help="decide whether a promoted image can be reused")
+    r.add_argument("--repo", required=True)
+    r.add_argument("--rev", default="HEAD")
+    r.add_argument("--service", required=True)
+    r.add_argument("--policy", required=True, type=Path)
+    r.add_argument("--force-rebuild", default="false")
+    v = sub.add_parser("confirm-provenance", help="exit 0 when verified provenance names the builder")
+    v.add_argument("--digest", required=True)
+    v.add_argument("--builder", required=True)
     args = parser.parse_args(argv)
 
     if args.cmd == "feedback":
         return feedback_command(args)
     if args.cmd == "shadow-ci":
         return shadow_ci(args)
+    if args.cmd == "reuse-plan":
+        return reuse_plan_command(args)
+    if args.cmd == "confirm-provenance":
+        return confirm_provenance_command(args)
     services = load_services(args.services)
     if args.cmd == "history":
         return history(args, services)

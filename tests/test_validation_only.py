@@ -90,7 +90,11 @@ class ValidationOnlyTest(unittest.TestCase):
         for name in ('plan', 'validate', 'validation-evidence'):
             self.assertTrue(all(value == 'read' for value in jobs[name].get('permissions', {}).values()))
             self.assertNotIn('concurrency', jobs[name])
-        self.assertIn("inputs.validation_only && 'validate-only' || 'build'", workflow['concurrency']['group'])
+        self.assertEqual(
+            workflow['concurrency']['group'],
+            "build-${{ github.event.inputs.service || github.event.client_payload.service || 'all' }}-${{ github.event.inputs.ref || 'registry-default' }}",
+        )
+        self.assertIs(workflow['concurrency']['cancel-in-progress'], False)
         self.assertEqual(jobs['validate']['strategy']['matrix']['include'], '${{ fromJSON(needs.plan.outputs.validation_matrix) }}')
         self.assertEqual(jobs['validation-evidence']['needs'], ['plan', 'validate', 'freshness', 'ops-service-selection'])
         self.assertIn("always() && needs.plan.result == 'success'", jobs['validation-evidence']['if'])

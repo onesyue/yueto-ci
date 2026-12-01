@@ -103,8 +103,8 @@ class CredentialSwitchPolicyTest(unittest.TestCase):
 
     def test_service_package_access_falls_back_to_the_source_pat(self) -> None:
         # yueboard / yue-node packages refuse this repository's GITHUB_TOKEN
-        # (403 push in 45836692565). Plan read, build push, publish, release-pr
-        # and resume readback use the PAT.
+        # (403 push in 45836692565). Plan read, reuse readback, build push,
+        # publish, release-pr and resume readback use the PAT.
         build = _workflows()["build.yml"]
         gated_user = "onesyue"
         gated_pass = "${{ secrets.YUETO_CI_PAT }}"
@@ -114,7 +114,7 @@ class CredentialSwitchPolicyTest(unittest.TestCase):
         self.assertIn("GHCR_PASSWORD: " + gated_pass, plan)
         self.assertEqual(build.count("username: " + gated_user), 4)
         self.assertEqual(build.count("password: " + gated_pass), 4)
-        self.assertEqual(build.count("GHCR_PASSWORD: " + gated_pass), 2)
+        self.assertEqual(build.count("GHCR_PASSWORD: " + gated_pass), 3)
 
     def test_ghcr_consumers_declare_the_package_scope_they_need(self) -> None:
         build = (WORKFLOW_DIR / "build.yml").read_text(encoding="utf-8")
