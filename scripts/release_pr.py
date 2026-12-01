@@ -580,13 +580,29 @@ def _require_remote_matches(root, branch, yaml_path, bundle_path, relative_yaml,
         raise ReleasePrError("existing release branch content differs")
 
 
-def _supersede_stale_prs(service: str, revision: str, keep_branch: str, run_id: str) -> None:
-    """Close open release PRs of this service and revision from other runs.
+def _is_release_branch_of(service: str, head: str) -> bool:
+    """True when head is a release branch of exactly this service (any revision)."""
+    if not BRANCH_RE.fullmatch(head):
+        return False
+    rest = head[len("release/"):]
+    if not rest.startswith(service + "-"):
+        return False
+    # The remainder must be the 12-hex revision (optionally -r<run>-<attempt>);
+    # this keeps "yue-bot" from matching a hypothetical "yue-bot-x" service.
+    return re.fullmatch(r"[0-9a-f]{12}(?:-r[1-9][0-9]{0,19}-[1-9][0-9]{0,19})?", rest[len(service) + 1:]) is not None
 
-    They record a different promote of the same revision; two open records
-    would race for the same generation. The branches are left in place.
+
+def _supersede_stale_prs(service: str, revision: str, keep_branch: str, run_id: str) -> None:
+    """Close every other open release PR of this service.
+
+    A promote record supersedes any older open record of the same service:
+    the same revision from another run (they race for one generation) and
+    every older revision (the ledger only ever wants the newest promote).
+    Until 2026-11-29 only the same revision was closed, so each promote of a
+    new revision left its predecessor open: 36 stale yueops-web / yue-bot /
+    checkin-api PRs piled up in 2 days. The branches are left in place.
     """
-    prefix = release_branch_prefix(service, revision)
+    release_branch_prefix(service, revision)  # validates service + revision
     result = _run(pr_open_release_list_args(), capture=True, text=True)
     try:
         payload = json.loads(result.stdout or "[]")
@@ -594,11 +610,11 @@ def _supersede_stale_prs(service: str, revision: str, keep_branch: str, run_id: 
         raise ReleasePrError("pull request list is not valid JSON") from None
     for item in payload:
         head = str(item.get("headRefName", "")) if isinstance(item, dict) else ""
-        if head == keep_branch or not (head == prefix or head.startswith(prefix + "-r")):
+        if head == keep_branch or not _is_release_branch_of(service, head):
             continue
         _run(pr_close_args(
             str(item.get("number", "")),
-            f"superseded by the release record of promote run {run_id}; branch kept",
+            f"superseded by the release record of promote run {run_id} ({revision[:SHA12]}); branch kept",
         ))
 
 
