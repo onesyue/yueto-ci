@@ -84,7 +84,6 @@ permissions:
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
-  BUILDKIT_DIGEST: sha256:2f5adac4ecd194d9f8c10b7b5d7bceb5186853db1b26e5abd3a657af0b7e26ec
   # One hung test must not hold a hosted runner for the whole job budget.
   # Healthy sharded pytest steps finish in under 11 minutes; a hang used to
   # keep its runner for 120 and starved every queued premerge (2026-11-26).
@@ -144,21 +143,22 @@ jobs:
       - name: Mirror pinned BuildKit to GHCR
         timeout-minutes: 15
         env:
-          SOURCE_IMAGE: mirror.gcr.io/moby/buildkit@${{ env.BUILDKIT_DIGEST }}
+          SOURCE_IMAGE: mirror.gcr.io/moby/buildkit@sha256:2f5adac4ecd194d9f8c10b7b5d7bceb5186853db1b26e5abd3a657af0b7e26ec
         run: |
           set -euo pipefail
-          repository=ghcr.io/onesyue/buildkit
-          if docker buildx imagetools inspect "${repository}@${BUILDKIT_DIGEST}" >/dev/null; then
-            echo "${repository}@${BUILDKIT_DIGEST} is already mirrored"
+          digest=${SOURCE_IMAGE##*@}
+          tag=ghcr.io/onesyue/buildkit:buildx-stable-1
+          if actual=$(docker buildx imagetools inspect --raw "$tag" | sha256sum) &&
+             [[ "sha256:${actual%% *}" == "$digest" ]]; then
+            echo "$tag already resolves to $digest"
             exit 0
           fi
 
-          tag="${repository}:buildx-stable-1"
           docker buildx imagetools create --tag "$tag" "$SOURCE_IMAGE"
           # Hash the tag's raw index exactly as returned by GHCR.
           actual=$(docker buildx imagetools inspect --raw "$tag" | sha256sum)
-          if [[ "sha256:${actual%% *}" != "$BUILDKIT_DIGEST" ]]; then
-            echo "::error::$tag resolved to sha256:${actual%% *}, expected $BUILDKIT_DIGEST"
+          if [[ "sha256:${actual%% *}" != "$digest" ]]; then
+            echo "::error::$tag resolved to sha256:${actual%% *}, expected $digest"
             exit 1
           fi
 
@@ -1831,7 +1831,7 @@ jobs:
           # The docker-container driver defaults to the mutable
           # moby/buildkit:buildx-stable-1 tag. The builder has the Docker
           # socket's authority, so bind it to an immutable OCI index too.
-          driver-opts: image=ghcr.io/onesyue/buildkit:buildx-stable-1@${{ env.BUILDKIT_DIGEST }}
+          driver-opts: image=ghcr.io/onesyue/buildkit:buildx-stable-1@sha256:2f5adac4ecd194d9f8c10b7b5d7bceb5186853db1b26e5abd3a657af0b7e26ec
           # Base-image pulls (Dockerfile FROM) go to mirror.gcr.io first;
           # BuildKit falls back to Docker Hub itself. Anonymous Hub pulls
           # hit toomanyrequests on shared runner IPs (2026-11-29).
@@ -2537,7 +2537,7 @@ jobs:
           # The docker-container driver defaults to the mutable
           # moby/buildkit:buildx-stable-1 tag. The builder has the Docker
           # socket's authority, so bind it to an immutable OCI index too.
-          driver-opts: image=ghcr.io/onesyue/buildkit:buildx-stable-1@${{ env.BUILDKIT_DIGEST }}
+          driver-opts: image=ghcr.io/onesyue/buildkit:buildx-stable-1@sha256:2f5adac4ecd194d9f8c10b7b5d7bceb5186853db1b26e5abd3a657af0b7e26ec
           # Base-image pulls (Dockerfile FROM) go to mirror.gcr.io first;
           # BuildKit falls back to Docker Hub itself. Anonymous Hub pulls
           # hit toomanyrequests on shared runner IPs (2026-11-29).
