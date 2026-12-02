@@ -1228,10 +1228,12 @@ class BuildPolicyTest(unittest.TestCase):
         self.assertIn('revision="$(python3 policy/scripts/validate-native-node-contract.py resolve-yueboard-ref --explicit="$YUEBOARD_CONTRACT_REF")"', capture_code)
         self.assertIn('ref: ${{ steps.source.outputs.revision }}', capture_code)
         self.assertNotIn('yueboard_contract_pin', capture_code)
-        self.assertIn('playwright test "specs/${VISUAL_SPEC}.spec.ts" --update-snapshots=changed', capture_code)
-        self.assertIn("case \"$VISUAL_SPEC\" in plan-change-confirm|gift-ledger|help-center|visual) ;; *) exit 1 ;; esac", capture_code)
-        self.assertIn("expected = {'plan-change-confirm': 4, 'gift-ledger': 4, 'help-center': 12, 'visual': 8}[spec]", capture_code)
-        self.assertIn("assert len(files) == expected", capture_code)
+        # Specs are derived from the reviewed checkout (K50), never a hand list.
+        self.assertIn("'--update-snapshots=changed', *filters]", capture_code)
+        self.assertIn("raise SystemExit('No screenshot specs in test/e2e/specs at this Board revision')", capture_code)
+        self.assertIn("raise SystemExit(f'{spec}: incomplete Linux capture;", capture_code)
+        self.assertIn("raise SystemExit('Capture produced Linux screenshots outside the selected specs')", capture_code)
+        self.assertNotIn("plan-change-confirm|gift-ledger", capture_code)
         for forbidden in ("build-push-action", "imagetools create", "cosign", "promote=true", "packages: write"):
             self.assertNotIn(forbidden, capture_code)
 
