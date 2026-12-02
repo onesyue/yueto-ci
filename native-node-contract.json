@@ -1,7 +1,7 @@
 {
   "version": 6,
   "schema_floor": 172,
-  "yueboard_contract_pin": "cca5e428691154bbc8334825d9e2eb251f458fd1",
+  "yueboard_contract_pin": "dde7ee92aa1bb8b9658a6bff7b77cb9c23a261fd",
   "deprecated_fields": {
     "yueboard_contract_pin": "Required by root scripts/ship.sh until its Board dispatch check is retired."
   },
