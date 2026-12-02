@@ -1795,7 +1795,8 @@ jobs:
           # The docker-container driver defaults to the mutable
           # moby/buildkit:buildx-stable-1 tag. The builder has the Docker
           # socket's authority, so bind it to an immutable OCI index too.
-          driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1@sha256:2f5adac4ecd194d9f8c10b7b5d7bceb5186853db1b26e5abd3a657af0b7e26ec
+          # Pull the builder from our GHCR mirror to avoid upstream pull quotas.
+          driver-opts: image=ghcr.io/onesyue/buildkit:buildx-stable-1@sha256:2f5adac4ecd194d9f8c10b7b5d7bceb5186853db1b26e5abd3a657af0b7e26ec
           # Base-image pulls (Dockerfile FROM) go to mirror.gcr.io first;
           # BuildKit falls back to Docker Hub itself. Anonymous Hub pulls
           # hit toomanyrequests on shared runner IPs (2026-11-29).
@@ -2504,7 +2505,8 @@ jobs:
           # The docker-container driver defaults to the mutable
           # moby/buildkit:buildx-stable-1 tag. The builder has the Docker
           # socket's authority, so bind it to an immutable OCI index too.
-          driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1@sha256:2f5adac4ecd194d9f8c10b7b5d7bceb5186853db1b26e5abd3a657af0b7e26ec
+          # Pull the builder from our GHCR mirror to avoid upstream pull quotas.
+          driver-opts: image=ghcr.io/onesyue/buildkit:buildx-stable-1@sha256:2f5adac4ecd194d9f8c10b7b5d7bceb5186853db1b26e5abd3a657af0b7e26ec
           # Base-image pulls (Dockerfile FROM) go to mirror.gcr.io first;
           # BuildKit falls back to Docker Hub itself. Anonymous Hub pulls
           # hit toomanyrequests on shared runner IPs (2026-11-29).
