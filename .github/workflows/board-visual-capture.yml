@@ -10,18 +10,9 @@ on:
         type: string
         required: false
       spec:
-        description: Reviewed visual spec to capture at the selected Board revision
-        type: choice
-        default: plan-change-confirm
-        options:
-          - plan-change-confirm
-          - gift-ledger
-          # help-center: 12 views (home + one article x 360/768/1440 x light/dark).
-          # Help body edits land from the yueto help source; their baselines are
-          # authored here, never from a red release validation (yueboard #415,
-          # b211f4af 2026-11-28).
-          - help-center
-          - visual
+        description: Optional spec name (e.g. user-login). Leave empty to capture all screenshot specs.
+        type: string
+        required: false
 
 permissions:
   contents: read
@@ -82,14 +73,59 @@ jobs:
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: '24'
+      - name: Install the locked JavaScript and TypeScript lexer
+        run: |
+          set -euo pipefail
+          grep '^pygments==' policy/requirements-policy.txt | python3 -m pip install \
+            --require-hashes --only-binary=:all: --no-deps --target "$RUNNER_TEMP/visual-lexer" -r /dev/stdin
+      - name: Discover screenshot specs in the reviewed Board checkout
+        id: visuals
+        working-directory: source/test/e2e/specs
+        env:
+          VISUAL_SPEC: ${{ inputs.spec }}
+          PYTHONPATH: ${{ runner.temp }}/visual-lexer
+        shell: python
+        run: |
+          import json, os, re, subprocess
+          from pathlib import Path
+          from pygments import lex
+          from pygments.lexers.javascript import TypeScriptLexer
+          from pygments.token import Comment
+
+          def calls_screenshot(path):
+              tokens = [value for kind, value in lex(Path(path).read_text(), TypeScriptLexer())
+                        if kind not in Comment and not value.isspace()]
+              return any(punct == '.' and method == 'toHaveScreenshot' and args == '('
+                         for punct, method, args in zip(tokens, tokens[1:], tokens[2:]))
+
+          matches = subprocess.run(
+              ['git', 'grep', '-Ilz', '-w', 'toHaveScreenshot', '--',
+               '*.spec.[jt]s', '*.spec.[jt]sx', '*.spec.[cm][jt]s', '*.spec.[cm][jt]sx'],
+              stdout=subprocess.PIPE,
+          )
+          if matches.returncode != 1:
+              matches.check_returncode()
+          candidates = [os.fsdecode(path) for path in matches.stdout.split(b'\0') if path]
+          specs = sorted(path for path in candidates if calls_screenshot(path))
+          if not specs:
+              raise SystemExit('No screenshot specs in test/e2e/specs at this Board revision')
+          print('Discovered screenshot specs:', *specs, sep='\n')
+
+          requested = os.environ['VISUAL_SPEC']
+          if requested:
+              specs = [spec for spec in specs if spec.rsplit('.spec.', 1)[0] == requested]
+              if len(specs) != 1:
+                  raise SystemExit('Requested name must match exactly one discovered screenshot spec')
+          Path(os.environ['RUNNER_TEMP'], 'board-visual-specs.json').write_text(json.dumps(specs))
+          label = re.sub(r'[^A-Za-z0-9._-]', '-', requested or 'all')
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              print(f'artifact=board-{label}-native-visuals', file=output)
       - name: Capture the four native Linux views
         working-directory: source
         env:
           EXPECTED_SOURCE: ${{ steps.source.outputs.revision }}
-          VISUAL_SPEC: ${{ inputs.spec }}
         run: |
           set -euo pipefail
-          case "$VISUAL_SPEC" in plan-change-confirm|gift-ledger|help-center|visual) ;; *) exit 1 ;; esac
           test "$(git rev-parse HEAD)" = "$EXPECTED_SOURCE"
           command -v psql
           corepack enable
@@ -97,24 +133,42 @@ jobs:
           pnpm install --frozen-lockfile --ignore-scripts
           pnpm run build
           pnpm --dir test/e2e exec playwright install --with-deps chromium
-          pnpm --dir test/e2e exec playwright test "specs/${VISUAL_SPEC}.spec.ts" --update-snapshots=changed
           python3 - <<'PY'
-          import hashlib, json, os
+          import hashlib, json, os, re, shutil, subprocess
           from pathlib import Path
-          spec = os.environ['VISUAL_SPEC']
-          files = sorted(Path(f'test/e2e/specs/__screenshots__/{spec}.spec.ts').glob('*-linux.png'))
-          expected = {'plan-change-confirm': 4, 'gift-ledger': 4, 'help-center': 12, 'visual': 8}[spec]
-          assert len(files) == expected
+
+          temp = Path(os.environ['RUNNER_TEMP'])
+          specs = json.loads((temp / 'board-visual-specs.json').read_text())
+          root = Path('test/e2e/specs')
+          shots = root / '__screenshots__'
+          original = temp / 'board-original-screenshots'
+          if shots.exists():
+              shutil.move(shots, original)
+          # Playwright treats positional filters as regexes against absolute file paths.
+          filters = ['^' + re.escape(str((root / spec).resolve())) + '$' for spec in specs]
+          subprocess.run(['pnpm', '--dir', 'test/e2e', 'exec', 'playwright', 'test',
+                          '--update-snapshots=changed', *filters], check=True)
+
+          hashes = {}
+          for spec in specs:
+              expected = {p.relative_to(original / spec) for p in (original / spec).rglob('*-linux.png')}
+              captured = {p.relative_to(shots / spec) for p in (shots / spec).rglob('*-linux.png')}
+              if not captured or expected - captured:
+                  raise SystemExit(f'{spec}: incomplete Linux capture; missing {sorted(map(str, expected - captured))}')
+              for name in sorted(captured):
+                  path = shots / spec / name
+                  hashes[str(path.relative_to(shots))] = hashlib.sha256(path.read_bytes()).hexdigest()
+          if set(hashes) != {str(p.relative_to(shots)) for p in shots.rglob('*-linux.png')}:
+              raise SystemExit('Capture produced Linux screenshots outside the selected specs')
           receipt = {'source': os.environ['EXPECTED_SOURCE'], 'workflow': os.environ['GITHUB_SHA'],
-                     'run': os.environ['GITHUB_RUN_ID'], 'scope': f'{spec} only; capture, not release acceptance',
-                     'files': {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in files}}
+                     'run': os.environ['GITHUB_RUN_ID'], 'scope': 'review evidence', 'specs': specs, 'files': hashes}
           Path('visual-capture.json').write_text(json.dumps(receipt, indent=2) + '\n')
           PY
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: board-${{ inputs.spec }}-native-visuals
+          name: ${{ steps.visuals.outputs.artifact }}
           path: |
-            source/test/e2e/specs/__screenshots__/${{ inputs.spec }}.spec.ts/*-linux.png
+            source/test/e2e/specs/__screenshots__/**/*-linux.png
             source/visual-capture.json
           if-no-files-found: error
           retention-days: 7
