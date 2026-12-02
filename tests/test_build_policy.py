@@ -36,6 +36,18 @@ BUILDX_INSTALLER = ROOT / "scripts" / "install-verified-buildx.sh"
 BUILDX_SHA256 = "9447199cdb435f25880548343c128a4b6650e8891ee598905d8d29d39a8e359b"
 
 
+def workflow_job_steps():
+    for path in sorted(WORKFLOW_DIR.iterdir()):
+        if path.suffix in {".yml", ".yaml"}:
+            for job, definition in yaml.safe_load(path.read_text())["jobs"].items():
+                yield path.name, job, definition.get("steps", [])
+
+
+def buildkit_mirror_step() -> dict:
+    steps = yaml.safe_load(WORKFLOW.read_text())["jobs"]["toolchain-image"]["steps"]
+    return next(step for step in steps if step.get("name") == "Mirror pinned BuildKit to GHCR")
+
+
 class NativeNodeMakeChainTest(unittest.TestCase):
     """Drive the actual CLI; unrelated ABI inputs are a bounded static fixture."""
 
@@ -1503,24 +1515,25 @@ class BuildPolicyTest(unittest.TestCase):
             "mirror.gcr.io/tonistiigi/binfmt:latest@sha256:"
             "400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0"
         )
-        workflow = yaml.safe_load(WORKFLOW.read_text())
-        digest = workflow["env"]["BUILDKIT_DIGEST"]
-        self.assertRegex(digest, r"^sha256:[0-9a-f]{64}$")
-        digest_ref = "${{ env.BUILDKIT_DIGEST }}"
-        jobs = workflow["jobs"]
-        mirror = next(step for step in jobs["toolchain-image"]["steps"]
-                      if step.get("name") == "Mirror pinned BuildKit to GHCR")
-        self.assertEqual(mirror["env"]["SOURCE_IMAGE"], f"mirror.gcr.io/moby/buildkit@{digest_ref}")
-        self.assertIn('docker buildx imagetools create --tag "$tag" "$SOURCE_IMAGE"', mirror["run"])
-        for job in ("build", "publish"):
-            with self.subTest(job=job):
-                builders = [step["with"] for step in jobs[job]["steps"]
-                            if step.get("uses", "").startswith("docker/setup-buildx-action@")]
-                self.assertEqual(len(builders), 1)
-                self.assertEqual(builders[0]["driver-opts"],
-                                 f"image=ghcr.io/onesyue/buildkit:buildx-stable-1@{digest_ref}")
-                self.assertIn('[registry."docker.io"]\n  mirrors = ["mirror.gcr.io"]',
-                              builders[0]["buildkitd-config-inline"])
+        mirror = buildkit_mirror_step()
+        self.assertNotIn("if", mirror)
+        source = mirror["env"]["SOURCE_IMAGE"]
+        self.assertRegex(source, r"\Amirror\.gcr\.io/moby/buildkit@sha256:[0-9a-f]{64}\Z")
+        digest = source.split("@")[1]
+        expected_image = f"image=ghcr.io/onesyue/buildkit:buildx-stable-1@{digest}"
+        product_builders = []
+        for workflow, job, steps in workflow_job_steps():
+            for step in steps:
+                if not step.get("uses", "").startswith("docker/setup-buildx-action@"):
+                    continue
+                with self.subTest(workflow=workflow, job=job, step=step.get("name")):
+                    options = step.get("with", {})
+                    self.assertEqual(options.get("driver-opts"), expected_image)
+                    if workflow == WORKFLOW.name and job in ("build", "publish"):
+                        product_builders.append(job)
+                        self.assertIn('[registry."docker.io"]\n  mirrors = ["mirror.gcr.io"]',
+                                      options["buildkitd-config-inline"])
+        self.assertCountEqual(product_builders, ["build", "publish"])
         self.assertIn(f"image: {qemu_image}", self.workflow)
         self.assertNotRegex(
             self.workflow,
@@ -1531,21 +1544,63 @@ class BuildPolicyTest(unittest.TestCase):
             r"(?m)^\s+driver-opts:\s+image=moby/buildkit:[^@\s]+\s*$",
         )
 
+    def test_buildkit_mirror_skips_only_a_verified_tag_and_checks_the_copy(self) -> None:
+        script = buildkit_mirror_step()["run"]
+        pinned_index = "pinned fixture index"
+        digest = hashlib.sha256(pinned_index.encode()).hexdigest()
+        source = f"mirror.gcr.io/moby/buildkit@sha256:{digest}"
+        tag = "ghcr.io/onesyue/buildkit:buildx-stable-1"
+        inspect = f"buildx imagetools inspect --raw {tag}"
+        create = f"buildx imagetools create --tag {tag} {source}"
+        docker_stub = r"""
+            docker() {
+              printf '%s\n' "$*" >> calls
+              case "$3" in
+                inspect)
+                  if [[ -f copied ]]; then index=$AFTER; else index=$BEFORE; fi
+                  [[ -n "$index" ]] && printf '%s' "$index"
+                  ;;
+                create)
+                  [[ "$COPY_RESULT" == 0 ]] && touch copied
+                  ;;
+                *) return 1 ;;
+              esac
+            }
+        """
+        copy_calls = [inspect, create, inspect]
+        cases = (
+            ("matching tag", pinned_index, "", 0, 0, [inspect]),
+            ("drifted tag", "old index", pinned_index, 0, 0, copy_calls),
+            ("missing tag", "", pinned_index, 0, 0, copy_calls),
+            ("copy failed", "old index", "", 1, 1, [inspect, create]),
+            ("readback failed", "old index", "", 0, 1, copy_calls),
+            ("readback mismatch", "old index", "wrong index", 0, 1, copy_calls),
+        )
+        for name, before, after, copy_result, status, calls in cases:
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as tmp:
+                result = subprocess.run(
+                    ["bash", "-c", docker_stub + script], cwd=tmp, capture_output=True, text=True,
+                    env={**os.environ, "SOURCE_IMAGE": source, "BEFORE": before, "AFTER": after,
+                         "COPY_RESULT": str(copy_result)},
+                )
+                self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+                self.assertEqual((Path(tmp) / "calls").read_text().splitlines(), calls)
+
     def test_ghcr_login_precedes_buildx_setup_in_every_job(self) -> None:
-        for path in sorted(WORKFLOW_DIR.glob("*.yml")):
-            jobs = yaml.safe_load(path.read_text())["jobs"]
-            for job, definition in jobs.items():
-                logged_in = False
-                for step in definition.get("steps", []):
-                    action = step.get("uses", "")
-                    if (action.startswith("docker/login-action@") and
-                            step.get("name") == "Login to GHCR" and
-                            step.get("with", {}).get("registry") == "ghcr.io" and
-                            "if" not in step):
+        for workflow, job, steps in workflow_job_steps():
+            logged_in = False
+            for step in steps:
+                action = step.get("uses", "")
+                if action.startswith("docker/login-action@"):
+                    options = step.get("with", {})
+                    if ("if" not in step and options.get("registry") == "ghcr.io"
+                            and (options.get("username") or "").strip()
+                            and (options.get("password") or "").strip()
+                            and not options.get("logout")):
                         logged_in = True
-                    if action.startswith("docker/setup-buildx-action@"):
-                        with self.subTest(workflow=path.name, job=job):
-                            self.assertTrue(logged_in, "Buildx setup requires a prior GHCR login")
+                if action.startswith("docker/setup-buildx-action@"):
+                    with self.subTest(workflow=workflow, job=job):
+                        self.assertTrue(logged_in, "Buildx setup requires a prior GHCR login")
 
     def test_promotion_is_bound_to_trusted_default_branch_input_gate(self) -> None:
         # P2 #11 (2026-09-24): "still exact default-branch HEAD" became "on the default

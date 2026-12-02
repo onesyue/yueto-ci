@@ -195,6 +195,26 @@ class ContextAndArgsTest(unittest.TestCase):
 
 
 class RecipePinTest(unittest.TestCase):
+    def test_buildkit_digest_change_in_build_job_invalidates_recipe(self) -> None:
+        workflow = (ROOT / ".github/workflows/build.yml").read_text(encoding="utf-8")
+        build = FP.BUILD_JOB.search(workflow)
+        assert build is not None, "jobs.build missing"
+        pin = re.search(
+            r"(?m)^ *driver-opts: image=ghcr\.io/onesyue/buildkit:buildx-stable-1@sha256:([0-9a-f]{64})$",
+            build.group(),
+        )
+        assert pin is not None, "jobs.build needs a literal BuildKit pin for recipe hashing"
+        # Change a single digest nibble in jobs.build, leaving the mirror and publish untouched.
+        offset = build.start() + pin.start(1)
+        nibble = "1" if workflow[offset] == "0" else "0"
+        changed = workflow[:offset] + nibble + workflow[offset + 1 :]
+        installer = "scripts/install-verified-buildx.sh"
+        toolchain = {installer: (ROOT / installer).read_text(encoding="utf-8")}
+        self.assertNotEqual(
+            FP.recipe(ENTRY, workflow, toolchain)["fingerprint"],
+            FP.recipe(ENTRY, changed, toolchain)["fingerprint"],
+        )
+
     def test_identity_values_are_names_only_and_pins_change_the_reuse_recipe(self) -> None:
         entry = json.loads((ROOT / "services.json").read_text(encoding="utf-8"))[0]
         text = (ROOT / ".github/workflows/build.yml").read_text(encoding="utf-8")
