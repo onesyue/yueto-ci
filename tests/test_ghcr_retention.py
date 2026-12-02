@@ -329,7 +329,7 @@ class MutationChecks(unittest.TestCase):
 
     def test_young_untagged_is_deleted_when_the_age_guard_is_removed(self):
         module = load()
-        module.MIN_AGE_DAYS = -1
+        module.AGE_DAYS = -1
         fake = FakeGhcr({TOOLCHAIN: [version(1, 0)], LOCALE: []})
         Harness(fake).main("--package", TOOLCHAIN, module=module)
         self.assertEqual(fake.ids(TOOLCHAIN), set())

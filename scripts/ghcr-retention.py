@@ -13,7 +13,7 @@ package whose ``repository`` link is not GITHUB_REPOSITORY.
 
 Policy per package:
   * keep every TAGGED version, always;
-  * keep anything younger than MIN_AGE_DAYS (7); age is the NEWER of created_at
+  * keep anything younger than AGE_DAYS (7); age is the NEWER of created_at
     and updated_at;
   * keep digests listed in KEEP_DIGESTS (env, comma/whitespace separated,
     ``sha256:<64 hex>`` or bare 64 hex, default empty);
@@ -59,17 +59,22 @@ _spec.loader.exec_module(_shared)
 Client, ApiError, RateLimited, ConfigError = _shared.Client, _shared.ApiError, _shared.RateLimited, _shared.ConfigError
 newest, urllib_transport, REPO_RE = _shared.newest, _shared.urllib_transport, _shared.REPO_RE
 
+_CI_LIB = str(Path(__file__).resolve().parent / "lib")
+if _CI_LIB not in sys.path:
+    sys.path.insert(0, _CI_LIB)
+from ci_constants import GHCR_ORIGIN
+
 PACKAGES = ("yueops-ci-toolchain", "yueops-locale-consumer")
-MIN_AGE_DAYS = 7
+AGE_DAYS = 7
 READBACK_EVERY = 20
-DEFAULT_MAX_DELETES = 500
-REGISTRY_URL = "https://ghcr.io"
+DELETE_CAP = 500
+REGISTRY_URL = GHCR_ORIGIN
 MANIFEST_ACCEPT = ", ".join((
     "application/vnd.oci.image.index.v1+json", "application/vnd.oci.image.manifest.v1+json",
     "application/vnd.docker.distribution.manifest.list.v2+json",
     "application/vnd.docker.distribution.manifest.v2+json"))
 DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
-MAX_INDEX_DEPTH = 3
+INDEX_DEPTH = 3
 
 
 class ProtectionError(Exception):
@@ -112,7 +117,7 @@ def version_keep_reason(version, now, keep_digests, protected_digests) -> str:
     stamp = newest(version.get("created_at"), version.get("updated_at"))
     if stamp is None:
         return "no-timestamp"
-    if stamp >= now - timedelta(days=MIN_AGE_DAYS):
+    if stamp >= now - timedelta(days=AGE_DAYS):
         return "young"
     return ""
 
@@ -166,7 +171,7 @@ def protected_children(registry, package, roots):
             seen.add(child_digest)
             protected.add(child_digest)
             media_type = str(child.get("mediaType", ""))
-            if depth + 1 < MAX_INDEX_DEPTH and ("index" in media_type or "manifest.list" in media_type):
+            if depth + 1 < INDEX_DEPTH and ("index" in media_type or "manifest.list" in media_type):
                 queue.append((child_digest, depth + 1))
     return protected
 
@@ -191,7 +196,7 @@ class Result:
 
 
 def prune_package(client, registry, base, package, repo, now, keep_digests, result,
-                  dry_run=False, readback_every=READBACK_EVERY, max_deletes=DEFAULT_MAX_DELETES):
+                  dry_run=False, readback_every=READBACK_EVERY, max_deletes=DELETE_CAP):
     if package not in PACKAGES:
         raise ConfigError(f"package {package!r} is outside the allowlist")
     path = f"{base}/packages/container/{package}"
@@ -255,7 +260,7 @@ def prune_package(client, registry, base, package, repo, now, keep_digests, resu
 
 def _versions(client, path):
     versions = []
-    for page in range(1, _shared.MAX_PAGES + 1):
+    for page in range(1, _shared.PAGE_CAP + 1):
         _, data = client.request("GET", f"{path}/versions", {"state": "active", "per_page": 100, "page": page})
         batch = data or []
         versions.extend(batch)
@@ -302,7 +307,7 @@ def main(argv=None, env=None, transport=urllib_transport, sleep=time.sleep, now=
     parser.add_argument("--dry-run", action="store_true",
                         default=env.get("RETENTION_DRY_RUN", "").lower() in ("1", "true", "yes"))
     parser.add_argument("--readback-every", type=int, default=READBACK_EVERY)
-    parser.add_argument("--max-deletes", type=int, default=DEFAULT_MAX_DELETES)
+    parser.add_argument("--max-deletes", type=int, default=DELETE_CAP)
     args = parser.parse_args(argv)
     try:
         token = env.get("GITHUB_TOKEN", "")

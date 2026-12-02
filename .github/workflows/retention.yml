@@ -14,8 +14,7 @@ name: Retention
 #            to private repos and are out of scope (see scripts/ghcr-retention.py).
 #
 # Scheduled runs delete. A manual dispatch defaults to dry_run so a first
-# look deletes nothing. Repository variables RETENTION_KEEP_SHAS,
-# RETENTION_KEEP_RUN_IDS and RETENTION_KEEP_DIGESTS (default empty) pin
+# look deletes nothing. workflow_dispatch inputs keep_shas / keep_run_ids / keep_digests pin
 # release evidence for the scheduled runs.
 
 on:
@@ -69,8 +68,8 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RETENTION_DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
-          KEEP_SHAS: ${{ inputs.keep_shas || vars.RETENTION_KEEP_SHAS || '' }}
-          KEEP_RUN_IDS: ${{ inputs.keep_run_ids || vars.RETENTION_KEEP_RUN_IDS || '' }}
+          KEEP_SHAS: ${{ inputs.keep_shas || '' }}
+          KEEP_RUN_IDS: ${{ inputs.keep_run_ids || '' }}
         run: python3 scripts/actions-retention.py
 
   ghcr:
@@ -90,5 +89,5 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RETENTION_DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
-          KEEP_DIGESTS: ${{ inputs.keep_digests || vars.RETENTION_KEEP_DIGESTS || '' }}
+          KEEP_DIGESTS: ${{ inputs.keep_digests || '' }}
         run: python3 scripts/ghcr-retention.py
