@@ -641,6 +641,7 @@ class VerifiedBuildxTest(unittest.TestCase):
         self.assertEqual(set(consumers), {
             ("build.yml", "build:"),
             ("build.yml", "publish:"),
+            ("build.yml", "toolchain-image:"),
             ("image-rescan.yml", "scan:"),
         })
 
