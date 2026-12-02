@@ -21,13 +21,14 @@ on:
           # authored here, never from a red release validation (yueboard #415,
           # b211f4af 2026-11-28).
           - help-center
+          - visual
 
 permissions:
   contents: read
   packages: read
 
 concurrency:
-  group: board-visual-capture
+  group: board-visual-capture-${{ inputs.spec || 'default' }}
   cancel-in-progress: false
 
 jobs:
@@ -88,7 +89,7 @@ jobs:
           VISUAL_SPEC: ${{ inputs.spec }}
         run: |
           set -euo pipefail
-          case "$VISUAL_SPEC" in plan-change-confirm|gift-ledger|help-center) ;; *) exit 1 ;; esac
+          case "$VISUAL_SPEC" in plan-change-confirm|gift-ledger|help-center|visual) ;; *) exit 1 ;; esac
           test "$(git rev-parse HEAD)" = "$EXPECTED_SOURCE"
           command -v psql
           corepack enable
@@ -102,7 +103,7 @@ jobs:
           from pathlib import Path
           spec = os.environ['VISUAL_SPEC']
           files = sorted(Path(f'test/e2e/specs/__screenshots__/{spec}.spec.ts').glob('*-linux.png'))
-          expected = {'plan-change-confirm': 4, 'gift-ledger': 4, 'help-center': 12}[spec]
+          expected = {'plan-change-confirm': 4, 'gift-ledger': 4, 'help-center': 12, 'visual': 8}[spec]
           assert len(files) == expected
           receipt = {'source': os.environ['EXPECTED_SOURCE'], 'workflow': os.environ['GITHUB_SHA'],
                      'run': os.environ['GITHUB_RUN_ID'], 'scope': f'{spec} only; capture, not release acceptance',
