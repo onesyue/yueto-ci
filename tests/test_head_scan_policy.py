@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import importlib.util
 import io
@@ -254,7 +255,10 @@ class ResolveHeadsTest(unittest.TestCase):
         def runner(argv, **kwargs):
             seen.append(list(argv))
             self.assertNotIn(TOKEN, " ".join(argv))
-            self.assertEqual(kwargs["env"]["GIT_CONFIG_VALUE_0"], f"AUTHORIZATION: bearer {TOKEN}")
+            expected_auth = base64.b64encode(f"x-access-token:{TOKEN}".encode("utf-8")).decode("ascii")
+            self.assertEqual(kwargs["env"]["GIT_TERMINAL_PROMPT"], "0")
+            self.assertEqual(kwargs["env"]["GIT_CONFIG_KEY_0"], "http.https://github.com/.extraheader")
+            self.assertEqual(kwargs["env"]["GIT_CONFIG_VALUE_0"], f"AUTHORIZATION: basic {expected_auth}")
             self.assertEqual(argv[0], "git")
             self.assertEqual(argv[1], "ls-remote")
             self.assertTrue(argv[2].startswith("https://github.com/onesyue/"))

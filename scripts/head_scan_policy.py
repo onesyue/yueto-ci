@@ -13,6 +13,7 @@ process reads the findings it turns into one line per finding.
 from __future__ import annotations
 
 import argparse
+import base64
 import importlib.util
 import json
 import os
@@ -317,10 +318,12 @@ def resolve_heads(runner=None) -> str:
     unknown = [repo for repo in HEAD_REPOS if repo not in module.REPOS]
     if unknown:
         raise PolicyError("head-scan: head repository is not a sibling")
+    auth = base64.b64encode(f"x-access-token:{token}".encode("utf-8")).decode("ascii")
     env = os.environ.copy()
+    env["GIT_TERMINAL_PROMPT"] = "0"
     env["GIT_CONFIG_COUNT"] = "1"
-    env["GIT_CONFIG_KEY_0"] = "http.extraheader"
-    env["GIT_CONFIG_VALUE_0"] = f"AUTHORIZATION: bearer {token}"
+    env["GIT_CONFIG_KEY_0"] = f"http.{GITHUB_HTTPS_ORIGIN}/.extraheader"
+    env["GIT_CONFIG_VALUE_0"] = f"AUTHORIZATION: basic {auth}"
     lines = []
     for repo in HEAD_REPOS:
         argv = [
