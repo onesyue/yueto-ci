@@ -16,6 +16,8 @@ import textwrap
 import unittest
 from pathlib import Path
 
+import yaml
+
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW_DIR = ROOT / ".github" / "workflows"
@@ -1500,16 +1502,25 @@ class BuildPolicyTest(unittest.TestCase):
             "mirror.gcr.io/tonistiigi/binfmt:latest@sha256:"
             "400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0"
         )
-        buildkit_image = (
-            "mirror.gcr.io/moby/buildkit:buildx-stable-1@sha256:"
-            "2f5adac4ecd194d9f8c10b7b5d7bceb5186853db1b26e5abd3a657af0b7e26ec"
-        )
+        workflow = yaml.safe_load(WORKFLOW.read_text())
+        digest = workflow["env"]["BUILDKIT_DIGEST"]
+        self.assertRegex(digest, r"^sha256:[0-9a-f]{64}$")
+        digest_ref = "${{ env.BUILDKIT_DIGEST }}"
+        jobs = workflow["jobs"]
+        mirror = next(step for step in jobs["toolchain-image"]["steps"]
+                      if step.get("name") == "Mirror pinned BuildKit to GHCR")
+        self.assertEqual(mirror["env"]["SOURCE_IMAGE"], f"mirror.gcr.io/moby/buildkit@{digest_ref}")
+        self.assertIn('docker buildx imagetools create --tag "$tag" "$SOURCE_IMAGE"', mirror["run"])
+        for job in ("build", "publish"):
+            with self.subTest(job=job):
+                builders = [step["with"] for step in jobs[job]["steps"]
+                            if step.get("uses", "").startswith("docker/setup-buildx-action@")]
+                self.assertEqual(len(builders), 1)
+                self.assertEqual(builders[0]["driver-opts"],
+                                 f"image=ghcr.io/onesyue/buildkit:buildx-stable-1@{digest_ref}")
+                self.assertIn('[registry."docker.io"]\n  mirrors = ["mirror.gcr.io"]',
+                              builders[0]["buildkitd-config-inline"])
         self.assertIn(f"image: {qemu_image}", self.workflow)
-        self.assertIn(f"driver-opts: image={buildkit_image}", self.workflow)
-        self.assertEqual(self.workflow.count(f"driver-opts: image={buildkit_image}"),
-                         self.workflow.count('buildkitd-config-inline: |\n'
-                                             '            [registry."docker.io"]\n'
-                                             '              mirrors = ["mirror.gcr.io"]\n'))
         self.assertNotRegex(
             self.workflow,
             r"(?m)^\s+image:\s+(?:docker\.io/)?tonistiigi/binfmt:[^@\s]+\s*$",
@@ -1518,6 +1529,22 @@ class BuildPolicyTest(unittest.TestCase):
             self.workflow,
             r"(?m)^\s+driver-opts:\s+image=moby/buildkit:[^@\s]+\s*$",
         )
+
+    def test_ghcr_login_precedes_buildx_setup_in_every_job(self) -> None:
+        for path in sorted(WORKFLOW_DIR.glob("*.yml")):
+            jobs = yaml.safe_load(path.read_text())["jobs"]
+            for job, definition in jobs.items():
+                logged_in = False
+                for step in definition.get("steps", []):
+                    action = step.get("uses", "")
+                    if (action.startswith("docker/login-action@") and
+                            step.get("name") == "Login to GHCR" and
+                            step.get("with", {}).get("registry") == "ghcr.io" and
+                            "if" not in step):
+                        logged_in = True
+                    if action.startswith("docker/setup-buildx-action@"):
+                        with self.subTest(workflow=path.name, job=job):
+                            self.assertTrue(logged_in, "Buildx setup requires a prior GHCR login")
 
     def test_promotion_is_bound_to_trusted_default_branch_input_gate(self) -> None:
         # P2 #11 (2026-09-24): "still exact default-branch HEAD" became "on the default
