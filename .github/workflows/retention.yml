@@ -1,0 +1,93 @@
+name: Retention
+
+# Recurring GitHub retention so old Actions records and untagged GHCR versions
+# do not regrow (t1573u / t1604u / t1608u). Two independent jobs: a failure or
+# rate-limit stop in one never skips the other. Each job uses only this
+# workflow's own GITHUB_TOKEN with the narrowest grant; no PAT is read or minted.
+#
+#   actions: completed runs and artifacts older than 30 days, caches not
+#            accessed for 7 days. Incomplete runs, anything younger, and
+#            KEEP_SHAS / KEEP_RUN_IDS are never deleted.
+#   ghcr:    untagged versions older than 7 days of yueops-ci-toolchain and
+#            yueops-locale-consumer only. Tagged versions, anything younger
+#            and KEEP_DIGESTS are never deleted. The service images are linked
+#            to private repos and are out of scope (see scripts/ghcr-retention.py).
+#
+# Scheduled runs delete. A manual dispatch defaults to dry_run so a first
+# look deletes nothing. workflow_dispatch inputs keep_shas / keep_run_ids / keep_digests pin
+# release evidence for the scheduled runs.
+
+on:
+  schedule:
+    - cron: '23 4 * * 0'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'List what would be deleted without deleting'
+        required: false
+        type: boolean
+        default: true
+      keep_shas:
+        description: 'Extra head SHAs to keep (comma separated)'
+        required: false
+        type: string
+        default: ''
+      keep_run_ids:
+        description: 'Extra run ids to keep (comma separated)'
+        required: false
+        type: string
+        default: ''
+      keep_digests:
+        description: 'Extra GHCR digests to keep (comma separated sha256:...)'
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: retention
+  cancel-in-progress: false
+
+jobs:
+  actions:
+    name: Prune Actions runs, artifacts and caches
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - name: Checkout retention scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Prune
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RETENTION_DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+          KEEP_SHAS: ${{ inputs.keep_shas || '' }}
+          KEEP_RUN_IDS: ${{ inputs.keep_run_ids || '' }}
+        run: python3 scripts/actions-retention.py
+
+  ghcr:
+    name: Prune untagged GHCR versions
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout retention scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Prune
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RETENTION_DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+          KEEP_DIGESTS: ${{ inputs.keep_digests || '' }}
+        run: python3 scripts/ghcr-retention.py
