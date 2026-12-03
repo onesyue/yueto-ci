@@ -1151,6 +1151,7 @@ class BuildPolicyTest(unittest.TestCase):
                 "image-rescan.yml",
                 "policy-ci.yml",
                 "quality-ratchet.yml",
+                "retention.yml",
                 "weekly-scan-deadman.yml",
                 "weekly-vuln-sbom.yml",
                 "yueops-master-validate.yml",
@@ -1302,6 +1303,36 @@ class BuildPolicyTest(unittest.TestCase):
             self.workflow,
         )
         self.assertNotIn("promote.yml", self.readme)
+
+        # Weekly retention deletes old Actions records and untagged toolchain
+        # GHCR versions. It is not a product build or promote path: no
+        # build-push-action, no imagetools, no cosign, no promote. packages:
+        # write is only on the ghcr job so the workflow token can delete
+        # untagged yueops-ci-toolchain / yueops-locale-consumer versions.
+        retention = (WORKFLOW_DIR / "retention.yml").read_text(encoding="utf-8")
+        retention_code = "\n".join(
+            line
+            for line in retention.splitlines()
+            if not line.lstrip().startswith("#")
+        )
+        self.assertIn("permissions:\n  contents: read\n", retention)
+        self.assertIn("      actions: write\n", retention)
+        self.assertIn("      packages: write\n", retention)
+        self.assertIn("python3 scripts/actions-retention.py", retention_code)
+        self.assertIn("python3 scripts/ghcr-retention.py", retention_code)
+        self.assertNotIn("vars.", retention_code)
+        for forbidden in (
+            "build-push-action",
+            "imagetools create",
+            "cosign",
+            "promote",
+            "id-token: write",
+            "pull_request_target",
+            "docker push",
+            "gh release",
+        ):
+            with self.subTest(retention_forbidden=forbidden):
+                self.assertNotIn(forbidden, retention_code)
 
         # The unattended scanner is a read-only consumer of promoted images,
         # never a second delivery path.
