@@ -12,6 +12,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -22,18 +23,50 @@ from pytest_shards.support import encoded, sha
 from pytest_shards.timing import detach_ordinary_weights
 
 
+def _remove_signer_home(home):
+    try:
+        if gpgconf := shutil.which("gpgconf"):
+            subprocess.run([gpgconf, "--homedir", str(home), "--kill", "gpg-agent"],
+                           check=True, capture_output=True)
+        else:
+            # A partial setup might not have started an agent. Do not start one to kill it.
+            subprocess.run(["gpg-connect-agent", "--homedir", str(home), "--no-autostart",
+                            "KILLAGENT", "/bye"], capture_output=True)
+    finally:
+        shutil.rmtree(home, ignore_errors=True)
+
+
+def _signer_agent_running(home):
+    if sys.platform == "linux":
+        option = os.fsencode(home)
+        for cmdline in Path("/proc").glob("[0-9]*/cmdline"):
+            try:
+                args = cmdline.read_bytes().split(b"\0")
+            except (FileNotFoundError, ProcessLookupError, PermissionError):
+                continue
+            if any(flag == b"--homedir" and value == option for flag, value in zip(args, args[1:])):
+                return True
+        return False
+    commands = subprocess.check_output(["ps", "-axww", "-o", "command="], text=True)
+    for command in commands.splitlines():
+        args = command.partition(" --homedir ")[2]
+        if args == str(home) or args.startswith(f"{home} "):
+            return True
+    return False
+
 
 class ShardPrimitives(unittest.TestCase):
     _signer_cache = None
 
     def _signer(self):
-        cached = type(self)._signer_cache
+        cached = self._signer_cache
         if cached is not None:
             return cached
         gpg = shutil.which("gpg")
         if gpg is None:
             raise AssertionError("gpg is required to prove signature admission")
         home = Path(tempfile.mkdtemp(prefix="shard-signer-"))
+        self.addCleanup(self._cleanup_signer, home)
         home.chmod(0o700)
         env = dict(os.environ, GNUPGHOME=str(home))
         subprocess.run(
@@ -47,9 +80,24 @@ class ShardPrimitives(unittest.TestCase):
             if line.startswith(b"fpr:"))
         key = subprocess.check_output([gpg, "--export", fingerprint], env=env)
         cached = {"gpg": gpg, "home": str(home), "fingerprint": fingerprint, "key": key}
-        type(self)._signer_cache = cached
+        self._signer_cache = cached
         return cached
+
+    def _cleanup_signer(self, home):
+        try:
+            _remove_signer_home(home)
+        finally:
+            self._signer_cache = None
+
     def setUp(self):
+        # Sibling tests call setUp directly and register doCleanups only after it succeeds.
+        try:
+            self._set_up()
+        except BaseException:
+            self.doCleanups()
+            raise
+
+    def _set_up(self):
         self.temporary = tempfile.TemporaryDirectory(prefix="pytest shards ")
         self.addCleanup(self.temporary.cleanup)
         self.base = Path(self.temporary.name).resolve()
@@ -558,6 +606,57 @@ class ShardPrimitives(unittest.TestCase):
         mismatched = [parts[0], dict(parts[1], collection_skips={"tests/test_a.py": "other"})]
         with self.assertRaisesRegex(ValueError, "collection skip mismatch"):
             require_reference_join(mismatched, joined["nodeids"], {})
+
+class ShardSignerCleanup(unittest.TestCase):
+    def test_signer_cleanup_stops_agent_and_removes_home(self):
+        fixture = ShardPrimitives()
+        self.addCleanup(fixture.doCleanups)
+        signer = fixture._signer()
+        home = Path(signer["home"])
+        self.addCleanup(lambda: _remove_signer_home(home) if home.exists() else None)
+        self.assertIs(fixture._signer(), signer)
+        self.assertTrue(home.is_dir())
+        self.assertTrue(_signer_agent_running(home), f"no agent started for {home}")
+
+        self.assertTrue(fixture.doCleanups())
+
+        self.assert_signer_cleaned(fixture, home)
+
+    def test_signer_cleanup_runs_when_manual_setup_fails(self):
+        class SignedFixture(ShardPrimitives):
+            sign_commits = True
+
+        fixture = SignedFixture()
+        self.addCleanup(fixture.doCleanups)
+        homes = []
+        check_output = subprocess.check_output
+
+        def fail_key_listing(argv, **kwargs):
+            if "--list-keys" not in argv:
+                return check_output(argv, **kwargs)
+            home = Path(kwargs["env"]["GNUPGHOME"])
+            homes.append(home)
+            self.addCleanup(lambda: _remove_signer_home(home) if home.exists() else None)
+            self.assertTrue(_signer_agent_running(home), f"no agent started for {home}")
+            raise subprocess.CalledProcessError(1, argv)
+
+        with patch.object(subprocess, "check_output", side_effect=fail_key_listing):
+            with self.assertRaises(subprocess.CalledProcessError):
+                fixture.setUp()
+
+        (home,) = homes
+        self.assert_signer_cleaned(fixture, home)
+
+    def assert_signer_cleaned(self, fixture, home):
+        deadline = time.monotonic() + 3
+        running = _signer_agent_running(home)
+        while running and time.monotonic() < deadline:
+            time.sleep(0.05)  # The kill request can return before the daemon exits.
+            running = _signer_agent_running(home)
+        self.assertEqual((running, home.exists()), (False, False),
+                         f"(agent running, home exists) for {home}")
+        self.assertIsNone(fixture._signer_cache)
+
 
 if __name__ == "__main__":
     unittest.main()
