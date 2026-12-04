@@ -44,6 +44,12 @@ def _board_with_floors(*floors: str) -> tuple[Path, list[str]]:
 
 
 class YueBoardSchemaFloorContract(unittest.TestCase):
+    def test_unused_migration_facts_reader_stays_removed(self):
+        self.assertFalse(
+            os.path.lexists(ROOT / "scripts" / "derive_contract_facts.py"),
+            "The retired standalone reader must not return to central policy",
+        )
+
     def test_candidate_may_match_or_raise_the_released_floor(self):
         contract = {"schema_floor": 10}
         check_yueboard_schema_floor("10", contract)
