@@ -142,8 +142,17 @@ jobs:
           root = Path('test/e2e/specs')
           shots = root / '__screenshots__'
           original = temp / 'board-original-screenshots'
-          if shots.exists():
-              shutil.move(shots, original)
+          # Move only the selected specs' baselines aside. The Board snapshot policy
+          # refuses to start without any committed Linux baseline, so moving the whole
+          # corpus made every capture fail (run 47240032060, 12-04).
+          for spec in specs:
+              if (shots / spec).exists():
+                  (original / spec).parent.mkdir(parents=True, exist_ok=True)
+                  shutil.move(shots / spec, original / spec)
+          def selected_spec(rel):
+              return any(rel == spec or rel.startswith(spec + '/') for spec in specs)
+          untouched = {str(p.relative_to(shots)): hashlib.sha256(p.read_bytes()).hexdigest()
+                       for p in shots.rglob('*-linux.png')} if shots.exists() else {}
           # Playwright treats positional filters as regexes against absolute file paths.
           filters = ['^' + re.escape(str((root / spec).resolve())) + '$' for spec in specs]
           subprocess.run(['pnpm', '--dir', 'test/e2e', 'exec', 'playwright', 'test',
@@ -158,8 +167,14 @@ jobs:
               for name in sorted(captured):
                   path = shots / spec / name
                   hashes[str(path.relative_to(shots))] = hashlib.sha256(path.read_bytes()).hexdigest()
-          if set(hashes) != {str(p.relative_to(shots)) for p in shots.rglob('*-linux.png')}:
+          others = {str(p.relative_to(shots)): hashlib.sha256(p.read_bytes()).hexdigest()
+                    for p in shots.rglob('*-linux.png') if not selected_spec(str(p.relative_to(shots)))}
+          if set(hashes) | set(others) != {str(p.relative_to(shots)) for p in shots.rglob('*-linux.png')} \
+                  or others != untouched:
               raise SystemExit('Capture produced Linux screenshots outside the selected specs')
+          # The artifact carries only the selected specs' views.
+          for rel in others:
+              (shots / rel).unlink()
           receipt = {'source': os.environ['EXPECTED_SOURCE'], 'workflow': os.environ['GITHUB_SHA'],
                      'run': os.environ['GITHUB_RUN_ID'], 'scope': 'review evidence', 'specs': specs, 'files': hashes}
           Path('visual-capture.json').write_text(json.dumps(receipt, indent=2) + '\n')
