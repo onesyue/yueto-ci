@@ -1618,7 +1618,12 @@ jobs:
           YUETO_HANDOFF_ATTEMPT: ${{ steps.handoff.outputs.built_attempt }}
         run: |
           set -euo pipefail
-          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=latest&per_page=100" |
+          # K60: the jobs listing is a read; a GitHub 5xx (run 47234694857:
+          # HTTP 502 on this call failed train15 after all 43 jobs passed) is
+          # retried, bounded. 4xx and parse errors still fail on attempt 1.
+          source scripts/ci-retry.sh
+          jobs_pages=$(ci_retry 5 15 5 gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=latest&per_page=100")
+          printf '%s' "$jobs_pages" |
             python3 scripts/service-validation.py collect "$RUNNER_TEMP/ops-admission/ops-admission.json" >> "$GITHUB_OUTPUT"
 
       - name: Checkout exact Ops objects for independent evidence verification
