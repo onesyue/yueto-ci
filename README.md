@@ -10,8 +10,8 @@ for its existing root caller.
 [services.json](services.json) defines image targets. Frontends ship inside
 their backend images (负责人 decision AX03-A, 2026-10-30); the former scratch
 UI units `ui-*` are retired and must not be re-registered.
-[validation-targets.json](validation-targets.json) defines source-only targets
-(YueLink and `yue-node-validation`, which never enter the image matrix).
+[validation-targets.json](validation-targets.json) defines the source-only
+`yue-node-validation` target, which never enters the image matrix.
 The only release workflow is [build.yml](.github/workflows/build.yml): validate,
 build, sign, attest, then explicitly promote. Candidate builds may overlap
 validation, but publication requires both the complete validation matrix and its
@@ -90,12 +90,9 @@ version/digest, PG15 and rule exclusions remain pinned in the workflow.
 
 ## Explicit validation and cache reuse
 
-The disabled source-poll workflow and its self-rearm chain are retired.
 Use `scripts/ci-check.sh` for validation-only runs, or the root workspace's
 signed `scripts/ship.sh` flow for an authorized release. A source push alone
 is not a promise that validation or publication will run automatically.
-The obsolete root `kick-builds.sh` poll caller is retired in the paired root PR.
-No replacement unattended publication trigger is introduced.
 
 Go installs use pinned compilers with `setup-go`'s combined cache disabled.
 Explicit module/compiler caches are available only to hosted master runs whose
@@ -262,13 +259,14 @@ consumes its diagnostic artifacts, so no scheduled probe or artifact upload rema
 ## Observers outside production
 
 [alert-chain-deadman.yml](.github/workflows/alert-chain-deadman.yml) reads the
-bastion heartbeat with the canonical evaluator and records failures in the workflow
-summary and error annotations, keeping a failed run. Its nominal 30-minute GitHub cron is supplementary evidence,
+heartbeat from the native `panel_host_public` role with the canonical evaluator
+and records failures in the workflow summary and error annotations, keeping a
+failed run. Its nominal 30-minute GitHub cron is supplementary evidence,
 not the alert SLA. The dated 100-run September11–26 sample had 1.72–6.93-hour
 gaps (median3.53h, P90 5.36h); it is not a current measurement. The panel's native
 `panel-alert-chain-deadman.timer`, every ten minutes with direct Telegram and
 VERSION3 issue-code-set deduplication, owns the ≤45min +10min detection target.
-`--max-age-seconds 2700` is freshness, not cadence; the bastion emits every five
+`--max-age-seconds 2700` is freshness, not cadence; the emitter writes every five
 minutes. Keep the 30-minute cron and freshness threshold; scheduling delay is
 not a reason to weaken stale-heartbeat detection. The maintained runbook is
 `docs/runbook/panel-alert-chain-deadman.md` in YueOps.
@@ -513,9 +511,7 @@ remains unknown. No workflow or private-repository Actions job is added.
 
 Historical receipt/parity artifacts are archived at
 `archive/merge-receipts-20261112` (pre-removal commit
-`539ab94ea15230045ff48ff5e29190cc471357a3`). Before merging this retirement PR,
-the coordinator must publish the signed archive tag; this PR-only lane creates
-and verifies it locally but does not push tags. The archive is evidence history,
+`539ab94ea15230045ff48ff5e29190cc471357a3`). The archive is evidence history,
 not a continuing audit input.
 
 ### Validate an exact candidate without publication
