@@ -67,13 +67,27 @@ class NativeNodeContractRef(unittest.TestCase):
         assert 'echo "yueboard_contract_ref=$yueboard_contract_ref"' in plan["run"]
         board = next(s for s in build["validate"]["steps"] if s.get("with", {}).get("path") == ".ci-yueboard")
         assert board["if"] == "matrix.validation == 'yue-node'"
-        assert board["with"]["ref"] == "${{ steps.siblings.outputs.yueboard }}"
+        assert board["with"]["ref"] == "${{ matrix.node_board_ref }}"
         siblings = next(s for s in build["validate"]["steps"] if s.get("id") == "siblings")
-        assert "matrix.validation == 'yue-node'" in siblings["if"]
-        verify = next(s for s in build["validate"]["steps"] if s.get("name") == "Verify YueBoard checkout matches siblings.lock")
+        assert "matrix.validation == 'yue-node'" not in siblings["if"]
+        verify = next(s for s in build["validate"]["steps"] if s.get("name") == "Verify YueBoard checkout matches the Node plan")
         assert verify["if"] == board["if"]
-        assert 'differs from siblings.lock' in verify["run"]
-        assert 'checked out YueBoard sibling SHA=' in verify["run"]
+        assert verify["env"]["PLANNED_YUEBOARD"] == board["with"]["ref"]
+        with tempfile.TemporaryDirectory() as workspace:
+            checkout_path = Path(workspace) / ".ci-yueboard"
+            subprocess.run(["git", "init", "-q", checkout_path], check=True)
+            subprocess.run(["git", "-C", checkout_path, "-c", "user.name=fixture",
+                            "-c", "user.email=fixture@example.com", "commit", "--no-gpg-sign",
+                            "--allow-empty", "-qm", "Board plan fixture"], check=True)
+            head = subprocess.check_output(["git", "-C", checkout_path, "rev-parse", "HEAD"], text=True).strip()
+            for ref in (head, "0" * 40, "master", ""):
+                with self.subTest(ref=ref):
+                    result = subprocess.run(["bash", "-c", verify["run"]], check=False,
+                                            env=dict(os.environ, GITHUB_WORKSPACE=workspace, PLANNED_YUEBOARD=ref),
+                                            capture_output=True, text=True)
+                    self.assertEqual(result.returncode == 0, ref == head, result.stderr)
+                    if ref == "0" * 40:
+                        self.assertIn("differs from the Node plan", result.stderr)
         capture = yaml.safe_load((workflows / "board-visual-capture.yml").read_text())["jobs"]["capture"]
         source = next(s for s in capture["steps"] if s.get("id") == "source")
         assert 'resolve-yueboard-ref --explicit="$YUEBOARD_CONTRACT_REF"' in source["run"]

@@ -2264,32 +2264,32 @@ class BuildPolicyTest(unittest.TestCase):
 
     def test_yue_node_and_yueops_use_the_resolved_yueboard_contract(self) -> None:
         self.assertIn(
-            "Checkout the locked YueBoard sibling",
+            "Checkout the YueBoard commit named by the Node plan",
             self.workflow,
         )
         checkout_start = self.workflow.index(
-            "- name: Checkout the locked YueBoard sibling"
+            "- name: Checkout the YueBoard commit named by the Node plan"
         )
         checkout_end = self.workflow.index(
-            "- name: Verify YueBoard checkout matches siblings.lock"
+            "- name: Verify YueBoard checkout matches the Node plan"
         )
         checkout_step = self.workflow[checkout_start:checkout_end]
         self.assertIn("if: matrix.validation == 'yue-node'\n", checkout_step)
         self.assertNotIn("yueops", checkout_step)
-        self.assertIn('ref: ${{ steps.siblings.outputs.yueboard }}', checkout_step)
+        self.assertIn('ref: ${{ matrix.node_board_ref }}', checkout_step)
         self.assertNotIn('needs.plan.outputs.yueboard_contract_ref', checkout_step)
         resolve_start = self.workflow.index("- name: Resolve sibling lock")
-        resolve_end = self.workflow.index("- name: Checkout the locked YueBoard sibling")
+        resolve_end = checkout_start
         resolve_step = self.workflow[resolve_start:resolve_end]
-        self.assertIn("matrix.validation == 'yue-node'", resolve_step)
+        self.assertNotIn("matrix.validation == 'yue-node'", resolve_step)
         self.assertLess(resolve_start, checkout_start)
         verify_start = checkout_end
         # Ops rows follow the signed plan, not the lock (tests/test_board_from_signed_plan.py).
         verify_end = self.workflow.index("- name: Resolve the YueBoard commit the signed Ops plan names")
         verify_step = self.workflow[verify_start:verify_end]
-        self.assertIn('echo "resolved YueBoard sibling SHA=${from_lock} (siblings.lock)"', verify_step)
-        self.assertIn('echo "checked out YueBoard sibling SHA=${actual}"', verify_step)
-        self.assertIn('differs from siblings.lock', verify_step)
+        self.assertIn('PLANNED_YUEBOARD: ${{ matrix.node_board_ref }}', verify_step)
+        self.assertIn('echo "checked out YueBoard SHA=${actual}"', verify_step)
+        self.assertIn('differs from the Node plan', verify_step)
         self.assertIn('yueboard_contract_ref: ${{ steps.plan.outputs.yueboard_contract_ref }}', self.workflow)
         self.assertIn('resolve-yueboard-ref --explicit="$YUEBOARD_CONTRACT_REF"', self.workflow)
         self.assertNotIn('yueboard_contract_pin', self.workflow)

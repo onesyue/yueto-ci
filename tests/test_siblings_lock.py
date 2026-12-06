@@ -27,6 +27,8 @@ DYNAMIC_REFS = {
     "${{ needs.plan.outputs.yueboard_contract_ref }}",
     # Ops tests run the Board the sealed admission names (test_board_from_signed_plan).
     "${{ steps.board.outputs.board }}",
+    # Node planning resolves the builder lock or exact dispatch SHA before checkout.
+    "${{ matrix.node_board_ref }}",
     "${{ github.event.inputs.ref }}",
     "${{ github.sha }}",
     "${{ steps.source.outputs.revision }}",
@@ -193,7 +195,7 @@ class SiblingCheckoutTest(unittest.TestCase):
                     self.assertNotIn("master", resolve["run"])
                 elif resolve is not None:
                     self.fail(f"{path.name} resolves a sibling lock it does not checkout")
-        self.assertEqual(lock_refs, 10)
+        self.assertEqual(lock_refs, 9)
 
     def test_resolve_output_keys_match_the_constant(self) -> None:
         self.assertEqual(

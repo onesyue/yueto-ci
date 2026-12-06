@@ -28,7 +28,10 @@ class ValidationOnlyTest(unittest.TestCase):
                     ['bash', 'scripts/plan-build-targets.sh', service, 'b' * 40],
                     cwd=ROOT, capture_output=True, text=True, check=True,
                 )
-                self.assertEqual(plan['validation_matrix'], json.loads(expected.stdout)['validation_matrix'])
+                expected_rows = json.loads(expected.stdout)['validation_matrix']
+                if service == 'yue-node':
+                    expected_rows = [row | {'node_board_ref': 'd' * 40} for row in expected_rows]
+                self.assertEqual(plan['validation_matrix'], expected_rows)
                 self.assertEqual(len(plan['validation_matrix']), count)
                 self.assertEqual(plan['matrix'], [])
                 self.assertIs(plan['has_builds'], False)

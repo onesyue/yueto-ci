@@ -635,6 +635,18 @@ alone does not necessarily configure Git authentication. The CLI does not
 change the user's global Git configuration. Hosted replay supplies its own
 isolated, temporary askpass as described below.
 
+### Node Board validation context
+
+A standalone Node dispatch defaults to the YueBoard commit in the dispatch's
+builder revision of `ci/siblings.lock`. It does not consult the Board image tag
+or wait for a Board deployment. Node validation checks the proto mirror and
+committed digest against that exact Board checkout. The selected SHA is part
+of the validation matrix and therefore the validation-evidence identity.
+Node-only validation or candidate builds can pass an exact
+`yueboard_contract_ref` for historical reproduction. Promotion must use the
+builder lock. In a multi-service run, the explicit input keeps its existing
+Ops/Board meaning; Node still uses the lock.
+
 ### B9-8 Board validation context (requires paired ship change)
 
 Ops dispatches must provide `yueboard_contract_ref`: the exact production Board

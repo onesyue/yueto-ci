@@ -815,6 +815,20 @@ class EvidenceProbeTest(unittest.TestCase):
         self.assertIn("matrix.board_role != 'e2e'", workflow)
         self.assertIn("validate-yueboard-e2e", EV.HOST_IMAGE_JOBS)
 
+    def test_node_board_matrix_input_binds_evidence_without_splitting_premerge_and_ship(self):
+        ref = "a" * 40
+        row = {"validation": "yue-node", "node_profile": "vless", "ref": ref, "node_board_ref": "b" * 40}
+        admission = {"identity": {"run_id": "1", "run_attempt": "1", "policy_revision": "c" * 40},
+                     "admission_sha256": "test", "ops_plan": None, "board_revision": "d" * 40,
+                     "validation_matrix": [row]}
+
+        def digest(value):
+            return EV.inputs_digest(value, [], "yue-node", "")
+
+        self.assertEqual(digest(admission), digest(admission | {"validation_only": True}))
+        self.assertNotEqual(digest(admission),
+                            digest(admission | {"validation_matrix": [row | {"node_board_ref": "e" * 40}]}))
+
     def test_bound_inputs_survive_only_run_bookkeeping_changes(self):
         context = {"run_id": "1", "run_attempt": "1", "policy_revision": "c" * 40}
         admission = {"identity": dict(context), "admission_sha256": "old",

@@ -112,10 +112,8 @@ def assert_desired_unchanged(snapshot):
                 '    return "fixture", os.environ["FIXTURE_PROMOTED"]\n')
             for targets, override, available, expected in [
                 (['yueops'], '', promoted, promoted + '|'),
-                (['yue-node'], '', promoted, promoted + '|'),
                 (['yueops'], explicit, '', explicit + '|'),
                 (['yueops'], 'master', promoted, None),
-                (['yue-node'], '', '', None),
                 (['yueops'], '', promoted + '\n' + explicit, None),
                 (['yueboard'], '', promoted, promoted + '|' + promoted),
                 (['yueboard', 'yueops'], explicit, promoted, explicit + '|' + promoted),

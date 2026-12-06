@@ -119,9 +119,9 @@ class WorkflowWiring(unittest.TestCase):
         self.assertEqual(checkout["with"]["path"], ".ci-yueboard")
         verify = self.named("Verify YueBoard checkout matches the signed Ops plan")
         self.assertIn("differs from the signed Ops plan", verify["run"])
-        locked = self.named("Checkout the locked YueBoard sibling")
-        self.assertEqual(locked["if"], "matrix.validation == 'yue-node'")
-        self.assertEqual(self.named("Verify YueBoard checkout matches siblings.lock")["if"],
+        node_checkout = self.named("Checkout the YueBoard commit named by the Node plan")
+        self.assertEqual(node_checkout["if"], "matrix.validation == 'yue-node'")
+        self.assertEqual(self.named("Verify YueBoard checkout matches the Node plan")["if"],
                          "matrix.validation == 'yue-node'")
 
     def test_admission_is_downloaded_and_resolved_before_the_checkout(self) -> None:
@@ -135,7 +135,7 @@ class WorkflowWiring(unittest.TestCase):
 
     def test_no_step_runs_ops_against_the_lock_board(self) -> None:
         for step in self.steps:
-            if "steps.siblings.outputs.yueboard" in yaml.safe_dump(step):
+            if any(ref in yaml.safe_dump(step) for ref in ("steps.siblings.outputs.yueboard", "matrix.node_board_ref")):
                 self.assertEqual(step["if"], "matrix.validation == 'yue-node'", step["name"])
 
 

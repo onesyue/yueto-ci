@@ -160,7 +160,9 @@ def plan_script() -> str:
 class PlanPromotionGateTest(unittest.TestCase):
     """C3 + C2: execute the real plan step shell."""
 
-    def run_plan(self, resolve_branch: bool = False, **overrides: str) -> subprocess.CompletedProcess:
+    def run_plan(
+        self, resolve_branch: bool = False, *, board_lock: str | None = "d" * 40, **overrides: str
+    ) -> subprocess.CompletedProcess:
         with tempfile.TemporaryDirectory() as temp:
             output = Path(temp) / "out"
             output.touch()
@@ -173,8 +175,15 @@ class PlanPromotionGateTest(unittest.TestCase):
             for name in ("services.json", "validation-targets.json"):
                 (policy / name).symlink_to(ROOT / name)
             for name in ("plan-build-targets.sh", "authorize-yueboard-build-plan.sh",
-                         "freeze-build-plan.sh", "ci-retry.sh"):
+                         "freeze-build-plan.sh", "ci-retry.sh", "update-siblings-lock.py"):
                 (scripts / name).symlink_to(ROOT / "scripts" / name)
+            if board_lock is not None:
+                lock = policy / "ci/siblings.lock"
+                lock.parent.mkdir()
+                lock.write_text("\n".join(
+                    f"onesyue/yueboard {board_lock}" if row.startswith("onesyue/yueboard ") else row
+                    for row in (ROOT / "ci/siblings.lock").read_text().splitlines()
+                ) + "\n")
             shutil.copy(ROOT / "scripts/validate-native-node-contract.py", scripts)
             lib = scripts / "lib"
             lib.mkdir()
@@ -221,6 +230,51 @@ class PlanPromotionGateTest(unittest.TestCase):
             result.target_plan = (json.loads(target_plan.read_text())
                                   if target_plan.exists() else None)
             return result
+
+    def test_node_uses_an_immutable_board_ref_without_registry_access(self):
+        for mode, promote in (("true", "false"), ("false", "false"), ("false", "true")):
+            for explicit in ("", ("d" if promote == "true" else "e") * 40):
+                with self.subTest(mode=mode, promote=promote, explicit=explicit):
+                    result = self.run_plan(
+                        REF_OVERRIDE="b" * 40, VALIDATION_ONLY=mode, MANUAL_PROMOTE=promote,
+                        YUEBOARD_CONTRACT_REF=explicit, GHCR_USER="", GHCR_PASSWORD="",
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    board = explicit or "d" * 40
+                    self.assertIn(f"yueboard_contract_ref={board}", getattr(result, "outputs").splitlines())
+                    self.assertIn(f"resolved Node Board contract SHA={board}", result.stdout.splitlines())
+                    rows = getattr(result, "target_plan")["validation_matrix"]
+                    self.assertEqual({row["node_board_ref"] for row in rows}, {board})
+                    self.assertEqual({row["validation"] for row in rows}, {"yue-node"})
+
+    def test_node_rejects_mutable_or_missing_board_inputs(self):
+        for explicit, lock in (("master", "d" * 40), ("", None), ("", "not-a-sha")):
+            with self.subTest(explicit=explicit, lock=lock):
+                result = self.run_plan(
+                    REF_OVERRIDE="b" * 40, YUEBOARD_CONTRACT_REF=explicit, board_lock=lock,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(getattr(result, "outputs"), "")
+                self.assertIsNone(getattr(result, "target_plan"))
+
+    def test_node_promotion_cannot_override_the_reviewed_board_lock(self):
+        result = self.run_plan(
+            REF_OVERRIDE="b" * 40, YUEBOARD_CONTRACT_REF="e" * 40, MANUAL_PROMOTE="true",
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("must match siblings.lock", result.stderr)
+        self.assertEqual(getattr(result, "outputs"), "")
+
+    def test_all_keeps_node_lock_separate_from_promoted_board(self):
+        result = self.run_plan(SERVICE="all", REF_OVERRIDE="b" * 40)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        outputs = getattr(result, "outputs").splitlines()
+        self.assertIn("yueboard_contract_ref=" + "c" * 40, outputs)
+        self.assertIn("promoted_board_ref=" + "c" * 40, outputs)
+        rows = getattr(result, "target_plan")["validation_matrix"]
+        self.assertEqual({row.get("node_board_ref") for row in rows if row["validation"] == "yue-node"},
+                         {"d" * 40})
+        self.assertTrue(all("node_board_ref" not in row for row in rows if row["validation"] != "yue-node"))
 
     def test_ops_resolves_promoted_context_and_preserves_explicit_identity(self):
         default = self.run_plan(SERVICE="yueops", REF_OVERRIDE="a" * 40)
@@ -274,7 +328,7 @@ class PlanPromotionGateTest(unittest.TestCase):
         self.assertEqual(
             result.target_plan["validation_matrix"],
             [{"repo": "onesyue/yue-node", "ref": sha,
-              "validation": "yue-node", "node_profile": profile}
+              "validation": "yue-node", "node_profile": profile, "node_board_ref": "d" * 40}
              for profile in ("hy2", "vless")],
         )
         self.assertIn("has_builds=false", result.outputs)
