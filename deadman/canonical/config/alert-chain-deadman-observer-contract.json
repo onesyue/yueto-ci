@@ -13,7 +13,7 @@
     "max_age_seconds": 2700,
     "manual_missing_drill_input": "drill_missing",
     "schedule_liveness_audit_days": 45,
-    "local_manual_fallback_workflow": ".github/workflows/alert-chain-deadman.yml"
+    "local_manual_fallback_workflow": "retired"
   },
   "transport": {
     "host_role": "panel_host_public",

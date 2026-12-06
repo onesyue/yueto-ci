@@ -1,6 +1,6 @@
 {
   "repository": "onesyue/yueops",
-  "sha": "eff9a01b51626feec983e559e2da0846b7545da3",
+  "sha": "755dbd22556d9d8e70d8868f1a295b0d70439764",
   "copies": [
     {
       "source": "scripts/alert-chain-deadman-check.py",
@@ -10,7 +10,7 @@
     {
       "source": "config/alert-chain-deadman-observer-contract.json",
       "copy": "config/alert-chain-deadman-observer-contract.json",
-      "sha256": "ced926c41a0dd6bba2c91f26ad08f0ad00be621fe180e397e8a9eeb550b02559"
+      "sha256": "4bd21a1dda87a04e68160bf56d2e5d1b31055fb0e667f7a5a1db50856840fb6d"
     }
   ]
 }
