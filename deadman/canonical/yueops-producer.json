@@ -1,6 +1,6 @@
 {
   "repository": "onesyue/yueops",
-  "sha": "125a075a94f15dde651f20d0dc80ae3eaaf623bc",
+  "sha": "7f0373bc0a3d51334d3c56de8e9663bcc1ba5cae",
   "copies": [
     {
       "source": "scripts/alert-chain-deadman-check.py",
