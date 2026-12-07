@@ -1,6 +1,5 @@
 {
   "flags": [
-    {"name": "YUEOPS_REQUIRE_PRODUCER_CONTRACT", "kind": "switch", "default": "1", "workflows": ["build.yml"]},
     {"name": "YUEBOARD_MIGRATION_TEST_PRODUCTION_SCALE", "kind": "switch", "default": "1", "workflows": ["build.yml"]},
     {"name": "YUEBOARD_A11Y_SKIP", "kind": "switch", "default": "0", "scripts": ["board-validation.sh"]},
     {"name": "VALIDATION_ONLY", "kind": "switch", "default": "false", "input": "validation_only", "workflows": ["build.yml"]},
