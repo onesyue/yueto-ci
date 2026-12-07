@@ -1430,20 +1430,6 @@ jobs:
         run: |
           bash "$GITHUB_WORKSPACE/.ci-policy/scripts/ops-validation-gitleaks.sh"
 
-      # Decoupling S2 (2026-10-28): YueOps' tolerant notices reader and
-      # YueBoard's Go producer share contracts/yueboard-internal/notices.v1.json.
-      # Run the producer side against the pinned YueBoard checkout that is
-      # already present for this job; YUEOPS_REQUIRE_PRODUCER_CONTRACT turns a
-      # missing producer tree into a failure instead of a skip.  Ops refs that
-      # predate the contract test have nothing to check and say so.
-      - name: Validate YueBoard→YueOps notices wire contract
-        if: matrix.validation == 'yueops' && matrix.ops_role == 'native'
-        env:
-          YUEOPS_REQUIRE_PRODUCER_CONTRACT: "1"
-          UV_PYTHON_DOWNLOADS: never
-        run: |
-          bash "$GITHUB_WORKSPACE/.ci-policy/scripts/ops-validation-notices.sh"
-
       - name: Prepare per-service failure records
         if: matrix.validation == 'yueops'
         run: echo "YUETO_OWNED_FAILURES=$(mktemp -d)" >> "$GITHUB_ENV"

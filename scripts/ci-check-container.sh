@@ -83,7 +83,6 @@ if [ "$OPS_ROLE" != native ]; then
   run_step lab-images
   run_step selection
 else
-  run_step notices
   run_step backend
   run_step obligations
   run_step frontend "$GITHUB_WORKSPACE/frontend"

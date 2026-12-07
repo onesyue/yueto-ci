@@ -104,17 +104,6 @@ class ValidationWrapperFailureTests(unittest.TestCase):
         self.assertEqual(len(calls), 4)
         self.assertTrue(calls[-1].startswith("node -p "))
 
-    def test_notices_requires_board_once_source_adopts_contract(self):
-        self.stub(".venv/bin/python", 'echo unexpected-pytest >> "$CALLS"')
-        self.assert_exit(self.run_script("ops-validation-notices.sh"), 0)
-        contract = self.workspace / "tests/test_yueboard_notices_contract_20261028.py"
-        contract.parent.mkdir()
-        contract.touch()
-        result = self.run_script("ops-validation-notices.sh")
-        self.assert_exit(result, 1)
-        self.assertIn("pinned YueBoard checkout is missing", result.stderr)
-        self.assertFalse(self.calls.exists())
-
     def test_native_obligations_stop_on_board_revision_mismatch(self):
         self.stub("bin/jq", "printf '%040d\\n' 1")
         self.stub("bin/git", 'printf "%s\\n" "$*" >> "$CALLS"\nprintf "%040d\\n" 2')

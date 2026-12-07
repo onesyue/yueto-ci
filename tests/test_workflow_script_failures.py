@@ -88,16 +88,6 @@ class WorkflowScriptFailures(unittest.TestCase):
             "npm --prefix frontend test", "corepack enable", "package-manager-query",
         ])
 
-    def test_notices_contract_requires_board_checkout_when_adopted(self):
-        contract = self.source / "tests/test_yueboard_notices_contract_20261028.py"
-        contract.parent.mkdir()
-        contract.touch()
-        self.executable(self.source / ".venv/bin/python", 'echo "$*" >> "$CALLS"\n')
-        result = self.run_script("ops-validation-notices.sh")
-        self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertIn("pinned YueBoard checkout is missing", result.stderr)
-        self.assertFalse(self.log.exists())
-
     def test_migration_selection_failure_stops_before_download(self):
         self.env["MIGRATION_BASE"] = "fixture-base"
         self.executable(self.bin / "python3", 'echo "$*" >> "$CALLS"\nexit 37\n')

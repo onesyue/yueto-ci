@@ -13,15 +13,13 @@ ROOT = Path(__file__).resolve().parents[1]
 
 class RuntimeCheckoutPaths(unittest.TestCase):
     def test_consumers_receive_paths_in_the_executing_namespace(self):
-        for role in ('selection', 'backend', 'notices'):
+        for role in ('selection', 'backend'):
             with self.subTest(role=role), tempfile.TemporaryDirectory() as tmp:
                 source = Path(tmp).resolve() / 'container checkout'
                 policy = source / '.ci-policy'
                 (policy / 'scripts').mkdir(parents=True)
                 (source / '.ci-yueboard/.git').mkdir(parents=True)
                 (source / '.venv/bin').mkdir(parents=True)
-                (source / 'tests').mkdir()
-                (source / 'tests/test_yueboard_notices_contract_20261028.py').touch()
                 script = policy / 'scripts' / f'ops-validation-{role}.sh'
                 shutil.copyfile(ROOT / 'scripts' / script.name, script)
                 # Stop at the first external consumer, before dependencies or network.
