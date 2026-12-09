@@ -215,7 +215,7 @@ exit "${APT_EXIT:-0}"
         self.assertEqual(NODE.read_text().count('lib/apt-mirror-fallback.sh'), 2)
         self.assertEqual(BOARD.read_text().count('lib/apt-mirror-fallback.sh'), 6)
 
-    def test_probe_success_is_noop(self):
+    def test_probe_success_refreshes_lists_without_touching_sources(self):
         before = (self.sources / 'sources.list').read_text()
         result = self.run_helper(CURL_EXIT='0')
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -225,9 +225,14 @@ exit "${APT_EXIT:-0}"
         self.assertEqual((self.sources / 'sources.list.d' / 'ubuntu.sources').read_text(), SOURCES_BEFORE)
         self.assert_unchanged_outside_ubuntu_archives()
         self.assertEqual(self.text(self.curl_log), PROBE.format(codename='jammy') + '\n')
-        self.assertFalse(self.apt_log.exists())
-        self.assertFalse(self.sudo_log.exists())
+        # Stale runner-image lists 404 on superseded debs: lists are refreshed.
+        self.assertEqual(self.text(self.apt_log), UPDATE + '\n')
+        self.assertNotIn('tee', self.text(self.sudo_log))
         self.assertNotIn('POISON', self.text(self.order_log))
+
+    def test_probe_success_update_failure_fails_the_helper(self):
+        result = self.run_helper(CURL_EXIT='0', APT_EXIT='100')
+        self.assertNotEqual(result.returncode, 0)
 
     def test_probe_failure_rewrites_only_ubuntu_archive_hosts(self):
         for uid, label in (('0', 'root'), ('1001', 'sudo')):
@@ -365,9 +370,9 @@ exit "${APT_EXIT:-0}"
                 else:
                     self.assertNotIn('::notice::', result.stdout)
                     self.assertEqual((self.sources / 'sources.list').read_text(), before)
-                    self.assertNotIn('apt-get ' + UPDATE, lines)
                     if with_deps:
-                        self.assertLess(lines.index('curl ' + PROBE.format(codename='noble')), lines.index(install))
+                        self.assertLess(lines.index('curl ' + PROBE.format(codename='noble')), lines.index('apt-get ' + UPDATE))
+                        self.assertLess(lines.index('apt-get ' + UPDATE), lines.index(install))
                     else:
                         self.assertFalse(any(line.startswith('curl ') for line in lines))
 

@@ -3,7 +3,8 @@
 # No-op unless this process is root or has passwordless sudo. When
 # archive.ubuntu.com does not answer, rewrite only those Ubuntu archive hosts
 # (and security.ubuntu.com) to a reachable official HTTPS archive when available.
-# Other repositories, schemes, and an already-working probe stay untouched.
+# Other repositories and schemes stay untouched; the package lists are refreshed
+# even when the archive answers (stale runner-image lists 404 on superseded debs).
 #
 # Tests can point this at a fake curl and a temporary sources tree:
 #   YUETO_APT_CURL, YUETO_APT_GET, YUETO_APT_OS_RELEASE, YUETO_APT_SOURCES_DIR
@@ -49,7 +50,12 @@ yueto_apt_mirror_fallback() {
   esac
   probe_url="http://archive.ubuntu.com/ubuntu/dists/${codename}/InRelease"
   if "$curl_bin" -fsS --max-time 10 -o /dev/null "$probe_url"; then
-    return 0
+    # A reachable archive is not a fresh one: hosted runner images ship package
+    # lists that lag the archive, and `install --with-deps` then 404s on a
+    # superseded .deb (libcups2t64, runs 48324442940 and 48336828078). Refresh
+    # the lists on this path too; sources stay untouched.
+    yueto_apt_run "$apt_get" -o Acquire::Retries=3 -o Acquire::http::Timeout=20 update
+    return $?
   fi
 
   if [ ! -d "$sources_dir" ] || [ -L "$sources_dir" ]; then
