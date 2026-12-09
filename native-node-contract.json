@@ -1,5 +1,5 @@
 {
-  "version": 7,
+  "version": 8,
   "schema_floor": 179,
   "yueboard_contract_pin": "62ab988580934147c733aa5a4559f890c4a4e583",
   "deprecated_fields": {
@@ -157,6 +157,16 @@
         "verifiers": [
           "yuelink"
         ]
+      },
+      "capabilities": {
+        "signer": "yueboard",
+        "plane": "client-config",
+        "signing_key": "client-config-2026-10",
+        "canonical": "full-object",
+        "path": "/api/v1/client/capabilities",
+        "verifiers": [
+          "yuelink"
+        ]
       }
     }
   },
@@ -182,5 +192,24 @@
     "forced_update": false,
     "third_party_import": "account_subscription",
     "negotiation": "capability-advertised; absent capability = today's behaviour; no component requires a newer peer to keep working"
+  },
+  "capabilities": {
+    "request_header": "X-YueLink-Capabilities",
+    "answer_document": "capabilities",
+    "absent": "today's behaviour: no request, 404, 503 or an unverifiable answer enables nothing new and disables nothing existing",
+    "registry": {
+      "caps-v1": {
+        "producer": "yueboard",
+        "consumers": [
+          "yuelink"
+        ]
+      },
+      "node-advisory-v1": {
+        "producer": "yueboard",
+        "consumers": [
+          "yuelink"
+        ]
+      }
+    }
   }
 }

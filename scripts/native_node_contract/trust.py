@@ -1,4 +1,5 @@
-"""YueTo contract (YTC) v7: trust plane, transport policy and compatibility.
+"""YueTo contract (YTC) v7/v8: trust plane, transport policy, compatibility and
+the negotiated capability registry (v8).
 
 The central contract records which product signs which document with which
 Ed25519 key, which transports exist, and the compatibility floor. Each product
@@ -95,6 +96,53 @@ def validate_contract_core(contract: dict) -> None:
         _fail("compat.yuelink_serving_floor must be a semantic version")
     if compat.get("third_party_import") != contract.get("device_identity", {}).get("third_party_import"):
         _fail("compat.third_party_import must match device_identity.third_party_import")
+    validate_capability_registry(contract)
+
+
+_CAP_TOKEN_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,39}")
+
+
+def validate_capability_registry(contract: dict) -> None:
+    """YTC v8: one registry of negotiated capabilities, answered by a signed document."""
+    caps = contract.get("capabilities")
+    if caps is None:
+        return
+    if not isinstance(caps, dict) or caps.get("request_header") != "X-YueLink-Capabilities":
+        _fail("capabilities.request_header must be X-YueLink-Capabilities")
+    document = contract["trust_plane"]["documents"].get(caps.get("answer_document"))
+    if document is None or document.get("canonical") != "full-object":
+        _fail("capabilities.answer_document must name a full-object signed document")
+    registry = caps.get("registry")
+    if not isinstance(registry, dict) or not registry:
+        _fail("capabilities.registry must name at least one capability")
+    for token, entry in registry.items():
+        if not _CAP_TOKEN_RE.fullmatch(token):
+            _fail(f"capability token {token!r} is malformed")
+        if not isinstance(entry, dict) or entry.get("producer") not in _PRODUCTS:
+            _fail(f"capability {token} has an unknown producer")
+        consumers = entry.get("consumers")
+        if not isinstance(consumers, list) or not consumers or any(c not in _PRODUCTS for c in consumers):
+            _fail(f"capability {token} must name known consumers")
+        if entry["producer"] in consumers:
+            _fail(f"capability {token} is consumed only by its producer")
+    if "caps-v1" not in registry or registry["caps-v1"]["producer"] != document["signer"]:
+        _fail("caps-v1 must be registered and produced by the answer document's signer")
+
+
+def _registry(contract: dict) -> dict:
+    return (contract.get("capabilities") or {}).get("registry") or {}
+
+
+def _check_tokens(tokens: list[str], contract: dict, product: str, role: str) -> None:
+    registry = _registry(contract)
+    for token in tokens:
+        entry = registry.get(token)
+        if entry is None:
+            _fail(f"{product} {role} capability {token!r} is not in the contract registry")
+        if role == "serves" and entry["producer"] != product:
+            _fail(f"{product} serves {token!r} but the registry names producer {entry['producer']}")
+        if role == "advertises" and product not in entry["consumers"]:
+            _fail(f"{product} advertises {token!r} but is not a registered consumer")
 
 
 def _documents_verified_by(contract: dict, product: str) -> dict[str, dict]:
@@ -157,6 +205,19 @@ def validate_yuelink_trust(root: Path, contract: dict) -> None:
     require(read(root / "lib/core/profile/unsupported_transport.dart"), [
         "network == 'xhttp'",
     ], "YueLink XHTTP refusal")
+    negotiation = root / "lib/core/capabilities/capability_negotiation.dart"
+    if negotiation.exists():
+        text = read(negotiation)
+        require(text, [
+            "pubKeyB64 = kClientConfigCurrentPubKeyB64",
+            "json['key_id'] != kClientConfigCurrentKeyId",
+            "payload['kind'] != 'yueto-capabilities'",
+            "payload['advertised_digest'] != advertisedDigest",
+        ], "YueLink capability answer verifier")
+        block = re.search(r"const List<String> kAdvertisedCapabilities = <String>\[([^\]]*)\]", text)
+        if block is None:
+            _fail("YueLink kAdvertisedCapabilities list not found")
+        _check_tokens(re.findall(r"'([^']+)'", block.group(1)), contract, "yuelink", "advertises")
 
 
 def validate_yueboard_trust(root: Path, contract: dict) -> None:
@@ -164,7 +225,23 @@ def validate_yueboard_trust(root: Path, contract: dict) -> None:
     signed = _documents_signed_by(contract, "yueboard")
     source = read(root / "internal/modules/clientconfig/clientconfig.go")
     constants = dict(_GO_CONST_RE.findall(source))
+    capabilities_path = root / "internal/modules/clientconfig/capabilities.go"
     for kind, doc in signed.items():
+        if kind == "capabilities":
+            # Absent file = Board does not negotiate yet (today's behaviour), never a failure.
+            if capabilities_path.exists():
+                text = read(capabilities_path)
+                require(text, [
+                    f'CapabilitiesPath          = "{doc["path"]}"',
+                    "body, _, err := signPayload(payload, key, keyID)",
+                    'CapabilitiesHeader        = "X-YueLink-Capabilities"',
+                ], "YueBoard capability negotiation signer")
+                block = re.search(r"var ServedCapabilities = \[\]string\{([^}]*)\}", text)
+                if block is None:
+                    _fail("YueBoard ServedCapabilities list not found")
+                served = re.findall(r'"([^"]+)"', block.group(1))
+                _check_tokens(served, contract, "yueboard", "serves")
+            continue
         if kind != "client-config":
             _fail(f"no YueBoard anchor is defined for signed document {kind}")
         if constants.get("ClientConfigKeyID") != doc["signing_key"]:

@@ -119,7 +119,7 @@ class YtcTrustTest(unittest.TestCase):
             validate_trust(kind, _write(Path(tmp), files), contract)
 
     def test_contract_is_v7_and_self_consistent(self) -> None:
-        self.assertEqual(CONTRACT["version"], 7)
+        self.assertEqual(CONTRACT["version"], 8)
         validate_contract_core(CONTRACT)
         self.assertEqual(CONTRACT["compat"]["yuelink_serving_floor"], "1.3.106")
         self.assertEqual(sorted(CONTRACT["transport_policy"]["forbidden_transports"]),
@@ -193,6 +193,78 @@ class YtcTrustTest(unittest.TestCase):
             "};", f"  kExtra: '{OTHER_KEY}',\n}};")
         with self.assertRaisesRegex(RuntimeError, "does not record"):
             self.check("yuelink", files)
+
+
+class YtcCapabilityRegistryTest(unittest.TestCase):
+    """YTC v8: negotiated capabilities; absent negotiation code is never a failure."""
+
+    def check(self, kind: str, files: dict[str, str], contract: dict = CONTRACT) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            validate_trust(kind, _write(Path(tmp), files), contract)
+
+    @staticmethod
+    def board_caps(served: str = '"caps-v1",\n\t"node-advisory-v1",') -> dict[str, str]:
+        files = yueboard_files()
+        files["internal/modules/clientconfig/capabilities.go"] = (
+            "const (\n"
+            '\tCapabilitiesPath          = "/api/v1/client/capabilities"\n'
+            '\tCapabilitiesHeader        = "X-YueLink-Capabilities"\n'
+            ")\n"
+            f"var ServedCapabilities = []string{{\n\t{served}\n}}\n"
+            "body, _, err := signPayload(payload, key, keyID)\n"
+        )
+        return files
+
+    @staticmethod
+    def link_caps(advertised: str = "'caps-v1', 'node-advisory-v1'") -> dict[str, str]:
+        files = yuelink_files()
+        files["lib/core/capabilities/capability_negotiation.dart"] = (
+            f"const List<String> kAdvertisedCapabilities = <String>[{advertised}];\n"
+            "this.pubKeyB64 = kClientConfigCurrentPubKeyB64,\n"
+            "if (json['key_id'] != kClientConfigCurrentKeyId) {}\n"
+            "if (payload['kind'] != 'yueto-capabilities') {}\n"
+            "if (payload['advertised_digest'] != advertisedDigest) {}\n"
+        )
+        return files
+
+    def test_products_without_negotiation_still_pass(self) -> None:
+        self.check("yueboard", yueboard_files())
+        self.check("yuelink", yuelink_files())
+
+    def test_registered_tokens_pass_on_both_sides(self) -> None:
+        self.check("yueboard", self.board_caps())
+        self.check("yuelink", self.link_caps())
+
+    def test_board_serving_an_unregistered_token_fails_only_board(self) -> None:
+        with self.assertRaisesRegex(RuntimeError, "not in the contract registry"):
+            self.check("yueboard", self.board_caps('"caps-v1",\n\t"wallet-v1",'))
+        self.check("yuelink", self.link_caps())
+
+    def test_client_advertising_an_unregistered_token_fails(self) -> None:
+        with self.assertRaisesRegex(RuntimeError, "not in the contract registry"):
+            self.check("yuelink", self.link_caps("'caps-v1', 'auto-protocol-v1'"))
+
+    def test_client_answer_verifier_must_check_kind_and_digest(self) -> None:
+        files = self.link_caps()
+        files["lib/core/capabilities/capability_negotiation.dart"] = files[
+            "lib/core/capabilities/capability_negotiation.dart"].replace(
+            "if (payload['advertised_digest'] != advertisedDigest) {}\n", "")
+        with self.assertRaisesRegex(RuntimeError, "capability answer verifier"):
+            self.check("yuelink", files)
+
+    def test_core_registry_rules(self) -> None:
+        bad = copy.deepcopy(CONTRACT)
+        bad["capabilities"]["registry"]["Bad Token"] = {"producer": "yueboard", "consumers": ["yuelink"]}
+        with self.assertRaisesRegex(RuntimeError, "malformed"):
+            validate_contract_core(bad)
+        own = copy.deepcopy(CONTRACT)
+        own["capabilities"]["registry"]["node-advisory-v1"]["consumers"] = ["yueboard"]
+        with self.assertRaisesRegex(RuntimeError, "only by its producer"):
+            validate_contract_core(own)
+        unsigned = copy.deepcopy(CONTRACT)
+        unsigned["trust_plane"]["documents"]["capabilities"]["canonical"] = "known-fields"
+        with self.assertRaisesRegex(RuntimeError, "full-object"):
+            validate_contract_core(unsigned)
 
 
 if __name__ == "__main__":

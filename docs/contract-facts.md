@@ -31,7 +31,7 @@ pin below records a separate release decision.
 | `device_identity.portal_installation_authority`, `device_identity.synthetic_install_identity` | Record retirement of portal installation authority and synthetic installation identities. |
 | `device_identity.presence_sources` | Select the approved sources of presence observations. |
 
-## YueTo contract (YTC) sections, version 7 (2026-12-10)
+## YueTo contract (YTC) sections, version 8 (2026-12-10)
 
 | Field | Decision recorded |
 | --- | --- |
@@ -39,5 +39,6 @@ pin below records a separate release decision.
 | `trust_plane.documents` | Each signed document kind: signer product, plane, current signing key, canonical form, serving path and verifying products. A signer may only use a key every verifier already trusts; rotation ships the next key to verifier rings before the signer switches, so no release is lockstep. `known-fields` documents are frozen; new data goes in a new `full-object` document. |
 | `transport_policy` | Node inbound protocols per build profile, the forbidden transports (XHTTP, AnyTLS, TUIC) and `protocol_choice: user` (clients never auto-pick VLESS vs HY2). |
 | `compat` | YueLink serving floor 1.3.106, no forced update, third-party import stays the account subscription, and capability negotiation where an absent capability means today's behaviour. |
+| `capabilities` (v8) | One registry of negotiated capability tokens, each with its producer and consumers. The client advertises tokens in `X-YueLink-Capabilities`; the producer answers with the signed `capabilities` document (client-config plane, full-object) naming what it serves and accepts. A product may serve or advertise only registered tokens; a product without negotiation code passes, and no request, 404, 503 or an unverifiable answer means today's behaviour. |
 
 Each product's validation checks only its own side (`scripts/native_node_contract/trust.py`), so a mismatch fails the product that drifted and no other.
