@@ -26,7 +26,7 @@ class YueopsVisualCapture(unittest.TestCase):
         steps = data["jobs"]["capture"]["steps"]
         checkout = next(s for s in steps if s.get("with", {}).get("path") == "source")
         self.assertEqual(checkout["with"]["repository"], "onesyue/yueops")
-        self.assertEqual(checkout["with"]["ref"], "${{ inputs.yueops_ref }}")
+        self.assertEqual(checkout["with"]["ref"], "${{ steps.source.outputs.revision }}")
         self.assertIs(checkout["with"]["persist-credentials"], False)
         self.assertTrue("[0-9a-f]{40}" in CODE)
         self.assertTrue('test "$(git rev-parse HEAD)" = "$EXPECTED_SOURCE"' in CODE)

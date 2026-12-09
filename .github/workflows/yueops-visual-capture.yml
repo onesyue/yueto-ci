@@ -35,16 +35,18 @@ jobs:
     env:
       TZ: UTC
     steps:
-      - name: Validate the requested revision
+      - name: Select the requested revision
+        id: source
         env:
           YUEOPS_REF: ${{ inputs.yueops_ref }}
         run: |
           set -euo pipefail
           [[ "$YUEOPS_REF" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::yueops_ref must be an exact 40-hex commit"; exit 1; }
+          echo "revision=$YUEOPS_REF" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: onesyue/yueops
-          ref: ${{ inputs.yueops_ref }}
+          ref: ${{ steps.source.outputs.revision }}
           token: ${{ secrets.YUETO_CI_PAT }}
           path: source
           persist-credentials: false
