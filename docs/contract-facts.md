@@ -30,3 +30,14 @@ pin below records a separate release decision.
 | `device_identity.account_subscription_api`, `device_identity.account_subscription_prefix`, `device_identity.third_party_import` | Specify the account subscription API, public URL prefix and subscription source for third-party clients. |
 | `device_identity.portal_installation_authority`, `device_identity.synthetic_install_identity` | Record retirement of portal installation authority and synthetic installation identities. |
 | `device_identity.presence_sources` | Select the approved sources of presence observations. |
+
+## YueTo contract (YTC) sections, version 7 (2026-12-10)
+
+| Field | Decision recorded |
+| --- | --- |
+| `trust_plane.keys`, `trust_plane.planes` | Every Ed25519 public key a product trusts, grouped into separate planes (roster, client-config, update-manifest). A key belongs to one plane only, so a compromise in one plane cannot sign for another. |
+| `trust_plane.documents` | Each signed document kind: signer product, plane, current signing key, canonical form, serving path and verifying products. A signer may only use a key every verifier already trusts; rotation ships the next key to verifier rings before the signer switches, so no release is lockstep. `known-fields` documents are frozen; new data goes in a new `full-object` document. |
+| `transport_policy` | Node inbound protocols per build profile, the forbidden transports (XHTTP, AnyTLS, TUIC) and `protocol_choice: user` (clients never auto-pick VLESS vs HY2). |
+| `compat` | YueLink serving floor 1.3.106, no forced update, third-party import stays the account subscription, and capability negotiation where an absent capability means today's behaviour. |
+
+Each product's validation checks only its own side (`scripts/native_node_contract/trust.py`), so a mismatch fails the product that drifted and no other.

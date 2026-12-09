@@ -1,5 +1,5 @@
 {
-  "version": 6,
+  "version": 7,
   "schema_floor": 179,
   "yueboard_contract_pin": "62ab988580934147c733aa5a4559f890c4a4e583",
   "deprecated_fields": {
@@ -75,5 +75,112 @@
       "memory",
       "database_projection"
     ]
+  },
+  "trust_plane": {
+    "algorithm": "ed25519",
+    "rule": "Independent deployability: a signer may sign only with a key every verifier already trusts (verifier ring is a superset of signer keys). Rotation = ship the next key to verifier rings first, switch signer later; never lockstep. known-fields documents are frozen: new data goes into a new full-object document.",
+    "keys": {
+      "roster": "U8kf5h2Gz6yeZrLMCoO0Dyuoa2/eAppv7hU9P1Zb2gE=",
+      "client-config-2026-10": "t05ej3rfxtR6ThuBvSQXGKE7I6mgypoBDZzcSggLkcQ=",
+      "update-manifest-2026-01": "cE530BJZ2rpNcn5bNAduC/uaCfgU6JLJoGZdYV7uypE=",
+      "update-manifest-2026-09": "/WK/XDUh6wcUuTlFapqVyE7x649rdmJaTuDMV1+EZmA="
+    },
+    "planes": {
+      "roster": [
+        "roster"
+      ],
+      "client-config": [
+        "client-config-2026-10"
+      ],
+      "update-manifest": [
+        "update-manifest-2026-01",
+        "update-manifest-2026-09"
+      ]
+    },
+    "documents": {
+      "edge-roster": {
+        "signer": "yueops",
+        "plane": "roster",
+        "signing_key": "roster",
+        "canonical": "known-fields",
+        "path": "/api/client/edge-roster",
+        "verifiers": [
+          "yuelink"
+        ]
+      },
+      "site-roster": {
+        "signer": "yueops",
+        "plane": "roster",
+        "signing_key": "roster",
+        "canonical": "known-fields",
+        "path": "/api/client/site-roster",
+        "verifiers": [
+          "yuelink"
+        ]
+      },
+      "ech-roster": {
+        "signer": "yueops",
+        "plane": "roster",
+        "signing_key": "roster",
+        "canonical": "known-fields",
+        "path": "/api/client/ech-roster",
+        "verifiers": [
+          "yuelink"
+        ]
+      },
+      "reach-targets": {
+        "signer": "yueops",
+        "plane": "roster",
+        "signing_key": "roster",
+        "canonical": "known-fields",
+        "path": "/api/client/reach/targets",
+        "verifiers": [
+          "yuelink"
+        ]
+      },
+      "client-config": {
+        "signer": "yueboard",
+        "plane": "client-config",
+        "signing_key": "client-config-2026-10",
+        "canonical": "full-object",
+        "path": "/api/v1/client/config",
+        "verifiers": [
+          "yuelink"
+        ]
+      },
+      "update-manifest": {
+        "signer": "release-workstation",
+        "plane": "update-manifest",
+        "signing_key": "update-manifest-2026-01",
+        "canonical": "full-object",
+        "path": "release",
+        "verifiers": [
+          "yuelink"
+        ]
+      }
+    }
+  },
+  "transport_policy": {
+    "node_inbound_protocols": {
+      "hy2": [
+        "hysteria",
+        "hysteria2"
+      ],
+      "vless": [
+        "vless"
+      ]
+    },
+    "forbidden_transports": [
+      "xhttp",
+      "anytls",
+      "tuic"
+    ],
+    "protocol_choice": "user"
+  },
+  "compat": {
+    "yuelink_serving_floor": "1.3.106",
+    "forced_update": false,
+    "third_party_import": "account_subscription",
+    "negotiation": "capability-advertised; absent capability = today's behaviour; no component requires a newer peer to keep working"
   }
 }

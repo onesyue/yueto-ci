@@ -103,7 +103,13 @@ class NativeNodeMakeChainTest(unittest.TestCase):
                 "syscall.Exec(target"
             ),
             "scripts/check-profile-deps.sh": "yue_profile_hy2 yue_profile_vless profile dependency violation",
-            "internal/capability/manifest.go": 'InboundProtocols:    []string{"vless"}\nStructuredOutbounds: []string{"vless", "socks", "http", "wireguard"}',
+            "internal/capability/manifest.go": (
+                'Role: ProfileHY2,\nInboundProtocols: []string{"hysteria", "hysteria2"},\n'
+                'Role: ProfileVLESS,\nInboundProtocols:    []string{"vless"}\n'
+                'StructuredOutbounds: []string{"vless", "socks", "http", "wireguard"}'
+            ),
+            # YTC v7 transport policy anchor.
+            "internal/kernel/xray/runtime_config_nonvless.go": 'if network == "xhttp" || network == "splithttp" {}',
         }
         for path, value in files.items():
             write(self.node / path, value)
@@ -2340,7 +2346,7 @@ class BuildPolicyTest(unittest.TestCase):
     def test_native_node_contract_is_central_and_blocks_all_product_repositories(
         self,
     ) -> None:
-        self.assertEqual(self.native_contract["version"], 6)
+        self.assertEqual(self.native_contract["version"], 7)
         # The pin is informational. Computed checks at the commit under build
         # replace pin equality; schema_floor stays a positive integer here.
         self.assertIsInstance(self.native_contract["schema_floor"], int)

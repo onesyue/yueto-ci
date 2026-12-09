@@ -58,6 +58,7 @@ def _bind_contract_api() -> None:
     from native_node_contract.node import validate_node
     from native_node_contract.proto import validate_canonical_proto_mirror
     from native_node_contract.yueboard import validate_yueboard
+    from native_node_contract.trust import validate_trust
     from native_node_contract.yuelink import validate_yuelink
     from native_node_contract.yueops import (
         validate_board_schema_input,
@@ -76,6 +77,7 @@ def _bind_contract_api() -> None:
         validate_canonical_proto_mirror=validate_canonical_proto_mirror,
         validate_managed_subscription_catalogue=validate_managed_subscription_catalogue,
         validate_node=validate_node,
+        validate_trust=validate_trust,
         validate_widget_identity_artifact=validate_widget_identity_artifact,
         validate_widget_projection=validate_widget_projection,
         validate_yueboard=validate_yueboard,
@@ -116,6 +118,7 @@ def main() -> int:
             validate_yueboard(source, contract)
         else:
             validate_yuelink(source, contract)
+        validate_trust(args.kind, source, contract)
     except RuntimeError as exc:
         print(f"native node contract failed: {exc}", file=sys.stderr)
         return 1

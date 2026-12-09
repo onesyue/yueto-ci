@@ -1,0 +1,199 @@
+"""YTC v7 (2026-12-10): trust plane, transport policy and compat, with mutations.
+
+Each product validates its own side against the central record; a mismatch in
+any one product fails only that product's validation (independent deploys).
+"""
+
+from __future__ import annotations
+
+import base64
+import copy
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS = ROOT / "scripts"
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
+
+from native_node_contract.trust import validate_contract_core, validate_trust  # noqa: E402
+
+CONTRACT = json.loads((ROOT / "native-node-contract.json").read_text(encoding="utf-8"))
+KEYS = CONTRACT["trust_plane"]["keys"]
+# A valid 32-byte Ed25519-shaped key that is in no plane (built, not a literal).
+OTHER_KEY = base64.b64encode(bytes(range(32))).decode("ascii")
+
+
+def _write(root: Path, files: dict[str, str]) -> Path:
+    for rel, text in files.items():
+        path = root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    return root
+
+
+def yuelink_files(roster: str = KEYS["roster"], config_key_id: str = "client-config-2026-10") -> dict[str, str]:
+    return {
+        "lib/shared/trust_roots.dart": (
+            f"const String kRosterPubKeyB64 = '{roster}';\n"
+            f"const String kClientConfigCurrentKeyId = '{config_key_id}';\n"
+            "const String kClientConfigCurrentPubKeyB64 =\n"
+            f"    '{KEYS['client-config-2026-10']}';\n"
+            "const String kUpdateManifestCurrentKeyId = 'update-manifest-2026-01';\n"
+            "const Map<String, String> kUpdateManifestPublicKeysB64 = <String, String>{\n"
+            f"  kUpdateManifestCurrentKeyId: '{KEYS['update-manifest-2026-01']}',\n"
+            f"  kUpdateManifestNextKeyId: '{KEYS['update-manifest-2026-09']}',\n"
+            "};\n"
+            "const String kUpdateManifestNextKeyId = 'update-manifest-2026-09';\n"
+        ),
+        "lib/core/client_config/client_config_service.dart": (
+            "this.pubKeyB64 = kClientConfigCurrentPubKeyB64,\n"
+            "if (json['key_id'] != kClientConfigCurrentKeyId) {}\n"
+            "final payload = await SignedJson.verify(json, pubKeyB64: pubKeyB64);\n"
+            "throw const FormatException('client config rollback or equivocation');\n"
+        ),
+        "lib/infrastructure/transport/roster_loader.dart": "pubKeyB64 ?? kRosterPubKeyB64;\n",
+        "lib/infrastructure/transport/site_roster_loader.dart": "pubKeyB64 ?? kRosterPubKeyB64;\n",
+        "lib/core/transport/reach_probe_uploader.dart": "this.pubKeyB64 = kRosterPubKeyB64,\n",
+        "lib/core/profile/unsupported_transport.dart": "return network == 'xhttp' ||\n",
+    }
+
+
+def yueboard_files(key_id: str = "client-config-2026-10", pub: str = KEYS["client-config-2026-10"],
+                   floor_gate: bool = True) -> dict[str, str]:
+    gate = ("if strings.TrimSpace(os.Getenv(YueLinkFloorEnv)) != YueLinkFloorVersion {\n"
+            '\treturn "", false\n}\n') if floor_gate else "return YueLinkFloorVersion, true\n"
+    return {
+        "internal/modules/clientconfig/clientconfig.go": (
+            "const (\n"
+            '\tPath         = "/api/v1/client/config"\n'
+            f'\tClientConfigKeyID        = "{key_id}"\n'
+            f'\tclientConfigPublicKeyB64 = "{pub}"\n'
+            ")\n"
+        ),
+        "internal/modules/subscribe/unsupported_transport.go": (
+            'return s != nil && s.Type == "vless" && gs(s.Settings, "network") == "xhttp"\n'
+            "func dropXHTTP(servers []*serverRow) []*serverRow {}\n"
+        ),
+        "internal/platform/config/yuelink_floor.go": gate,
+    }
+
+
+def node_files(hy2: str = '"hysteria", "hysteria2"') -> dict[str, str]:
+    return {
+        "internal/capability/manifest.go": (
+            "var manifests = map[string]Manifest{\n"
+            "\tKernelHysteria: {\n\t\tKernel: KernelHysteria,\n\t\tRole: ProfileHY2,\n"
+            f"\t\tInboundProtocols: []string{{{hy2}}},\n\t}},\n"
+            "\tKernelXray: {\n\t\tKernel: KernelXray,\n\t\tRole: ProfileVLESS,\n"
+            '\t\tInboundProtocols: []string{"vless"},\n\t},\n}\n'
+        ),
+        "internal/kernel/xray/runtime_config_nonvless.go": (
+            'if network == "xhttp" || network == "splithttp" {}\n'
+        ),
+    }
+
+
+def yueops_files(canonical: str = 'json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")') -> dict[str, str]:
+    return {
+        "web/api/edge_roster.py": (
+            'router = APIRouter(prefix="/client", tags=["edge-roster"])\n'
+            '@router.get("/edge-roster")\n@router.get("/site-roster")\n@router.get("/ech-roster")\n'
+            f"canonical = {canonical}\n"
+            'body = {**payload, "sig": f"ed25519:{sig}"}\n'
+        ),
+        "web/api/reach_targets.py": (
+            'router = APIRouter(prefix="/client/reach", tags=["reach"])\n'
+            "from .edge_roster import _get_secret_setting, _sign\n"
+            '@router.get("/targets")\n'
+        ),
+    }
+
+
+class YtcTrustTest(unittest.TestCase):
+    def check(self, kind: str, files: dict[str, str], contract: dict = CONTRACT) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            validate_trust(kind, _write(Path(tmp), files), contract)
+
+    def test_contract_is_v7_and_self_consistent(self) -> None:
+        self.assertEqual(CONTRACT["version"], 7)
+        validate_contract_core(CONTRACT)
+        self.assertEqual(CONTRACT["compat"]["yuelink_serving_floor"], "1.3.106")
+        self.assertEqual(sorted(CONTRACT["transport_policy"]["forbidden_transports"]),
+                         ["anytls", "tuic", "xhttp"])
+
+    def test_every_product_side_passes(self) -> None:
+        self.check("yuelink", yuelink_files())
+        self.check("yueboard", yueboard_files())
+        self.check("yue-node", node_files())
+        self.check("yueops", yueops_files())
+
+    def test_yuelink_with_a_drifted_roster_pin_fails(self) -> None:
+        with self.assertRaisesRegex(RuntimeError, "does not trust the .*roster"):
+            self.check("yuelink", yuelink_files(roster=OTHER_KEY))
+
+    def test_yuelink_client_config_key_id_drift_fails(self) -> None:
+        with self.assertRaisesRegex(RuntimeError, "client-config key id"):
+            self.check("yuelink", yuelink_files(config_key_id="client-config-2027-01"))
+
+    def test_yueboard_signing_with_an_untrusted_key_fails(self) -> None:
+        with self.assertRaisesRegex(RuntimeError, "public key differs"):
+            self.check("yueboard", yueboard_files(pub=OTHER_KEY))
+        with self.assertRaisesRegex(RuntimeError, "ClientConfigKeyID"):
+            self.check("yueboard", yueboard_files(key_id="client-config-2027-01"))
+
+    def test_yueboard_forced_update_gate_fails(self) -> None:
+        with self.assertRaisesRegex(RuntimeError, "forced_update"):
+            self.check("yueboard", yueboard_files(floor_gate=False))
+
+    def test_node_serving_a_forbidden_transport_fails(self) -> None:
+        with self.assertRaisesRegex(RuntimeError, "capability manifests"):
+            self.check("yue-node", node_files(hy2='"hysteria", "hysteria2", "tuic"'))
+
+    def test_yueops_changed_canonical_form_fails(self) -> None:
+        with self.assertRaisesRegex(RuntimeError, "canonical form"):
+            self.check("yueops", yueops_files(canonical="json.dumps(payload).encode()"))
+
+    def test_core_rejects_shared_keys_forced_update_and_auto_protocol(self) -> None:
+        shared = copy.deepcopy(CONTRACT)
+        shared["trust_plane"]["planes"]["client-config"].append("roster")
+        with self.assertRaisesRegex(RuntimeError, "shared by planes"):
+            validate_contract_core(shared)
+        forced = copy.deepcopy(CONTRACT)
+        forced["compat"]["forced_update"] = True
+        with self.assertRaisesRegex(RuntimeError, "forced_update"):
+            validate_contract_core(forced)
+        auto = copy.deepcopy(CONTRACT)
+        auto["transport_policy"]["protocol_choice"] = "auto"
+        with self.assertRaisesRegex(RuntimeError, "protocol_choice"):
+            validate_contract_core(auto)
+        allowed = copy.deepcopy(CONTRACT)
+        allowed["transport_policy"]["node_inbound_protocols"]["hy2"].append("tuic")
+        with self.assertRaisesRegex(RuntimeError, "forbidden transports"):
+            validate_contract_core(allowed)
+
+    def test_rotation_pre_distribution_is_not_lockstep(self) -> None:
+        # Next key shipped to the verifier ring first; signer unchanged: every side passes.
+        rotated = copy.deepcopy(CONTRACT)
+        rotated["trust_plane"]["keys"]["update-manifest-2027-03"] = OTHER_KEY
+        rotated["trust_plane"]["planes"]["update-manifest"].append("update-manifest-2027-03")
+        self.check("yuelink", yuelink_files(), rotated)
+        # Switching the signer before the ring carries the key fails the verifier side only.
+        rotated["trust_plane"]["documents"]["update-manifest"]["signing_key"] = "update-manifest-2027-03"
+        with self.assertRaisesRegex(RuntimeError, "does not trust the update-manifest"):
+            self.check("yuelink", yuelink_files(), rotated)
+        self.check("yueboard", yueboard_files(), rotated)
+
+    def test_client_trusting_an_unrecorded_key_fails(self) -> None:
+        files = yuelink_files()
+        files["lib/shared/trust_roots.dart"] = files["lib/shared/trust_roots.dart"].replace(
+            "};", f"  kExtra: '{OTHER_KEY}',\n}};")
+        with self.assertRaisesRegex(RuntimeError, "does not record"):
+            self.check("yuelink", files)
+
+
+if __name__ == "__main__":
+    unittest.main()
