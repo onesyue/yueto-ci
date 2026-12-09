@@ -186,7 +186,8 @@ if os.getenv('FORGE_OUTPUT'): print('layout=evil\\nvisual=bootstrapped')
                 probed = (self.curl_log.exists()
                           and 'archive.ubuntu.com/ubuntu/dists/noble/InRelease' in self.curl_log.read_text())
                 self.assertEqual(probed, with_deps)
-                self.assertFalse(self.apt_log.exists())
+                # root runs apt-get itself (lists refreshed); sudo is faked and never execs
+                self.assertEqual(self.apt_log.exists(), extra.get('TEST_UID') == '0')
                 self.assertNotIn('::notice::', result.stdout)
                 self.assertTrue(all(not row['db'] and not row['reset'] for row in rows))
         for status in (1, 2, 3):
@@ -246,7 +247,7 @@ if os.getenv('FORGE_OUTPUT'): print('layout=evil\\nvisual=bootstrapped')
                 probed = (self.curl_log.exists()
                           and 'archive.ubuntu.com/ubuntu/dists/noble/InRelease' in self.curl_log.read_text())
                 self.assertEqual(probed, deps)
-                self.assertFalse(self.apt_log.exists())
+                self.assertEqual(self.apt_log.exists(), uid == '0')
                 self.assertNotIn('::notice::', result.stdout)
                 if role == 'e2e':
                     self.assertEqual(rows[-1]['key'], 'pnpm --dir test/e2e test --update-snapshots=none')
