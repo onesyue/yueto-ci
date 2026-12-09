@@ -53,6 +53,7 @@ class CredentialSwitchPolicyTest(unittest.TestCase):
             "policy-ci.yml",
             "weekly-vuln-sbom.yml",
             "yueops-master-validate.yml",
+            "yueops-visual-capture.yml",
         ):
             with self.subTest(workflow=name):
                 self.assertIn("secrets.YUETO_CI_PAT", workflows[name])

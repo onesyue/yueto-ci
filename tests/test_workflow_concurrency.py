@@ -14,7 +14,7 @@ WORKFLOWS = sorted((ROOT / '.github' / 'workflows').glob('*.yml'))
 # retagged image or a half-written report, so these queue instead.
 NEVER_INTERRUPT = {'build.yml', 'ci-toolchain.yml', 'alert-chain-deadman.yml', 'board-visual-capture.yml',
                    'client-core-matrix.yml', 'hy2-probe.yml', 'image-rescan.yml', 'weekly-scan-deadman.yml',
-                   'weekly-vuln-sbom.yml', 'yueops-master-validate.yml'}
+                   'weekly-vuln-sbom.yml', 'yueops-master-validate.yml', 'yueops-visual-capture.yml'}
 
 
 def load(path: Path) -> dict:

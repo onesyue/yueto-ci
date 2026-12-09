@@ -1,0 +1,118 @@
+name: Capture reviewed yueops Linux visuals
+
+# Review evidence only (K50): the committed yueops Linux baselines for the
+# local public-page and Mini App specs are rendered here on a clean
+# ubuntu-24.04 runner, never on a developer box or the bastion. The workflow
+# cannot build or promote images. `mode=capture` regenerates the baselines and
+# uploads them for one signed commit; `mode=verify` compares the committed
+# baselines and fails on any pixel drift.
+on:
+  workflow_dispatch:
+    inputs:
+      yueops_ref:
+        description: Exact 40-hex yueops commit to capture or verify
+        type: string
+        required: true
+      mode:
+        description: capture (regenerate Linux baselines) or verify (compare committed baselines)
+        type: choice
+        options:
+          - capture
+          - verify
+        default: capture
+
+permissions:
+  contents: read
+
+concurrency:
+  group: yueops-visual-capture-${{ inputs.mode }}
+  cancel-in-progress: false
+
+jobs:
+  capture:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      TZ: UTC
+    steps:
+      - name: Validate the requested revision
+        env:
+          YUEOPS_REF: ${{ inputs.yueops_ref }}
+        run: |
+          set -euo pipefail
+          [[ "$YUEOPS_REF" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::yueops_ref must be an exact 40-hex commit"; exit 1; }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: onesyue/yueops
+          ref: ${{ inputs.yueops_ref }}
+          token: ${{ secrets.YUETO_CI_PAT }}
+          path: source
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: '24'
+      - name: Build the public site and the Mini App the specs render
+        working-directory: source
+        env:
+          EXPECTED_SOURCE: ${{ inputs.yueops_ref }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SOURCE"
+          corepack enable
+          corepack install --global "$(node -p 'require("./site/package.json").packageManager')"
+          (cd site && pnpm install --frozen-lockfile --ignore-scripts && pnpm run build)
+          (cd telegram-bot/yue/miniapp && npm ci --ignore-scripts && npm run build)
+          (cd qa && npm ci --ignore-scripts && npx playwright install --with-deps chromium)
+      - name: Render the Linux views
+        working-directory: source/qa
+        env:
+          CAPTURE_MODE: ${{ inputs.mode }}
+          EXPECTED_SOURCE: ${{ inputs.yueops_ref }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, json, os, shutil, subprocess
+          from pathlib import Path
+
+          mode = os.environ['CAPTURE_MODE']
+          temp = Path(os.environ['RUNNER_TEMP'])
+          root = Path('__screenshots__')
+          specs = ['public-pages-local.spec.ts', 'miniapp-pages-local.spec.ts']
+          cmd = ['npx', 'playwright', 'test', *[f'tests/{name}' for name in specs]]
+          original = temp / 'yueops-original-screenshots'
+          expected = {}
+          for name in specs:
+              expected[name] = {p.relative_to(root / name) for p in (root / name).rglob('*-linux.png')}
+          if mode == 'capture':
+              if root.exists():
+                  shutil.move(root, original)
+              cmd.append('--update-snapshots=changed')
+          subprocess.run(cmd, check=True)
+          if mode == 'verify':
+              raise SystemExit(0)
+
+          hashes = {}
+          for name in specs:
+              captured = {p.relative_to(root / name) for p in (root / name).rglob('*-linux.png')}
+              missing = expected[name] - captured
+              if not captured or missing:
+                  raise SystemExit(f'{name}: incomplete Linux capture; missing {sorted(map(str, missing))}')
+              for item in sorted(captured):
+                  path = root / name / item
+                  hashes[str(path.relative_to(root))] = hashlib.sha256(path.read_bytes()).hexdigest()
+          if set(hashes) != {str(p.relative_to(root)) for p in root.rglob('*-linux.png')}:
+              raise SystemExit('Capture produced Linux screenshots outside the selected specs')
+          receipt = {'source': os.environ['EXPECTED_SOURCE'], 'workflow': os.environ['GITHUB_SHA'],
+                     'run': os.environ['GITHUB_RUN_ID'], 'scope': 'review evidence', 'specs': specs, 'files': hashes}
+          Path('visual-capture.json').write_text(json.dumps(receipt, indent=2) + '\n')
+          PY
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: ${{ always() }}
+        with:
+          name: yueops-${{ inputs.mode }}-linux-visuals
+          path: |
+            source/qa/__screenshots__/**/*-linux.png
+            source/qa/visual-capture.json
+            source/qa/report/test-artifacts/**
+          if-no-files-found: ignore
+          retention-days: 7

@@ -1155,6 +1155,7 @@ class BuildPolicyTest(unittest.TestCase):
                 "weekly-scan-deadman.yml",
                 "weekly-vuln-sbom.yml",
                 "yueops-master-validate.yml",
+                "yueops-visual-capture.yml",
             ],
         )
 
