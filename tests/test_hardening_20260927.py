@@ -257,13 +257,24 @@ class PlanPromotionGateTest(unittest.TestCase):
                 self.assertEqual(getattr(result, "outputs"), "")
                 self.assertIsNone(getattr(result, "target_plan"))
 
-    def test_node_promotion_cannot_override_the_reviewed_board_lock(self):
+    def test_node_promotion_takes_the_signed_ledger_board_not_the_lock(self):
+        # D2 (12-09): ship.sh passes the Board revision from the signed release
+        # ledger; promotion must record exactly that revision in the sealed plan,
+        # independent of ci/siblings.lock (which lags every Board promote).
         result = self.run_plan(
             REF_OVERRIDE="b" * 40, YUEBOARD_CONTRACT_REF="e" * 40, MANUAL_PROMOTE="true",
         )
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("must match siblings.lock", result.stderr)
-        self.assertEqual(getattr(result, "outputs"), "")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("yueboard_contract_ref=" + "e" * 40, getattr(result, "outputs").splitlines())
+        self.assertIn("resolved Node Board contract SHA=" + "e" * 40, result.stdout.splitlines())
+        rows = getattr(result, "target_plan")["validation_matrix"]
+        self.assertEqual({row["node_board_ref"] for row in rows}, {"e" * 40})
+
+    def test_node_promotion_without_explicit_board_keeps_the_lock_default(self):
+        result = self.run_plan(REF_OVERRIDE="b" * 40, YUEBOARD_CONTRACT_REF="", MANUAL_PROMOTE="true")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rows = getattr(result, "target_plan")["validation_matrix"]
+        self.assertEqual({row["node_board_ref"] for row in rows}, {"d" * 40})
 
     def test_all_keeps_node_lock_separate_from_promoted_board(self):
         result = self.run_plan(SERVICE="all", REF_OVERRIDE="b" * 40)

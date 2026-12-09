@@ -398,18 +398,19 @@ jobs:
             yueboard_contract_ref="$(python3 scripts/validate-native-node-contract.py resolve-yueboard-ref --explicit="$YUEBOARD_CONTRACT_REF")"
           fi
           if jq -e 'any(.validation_matrix[]; .validation == "yue-node")' <<<"$target_plan" >/dev/null; then
-            # Node's default belongs to this exact builder commit, not to the
-            # moving Board image. An exact historical Node-only validation or
-            # candidate build may override it, but promotion keeps the reviewed lock.
-            if [ "$SERVICE" = yue-node ] && [ "$promote" = false ] && [ -n "$YUEBOARD_CONTRACT_REF" ]; then
+            # Node's Board contract comes from the caller. Production ships pass the
+            # Board revision from the signed release ledger (ship.sh), exactly as
+            # Ops does, so a Board promote never needs a lockstep ci/siblings.lock
+            # land here (39 lock bumps in 20 days froze every component ship).
+            # The revision is recorded in the sealed plan and the private ship
+            # gates (ship-ready build_reuse + contract_floors) refuse any run
+            # whose recorded Board differs from the signed ledger. Without an
+            # explicit ref the reviewed lock remains the default for premerge
+            # and for legacy callers that predate the ledger-derived dispatch.
+            if [ "$SERVICE" = yue-node ] && [ -n "$YUEBOARD_CONTRACT_REF" ]; then
               node_board_ref="$yueboard_contract_ref"
             else
               node_board_ref="$(python3 scripts/update-siblings-lock.py --resolve onesyue/yueboard --lock ci/siblings.lock)"
-              if [ "$SERVICE" = yue-node ] && [ -n "$YUEBOARD_CONTRACT_REF" ] &&
-                 [ "$yueboard_contract_ref" != "$node_board_ref" ]; then
-                echo "::error::Node promotion Board SHA must match siblings.lock" >&2
-                exit 1
-              fi
             fi
             # Admission and its verification-evidence digest both include the
             # matrix. Scope this input to Node so Ops keeps its own Board context.
