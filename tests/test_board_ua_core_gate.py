@@ -15,7 +15,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / 'scripts/validate-board-ua-cores.sh'
-IMAGE = 'mirror.gcr.io/library/golang@sha256:4fa7c968ba93f1635670522dbb01a2c78150443e1385746924566079f36570ea'
+IMAGE = 'mirror.gcr.io/library/golang@sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120e66cf6a5b6b6d29ed8f'
 CONTAINER = 'a' * 64
 
 
@@ -30,7 +30,7 @@ class BoardOfflineCoreGateTest(unittest.TestCase):
         self.bin = self.base / 'bin'
         self.bin.mkdir()
         (self.source / 'scripts/ci').mkdir(parents=True)
-        (self.source / 'go.mod').write_text('module fixture\n\ngo 1.27.0\ntoolchain go1.27.4\n')
+        (self.source / 'go.mod').write_text('module fixture\n\ngo 1.27.0\ntoolchain go1.27.5\n')
         (self.source / 'scripts/ci/core-assets.json').write_text('{}\n')
         (self.source / 'scripts/ci/ua-core-gate.sh').write_text('echo unexpected-host-core-execution >&2; exit 97\n')
         (self.source / 'scripts/ci/prepare-ua-cores.py').write_text('''import json, os, sys
@@ -43,7 +43,7 @@ sys.exit(int(os.environ.get('PREPARE_EXIT', '0')))
 -m) echo "${FIXTURE_MACHINE:-x86_64}";;
 *) exit 98;; esac''')
         self.shim('go', '''case "$*" in
-"env GOVERSION") echo "${FIXTURE_GO_VERSION:-go1.27.4}";;
+"env GOVERSION") echo "${FIXTURE_GO_VERSION:-go1.27.5}";;
 "env GOHOSTOS") echo "${FIXTURE_GO_OS:-linux}";;
 "env GOHOSTARCH") echo "${FIXTURE_GO_ARCH:-amd64}";;
 "env GOMODCACHE") echo "${FIXTURE_MODULE_CACHE:-$FIXTURE_BASE/modules}";;
