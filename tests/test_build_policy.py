@@ -957,9 +957,9 @@ class BuildPolicyTest(unittest.TestCase):
             "'[\"ubuntu-24.04\"]')"
         )
         # plan, validate, freshness, validation-evidence, candidate build,
-        # owned ops selection, publish, and release-pr. The toolchain image
+        # owned ops selection and publish. The toolchain image
         # is not a runner.
-        self.assertEqual(self.workflow.count(selector), 8)
+        self.assertEqual(self.workflow.count(selector), 7)
         self.assertIn(
             "`self-hosted`, `Linux`, `X64` and add `yue-local-release`.",
             self.readme,
@@ -2816,14 +2816,7 @@ class BuildPolicyTest(unittest.TestCase):
             },
         )
 
-    def test_promotion_opens_a_signed_per_service_release_pr(self) -> None:
-        """Root release.yaml stays on the owner key. CI opens a per-service PR.
-
-        The workflow still has no git push, no contents API write, and no
-        job-level contents: write. The release-pr job uses secrets.YUETO_CI_PAT
-        to open the per-service PR, not the job GITHUB_TOKEN.
-        """
-
+    def test_promotion_leaves_signed_ledger_delivery_to_ship(self) -> None:
         self.assertRegex(self.workflow, r"(?m)^permissions:\n  contents: read\n")
         promote_start = self.workflow.index(
             "- name: Authorize and promote verified default-branch digest"
@@ -2856,17 +2849,9 @@ class BuildPolicyTest(unittest.TestCase):
         self.assertNotIn("permission-contents: write", code)
         self.assertNotIn("permission-pull-requests: write", code)
         self.assertNotIn("create-github-app-token", code)
-        release_job = code.split("\n  release-pr:\n", 1)[1].split(
-            "\n  abort-on-build-failure:\n", 1
-        )[0]
-        self.assertIn("secrets.YUETO_CI_PAT", release_job)
-        self.assertIn("repository: onesyue/yueto", release_job)
-        self.assertIn("inputs.open_release_pr", release_job)
-        self.assertIn("needs.publish.result == 'success'", release_job)
-        self.assertRegex(
-            self.workflow,
-            r"(?m)^      open_release_pr:\n(?:        .+\n)+?        default: false$",
-        )
+        self.assertNotIn("open_release_pr", code)
+        self.assertNotIn("\n  release-pr:\n", code)
+        self.assertNotRegex(code, r"\bgh\s+pr\s+(?:create|merge|close)\b")
         self.assertIn("release.yaml", self.readme)
         self.assertIn("scripts/ship.sh", self.readme)
 
