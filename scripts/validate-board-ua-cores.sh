@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Prepare only verified public archives online; execute every parser offline.
 set -euo pipefail
-readonly UA_GO_VERSION=go1.27.4
-readonly UA_GO_IMAGE='mirror.gcr.io/library/golang@sha256:4fa7c968ba93f1635670522dbb01a2c78150443e1385746924566079f36570ea'
+readonly UA_GO_VERSION=go1.27.5
+readonly UA_GO_IMAGE='mirror.gcr.io/library/golang@sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120e66cf6a5b6b6d29ed8f'
 
 fail() { echo "::error::$1" >&2; exit 1; }
 for tool in docker go python3 timeout; do
@@ -143,7 +143,7 @@ if ! container_id=$(docker create --platform "$ua_platform" --network none --cpu
     -w /source/data "$UA_GO_IMAGE" bash -c '
       set -euo pipefail
       mkdir -p "$HOME"
-      [ "$(go env GOVERSION)" = go1.27.4 ]
+      [ "$(go env GOVERSION)" = go1.27.5 ]
       [ "$(go env GOHOSTOS)" = linux ]
       [ "$(go env GOHOSTARCH)" = "$UA_GO_ARCH" ]
       bash scripts/ci/ua-core-gate.sh --cache-dir /cores/data

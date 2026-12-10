@@ -833,7 +833,7 @@ class BuildPolicyTest(unittest.TestCase):
             if re.search(r"(?m)(?:\Auses:|^        uses:) actions/setup-go@", step)
         ]
         expected = {
-            "name: Set up YueBoard Go": ("yueboard", "1.27.4"),
+            "name: Set up YueBoard Go": ("yueboard", "1.27.5"),
             "name: Set up Go": ("yue-node", "1.27.4"),
         }
         self.assertCountEqual([step.splitlines()[0] for step in setup], expected)
@@ -853,6 +853,12 @@ class BuildPolicyTest(unittest.TestCase):
     def test_release_go_toolchain_is_an_exact_security_patch(self) -> None:
         self.assert_release_go_toolchains(self.workflow)
 
+        jobs = yaml.safe_load(self.workflow)["jobs"]
+        validate = next(step for step in jobs["validate"]["steps"] if step.get("name") == "Set up YueBoard Go")
+        audit = next(step for step in jobs["freshness"]["steps"] if step.get("name") == "Audit YueBoard dependencies")
+        self.assertEqual(audit["env"]["GOTOOLCHAIN"], "go" + validate["with"]["go-version"])
+        self.assertIn('test "$(go env GOVERSION)" = "$GOTOOLCHAIN"', audit["run"].splitlines())
+
     def test_release_go_toolchain_rejects_wrong_service_or_version(self) -> None:
         blocks = {}
         for service, name in (("yueboard", "Set up YueBoard Go"), ("yue-node", "Set up Go")):
@@ -866,7 +872,7 @@ class BuildPolicyTest(unittest.TestCase):
         board, node = blocks["yueboard"], blocks["yue-node"]
         mutations = {
             "swapped-versions": self.workflow.replace(
-                board, board.replace("'1.27.4'", "'1.27.2'")
+                board, board.replace("'1.27.5'", "'1.27.2'")
             ).replace(node, node.replace("'1.27.4'", "'1.27.2'")),
             "swapped-services": self.workflow.replace(
                 board, board.replace("== 'yueboard'", "== 'yue-node'")

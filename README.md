@@ -848,8 +848,8 @@ requires loopback to be the only interface UP, rejects non-loopback routes,
 and requires an unprivileged process before forcing offline core
 verification. There is no host parser execution or connected fallback.
 
-The runtime is the reviewed Go 1.27.4 multiarch index
-`mirror.gcr.io/library/golang@sha256:4fa7c968ba93f1635670522dbb01a2c78150443e1385746924566079f36570ea`.
+The runtime is the reviewed Go 1.27.5 Bookworm multiarch index
+`mirror.gcr.io/library/golang@sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120e66cf6a5b6b6d29ed8f`.
 The source toolchain, host cache toolchain and container must agree; a toolchain
 change requires reviewing the image pin. Go auto-download and module-network
 access are disabled inside the gate. The source is read-only; verified core,
