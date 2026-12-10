@@ -27,7 +27,7 @@ def gh(*args: str) -> str:
 def runs(branch: str) -> list[dict]:
     return json.loads(gh("run", "list", "--repo", REPO, "--workflow", "build.yml",
                          "--branch", branch, "--event", "workflow_dispatch", "--limit", "100",
-                         "--json", "databaseId,displayTitle,headSha,event,status,conclusion"))
+                         "--json", "databaseId,displayTitle,headBranch,headSha,event,status,conclusion"))
 
 
 PENDING = frozenset({"queued", "requested", "pending", "waiting", "in_progress"})
@@ -41,7 +41,7 @@ def pending_dispatches() -> list[dict]:
     """Pending build.yml dispatches on every branch (master premerges included)."""
     rows = json.loads(gh("run", "list", "--repo", REPO, "--workflow", "build.yml",
                          "--event", "workflow_dispatch", "--limit", "100",
-                         "--json", "databaseId,displayTitle,headSha,event,status,conclusion"))
+                         "--json", "databaseId,displayTitle,headBranch,headSha,event,status,conclusion"))
     return [row for row in rows if row.get("status") in PENDING]
 
 
@@ -55,12 +55,24 @@ def _matches_exact_title(title: str, repo: str, source: str) -> bool:
     )
 
 
-def admit(rows: list[dict], repo: str, source: str, policy: str) -> dict | None:
+def context_matches(row: dict, board: str, base: str) -> bool:
+    if not board and not base:
+        return True
+    # The pinned workflow records its actual inputs in the native plan job.
+    # Both old runs and pending jobs without this evidence are ineligible.
+    expected = f"Checkout policy (Board {board or 'none'}, migration base {base or 'none'})"
+    steps = gh("api", "--paginate", f"repos/{REPO}/actions/runs/{int(row['databaseId'])}/jobs?per_page=100",
+               "--jq", '.jobs[] | select(.name == "plan") | .steps[]?.name')
+    return expected in steps.splitlines()
+
+
+def admit(rows: list[dict], repo: str, source: str, policy: str, *, board: str, base: str) -> dict | None:
     """Reuse an already-green or pending run for this exact request, or refuse while busy."""
     for row in rows:
         if (row.get("status") == "completed" and row.get("conclusion") == "success"
                 and row.get("headSha") == policy
-                and _matches_exact_title(str(row.get("displayTitle", "")), repo, source)):
+                and _matches_exact_title(str(row.get("displayTitle", "")), repo, source)
+                and context_matches(row, board, base)):
             return row
     prefix = f"Build & publish images {repo} "
     mine = [row for row in rows if row.get("status") in PENDING
@@ -68,11 +80,11 @@ def admit(rows: list[dict], repo: str, source: str, policy: str) -> dict | None:
     same = [row for row in mine if re.fullmatch(
         rf"{re.escape(prefix)}{source} \[nonce:[0-9a-f]{{32}}\]", row["displayTitle"])]
     for row in same:
-        if row.get("headSha") == policy:
+        if row.get("headSha") == policy and context_matches(row, board, base):
             return row
     if same:
-        raise ValueError(f"run {same[0]['databaseId']} already validates {source} on another policy "
-                         "revision; wait for it, not dispatched")
+        raise ValueError(f"run {same[0]['databaseId']} already validates {source} with another policy revision or unverified "
+                         "dispatch context; wait for it, not dispatched")
     if len(mine) >= MAX_PENDING_PER_SERVICE:
         raise ValueError(f"{repo} already has a pending official run {mine[0]['databaseId']}; "
                          "wait for it, not dispatched")
@@ -113,7 +125,7 @@ def dispatch(branch: str, policy: str, source: str, base: str, output: Path, *, 
     candidates = list(branch_rows) + [
         row for row in pending_dispatches() if row.get("databaseId") not in before
     ]
-    reused = admit(candidates, repo, source, policy)
+    reused = admit(candidates, repo, source, policy, board=board, base=base)
     if reused:
         raw_title = str(reused.get("displayTitle", ""))
         request = (
@@ -127,7 +139,8 @@ def dispatch(branch: str, policy: str, source: str, base: str, output: Path, *, 
     output.mkdir(parents=True, exist_ok=True)
     receipt = output / "dispatch.json"
     intent = {"repository": repo, "request": request, "reused": bool(reused), "policy_revision": policy, "source_revision": source,
-              "migration_base": base, "board_revision": board, "branch": branch, "prior_runs": sorted(before)}
+              "migration_base": base, "board_revision": board, "branch": reused["headBranch"] if reused else branch,
+              "prior_runs": sorted(before)}
     if reused and reused.get("status") == "completed" and reused.get("conclusion") == "success":
         run_id = str(reused["databaseId"])
         receipt.write_text(json.dumps(intent | {"run_id": run_id, "short_circuited": True}, indent=2) + "\n")
@@ -147,8 +160,8 @@ def dispatch(branch: str, policy: str, source: str, base: str, output: Path, *, 
     if not reused:
         gh("workflow", "run", "build.yml", "--repo", REPO, "--ref", branch, *fields)
     deadline = time.monotonic() + RUN_DISCOVERY_DEADLINE_SECONDS
-    row = None
-    while time.monotonic() < deadline:
+    row = reused
+    while row is None and time.monotonic() < deadline:
         row = select_run(runs(branch), before, title, policy)
         if row:
             break

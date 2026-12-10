@@ -235,7 +235,8 @@ jobs:
       promoted_board_ref: ${{ steps.plan.outputs.promoted_board_ref }}
       ops_selection_matrix: ${{ steps.ops_scope.outputs.ops_selection_matrix || '[]' }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: "Checkout policy (Board ${{ inputs.yueboard_contract_ref || 'none' }}, migration base ${{ inputs.migration_base || 'none' }})"
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Preflight planning dependencies

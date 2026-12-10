@@ -157,21 +157,35 @@ class DispatchGuard(unittest.TestCase):
 
     def pending(self, id, repo, source, policy=None, status='queued'):
         return dict(databaseId=id, displayTitle=f'Build & publish images {repo} {source} [nonce:{self.NONCE}]',
-                    headSha=policy or self.POLICY, event='workflow_dispatch', status=status, conclusion=None)
+                    headBranch='official-policy', headSha=policy or self.POLICY, event='workflow_dispatch', status=status, conclusion=None)
 
-    def test_admit_table(self):
+    @patch.object(REMOTE, 'gh', return_value=f"Checkout policy (Board {'b' * 40}, migration base {'e' * 40})")
+    def test_admit_table(self, _gh):
+        def admit(rows):
+            return REMOTE.admit(rows, 'yueops', self.SOURCE, self.POLICY, board='b' * 40, base='e' * 40)
+
         p = self.pending
-        self.assertIsNone(REMOTE.admit([], 'yueops', self.SOURCE, self.POLICY))
-        self.assertIsNone(REMOTE.admit([p(1, 'yueboard', 'd' * 40)], 'yueops', self.SOURCE, self.POLICY))
-        self.assertIsNone(REMOTE.admit([p(1, 'yueops', 'd' * 40, status='completed')], 'yueops',
-                                       self.SOURCE, self.POLICY))
+        self.assertIsNone(admit([]))
+        self.assertIsNone(admit([p(1, 'yueboard', 'd' * 40)]))
+        self.assertIsNone(admit([p(1, 'yueops', 'd' * 40, status='completed')]))
         green = p(6, 'yueops', self.SOURCE, status='completed') | {'conclusion': 'success'}
-        self.assertEqual(REMOTE.admit([green], 'yueops', self.SOURCE, self.POLICY)['databaseId'], 6)
-        self.assertEqual(REMOTE.admit([p(7, 'yueops', self.SOURCE)], 'yueops', self.SOURCE, self.POLICY)['databaseId'], 7)
+        self.assertEqual(admit([green])['databaseId'], 6)
+        self.assertEqual(admit([p(7, 'yueops', self.SOURCE)])['databaseId'], 7)
         with self.assertRaisesRegex(ValueError, 'already has a pending official run 8; wait for it, not dispatched'):
-            REMOTE.admit([p(8, 'yueops', 'd' * 40)], 'yueops', self.SOURCE, self.POLICY)
+            admit([p(8, 'yueops', 'd' * 40)])
         with self.assertRaisesRegex(ValueError, 'another policy revision'):
-            REMOTE.admit([p(9, 'yueops', self.SOURCE, policy='b' * 40)], 'yueops', self.SOURCE, self.POLICY)
+            admit([p(9, 'yueops', self.SOURCE, policy='b' * 40)])
+
+    def test_different_or_missing_plan_context_cannot_authorize_reuse(self):
+        board, base = 'b' * 40, 'e' * 40
+        green = self.pending(11, 'yueops', self.SOURCE, status='completed') | {'conclusion': 'success'}
+        pending = self.pending(12, 'yueops', self.SOURCE)
+        for steps in ('', f'Checkout policy (Board {board}, migration base none)',
+                      f'Checkout policy (Board {base}, migration base {base})'):
+            with self.subTest(steps=steps), patch.object(REMOTE, 'gh', return_value=steps):
+                self.assertIsNone(REMOTE.admit([green], 'yueops', self.SOURCE, self.POLICY, board=board, base=base))
+                with self.assertRaisesRegex(ValueError, 'unverified dispatch context'):
+                    REMOTE.admit([pending], 'yueops', self.SOURCE, self.POLICY, board=board, base=base)
 
     def test_completed_green_run_short_circuits_without_dispatch(self):
         green = self.pending(11, 'yueops', self.SOURCE, status='completed') | {'conclusion': 'success'}
@@ -179,6 +193,8 @@ class DispatchGuard(unittest.TestCase):
 
         def gh(*args):
             calls.append(args)
+            if args[:2] == ('api', '--paginate'):
+                return f"Checkout policy (Board {'b' * 40}, migration base {'e' * 40})"
             if args[0] == 'api':
                 return self.POLICY
             raise AssertionError(f'unexpected gh call: {args}')
@@ -195,6 +211,7 @@ class DispatchGuard(unittest.TestCase):
             watch.assert_not_called()
             receipt = json.loads((Path(directory) / 'dispatch.json').read_text())
             self.assertEqual((receipt['reused'], receipt['run_id'], receipt['short_circuited']), (True, '11', True))
+            self.assertEqual(receipt['branch'], 'official-policy')
             self.assertEqual(json.loads((Path(directory) / 'result.json').read_text()), green)
         self.assertFalse(any(args[:2] == ('workflow', 'run') for args in calls))
 
