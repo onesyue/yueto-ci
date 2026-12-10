@@ -204,6 +204,12 @@
           "yuelink"
         ]
       },
+      "device-proof-v1": {
+        "producer": "yueboard",
+        "consumers": [
+          "yuelink"
+        ]
+      },
       "node-advisory-v1": {
         "producer": "yueboard",
         "consumers": [
