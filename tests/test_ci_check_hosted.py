@@ -241,7 +241,10 @@ class ManualWorkflow(unittest.TestCase):
         self.job = self.workflow['jobs']['local-replay']
 
     def test_manual_only_read_only_complete_runner_has_reserved_upload_time(self):
-        self.assertEqual(set(self.workflow['jobs']), {'policy', 'local-replay'})
+        self.assertEqual(set(self.workflow['jobs']), {'policy', 'local-replay', 'selected-toolchain'})
+        selected = self.workflow['jobs']['selected-toolchain']
+        self.assertEqual(selected['if'], "github.event_name != 'workflow_dispatch'")
+        self.assertEqual(selected['permissions'], {'contents': 'read'})
         trigger = self.workflow.get('on', self.workflow.get(True))
         inputs = trigger['workflow_dispatch']['inputs']
         self.assertEqual(set(inputs), {'source_ref', 'board_ref', 'migration_base'})
