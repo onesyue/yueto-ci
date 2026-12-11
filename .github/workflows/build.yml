@@ -222,6 +222,7 @@ jobs:
       validation_parallelism: ${{ steps.ops_plan.outputs.max_parallel }}
       ops_mode: ${{ steps.ops_plan.outputs.ops_mode }}
       ops_source: ${{ steps.plan.outputs.ops_source }}
+      admission_attempt: ${{ steps.ops_plan.outputs.admission_attempt }}
       admission_sha256: ${{ steps.ops_plan.outputs.admission_sha256 }}
       admission_rejected: ${{ steps.ops_plan.outputs.admission_rejected }}
       has_builds: ${{ steps.ops_scope.outputs.has_builds || steps.plan.outputs.has_builds }}
@@ -641,6 +642,7 @@ jobs:
             echo "freshness_matrix=$(jq -c '[.validation_matrix[] | select(.ops_role == "native" or .ops_role == "legacy" or .board_role == "quality" or .node_profile == "vless")]' "$RUNNER_TEMP/ops-admission.json")"
             echo "max_parallel=$(jq -er '.max_parallel' "$RUNNER_TEMP/ops-admission.json")"
             echo "ops_mode=$(jq -er '.mode' "$RUNNER_TEMP/ops-admission.json")"
+            echo "admission_attempt=$(jq -er '.identity.run_attempt' "$RUNNER_TEMP/ops-admission.json")"
             echo "admission_sha256=$(jq -er '.admission_sha256' "$RUNNER_TEMP/ops-admission.json")"
           } >> "$GITHUB_OUTPUT"
 
@@ -750,6 +752,7 @@ jobs:
     # release runner and developer workstations (+08) are not. A local
     # gauntlet that is green under a different zone is not evidence.
     env:
+      YUETO_HANDOFF_ATTEMPT: ${{ matrix.validation == 'yueops' && needs.plan.outputs.admission_attempt || '' }}
       TZ: UTC
       # npm ci otherwise sends an advisory request even for a locked install.
       NPM_CONFIG_AUDIT: 'false'
@@ -831,7 +834,7 @@ jobs:
         if: matrix.validation == 'yueops'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: ops-admission-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ops-admission-${{ github.run_id }}-${{ needs.plan.outputs.admission_attempt }}
           path: ${{ runner.temp }}/ops-admission
           digest-mismatch: error
 
@@ -1523,7 +1526,7 @@ jobs:
         run: |
           bash "$GITHUB_WORKSPACE/.ci-policy/scripts/ops-validation-terminal.sh"
 
-      - name: Retain owned Ops evidence even after failure
+      - name: Retain owned Ops evidence even after failure (attempt ${{ github.run_attempt }})
         if: always() && matrix.validation == 'yueops' && matrix.ops_role != 'legacy'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
@@ -1577,31 +1580,21 @@ jobs:
       - name: Require selected freshness checks for validation-only runs
         if: (inputs.validation_only || needs.plan.outputs.has_builds != 'true') && needs.plan.outputs.freshness_matrix != '[]' && needs.freshness.result != 'success'
         run: exit 1
-      - name: Select current resume admission attempt
-        id: resume_handoff
-        if: needs.plan.outputs.resume == 'true'
-        run: echo "built_attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
-      - name: Select verified admission attempt
-        id: handoff
-        if: needs.plan.outputs.evidence_run == '' && needs.plan.outputs.resume != 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          HANDOFF_RUN_ID: ${{ github.run_id }}
-          HANDOFF_RUN_ATTEMPT: ${{ github.run_attempt }}
-        run: |
-          set -euo pipefail
-          python3 scripts/candidate-artifact.py select \
-            --family admission \
-            --run-id "$HANDOFF_RUN_ID" \
-            --run-attempt "$HANDOFF_RUN_ATTEMPT" \
-            >> "$GITHUB_OUTPUT"
       - name: Download original admission plan
         if: needs.plan.outputs.evidence_run == ''
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: ops-admission-${{ github.run_id }}-${{ steps.resume_handoff.outputs.built_attempt || steps.handoff.outputs.built_attempt }}
+          name: ops-admission-${{ github.run_id }}-${{ needs.plan.outputs.admission_attempt }}
           path: ${{ runner.temp }}/ops-admission
           digest-mismatch: error
+      - name: Read the latest jobs for this run
+        if: needs.plan.outputs.evidence_run == '' && (needs.plan.outputs.ops_mode == 'sharded' || needs.plan.outputs.has_builds == 'true' || needs.plan.outputs.ops_selection_matrix != '[]')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          source scripts/ci-retry.sh
+          ci_retry 5 15 5 gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=latest&per_page=100" > "$RUNNER_TEMP/validation-jobs.json"
       - name: Collect service validation conclusions
         id: service_checks
         if: needs.plan.outputs.evidence_run == '' && (needs.plan.outputs.has_builds == 'true' || needs.plan.outputs.ops_selection_matrix != '[]')
@@ -1610,16 +1603,11 @@ jobs:
           BUILDS: ${{ needs.plan.outputs.matrix }}
           SELECTION: ${{ needs.plan.outputs.ops_selection_matrix }}
           ADMISSION_SHA256: ${{ needs.plan.outputs.admission_sha256 }}
-          YUETO_HANDOFF_ATTEMPT: ${{ steps.handoff.outputs.built_attempt }}
+          YUETO_HANDOFF_ATTEMPT: ${{ needs.plan.outputs.admission_attempt }}
         run: |
           set -euo pipefail
-          # K60: the jobs listing is a read; a GitHub 5xx (run 47234694857:
-          # HTTP 502 on this call failed train15 after all 43 jobs passed) is
-          # retried, bounded. 4xx and parse errors still fail on attempt 1.
-          source scripts/ci-retry.sh
-          jobs_pages=$(ci_retry 5 15 5 gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=latest&per_page=100")
-          printf '%s' "$jobs_pages" |
-            python3 scripts/service-validation.py collect "$RUNNER_TEMP/ops-admission/ops-admission.json" >> "$GITHUB_OUTPUT"
+          python3 scripts/service-validation.py collect "$RUNNER_TEMP/ops-admission/ops-admission.json" \
+            < "$RUNNER_TEMP/validation-jobs.json" >> "$GITHUB_OUTPUT"
 
       - name: Checkout exact Ops objects for independent evidence verification
         if: needs.plan.outputs.evidence_run == '' && needs.plan.outputs.ops_mode == 'sharded'
@@ -1644,11 +1632,27 @@ jobs:
             -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${auth}" \
             fetch --no-tags origin +refs/heads/master:refs/remotes/origin/master
           git -C .admission-source rev-parse --verify refs/remotes/origin/master >/dev/null
+      - name: Bind artifacts to the latest execution of each selected Ops role
+        id: shard_artifacts
+        if: needs.plan.outputs.evidence_run == '' && needs.plan.outputs.ops_mode == 'sharded'
+        env:
+          BUILDS: ${{ needs.plan.outputs.matrix }}
+          SELECTION: ${{ needs.plan.outputs.ops_selection_matrix }}
+          GH_TOKEN: ${{ github.token }}
+          ADMISSION_SHA256: ${{ needs.plan.outputs.admission_sha256 }}
+          YUETO_HANDOFF_ATTEMPT: ${{ needs.plan.outputs.admission_attempt }}
+        run: |
+          set -euo pipefail
+          source scripts/ci-retry.sh
+          ci_retry 5 15 5 gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" > "$RUNNER_TEMP/run-artifacts.json"
+          python3 scripts/select-ops-shard-artifacts.py "$RUNNER_TEMP/ops-admission/ops-admission.json" \
+            "$RUNNER_TEMP/validation-jobs.json" "$RUNNER_TEMP/run-artifacts.json" \
+            "$RUNNER_TEMP/ops-role-artifacts.json" >> "$GITHUB_OUTPUT"
       - name: Download all current Ops role evidence
         if: needs.plan.outputs.evidence_run == '' && needs.plan.outputs.ops_mode == 'sharded'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          pattern: ops-shard-${{ github.run_id }}-${{ steps.resume_handoff.outputs.built_attempt || steps.handoff.outputs.built_attempt }}-*
+          artifact-ids: ${{ steps.shard_artifacts.outputs.ids }}
           path: ${{ runner.temp }}/ops-shard-evidence
           merge-multiple: false
           digest-mismatch: error
@@ -1657,7 +1661,7 @@ jobs:
         env:
           VALIDATION_RESULT: ${{ !inputs.validation_only && needs.plan.outputs.ops_mode != 'none' && steps.service_checks.outputs.ops_result || needs.validate.result }}
           ADMISSION_SHA256: ${{ needs.plan.outputs.admission_sha256 }}
-          YUETO_HANDOFF_ATTEMPT: ${{ steps.handoff.outputs.built_attempt }}
+          YUETO_HANDOFF_ATTEMPT: ${{ needs.plan.outputs.admission_attempt }}
         run: |
           set -euo pipefail
           report="${RUNNER_TEMP:?}/ops-validation-evidence-${GITHUB_RUN_ID:?}-${GITHUB_RUN_ATTEMPT:?}.json"
@@ -1667,6 +1671,7 @@ jobs:
           python3 scripts/pytest-shards.py join \
             --admission "${RUNNER_TEMP:?}/ops-admission/ops-admission.json" \
             --expected-sha "$ADMISSION_SHA256" \
+            --role-artifacts "$RUNNER_TEMP/ops-role-artifacts.json" \
             --source "$GITHUB_WORKSPACE/.admission-source" \
             --evidence "$RUNNER_TEMP/ops-shard-evidence" \
             --validation-result "$VALIDATION_RESULT" > "$report"

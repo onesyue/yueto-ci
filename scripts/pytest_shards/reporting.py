@@ -18,7 +18,8 @@ from .support import (
 )
 
 
-def aggregate(value, reference, directories):
+def aggregate(value, reference, directories, *, execution_attempts=None):
+    attempts = execution_attempts or {}
     value = validate_plan(value)
     joined_path = reference / "joined.json"
     if joined_path.is_file():
@@ -47,7 +48,7 @@ def aggregate(value, reference, directories):
             "pytest_process_exit_code": 0, "empty_assigned_collection": False,
         }
     else:
-        expected = inspect_session(reference, value, None)
+        expected = inspect_session(reference, value, None, execution_attempt=attempts.get("reference"))
     assignments = {item["id"]: item for item in value["assignments"]}
     require(len(directories) == len(assignments), "missing or extra shard receipts")
     results, ids, invocations, union = [], [], [expected["invocation_id"]], []
@@ -56,7 +57,8 @@ def aggregate(value, reference, directories):
         require(role in assignments and role not in ids, "unknown or duplicate shard")
         expected_empty = not any(n.split("::", 1)[0] in assignments[role]["modules"]
                                  for n in expected["nodeids"])
-        result = inspect_session(directory, value, assignments[role], expected_empty=expected_empty)
+        result = inspect_session(directory, value, assignments[role], expected_empty=expected_empty,
+                                 execution_attempt=attempts.get(role))
         results.append(result)
         ids.append(role)
         invocations.append(result["invocation_id"])
