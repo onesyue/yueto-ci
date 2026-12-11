@@ -21,6 +21,12 @@ to an already-failed validation; that failure prevents it from starting.
 Board release E2E compares committed Linux snapshots and refuses missing baselines;
 use the separate `board-visual-capture.yml` workflow to author reviewed baselines. yueops Linux baselines (public-page and Mini App local specs) come from `yueops-visual-capture.yml`; use `mode=verify` to compare the committed ones.
 
+The Web image includes the CN admission reader. Its release validation also
+runs the host installer and recovery tests for the explicitly listed files in
+`ops-service-scope.json`. The host controller still uses its own installation,
+service and readback procedure. An automatic group build adds any sibling whose
+native Docker inputs changed or cannot be proved unchanged.
+
 ## Recover interrupted server delivery
 
 Image promotion is not deployment. Use the workspace's

@@ -210,6 +210,24 @@ class OpsServiceScopeTest(unittest.TestCase):
         self.assertEqual(ops[0]["ops_services"], ["yue-bot", "yueops-web"])
         self.assertNotIn("ops_service", ops[0])
 
+    def test_host_admission_scope_preserves_web_and_host_validation(self) -> None:
+        tests = ["tests/test_cn_admission_install_20261112.py", "tests/test_cn_admission_recovery.py"]
+        changed = [
+            "docs/runbook/cn-admission.md", "scripts/cn-admission.py", "scripts/deploy-cn-admission.py",
+            "scripts/lib/cn_admission.py", "scripts/lib/cn_admission_recovery.py", *tests,
+        ]
+        group = self.planner("yueops", changed)
+        self.assertEqual(group.returncode, 0, group.stderr)
+        plan = json.loads(group.stdout)
+        self.assertEqual([row["service"] for row in plan["matrix"]], ["yueops-web"])
+        self.assertEqual(plan["validation_matrix"][0]["ops_services"], ["yueops-web"])
+        self.assertEqual(scope.owned_modules("yueops-web", modules=tests), tests)
+        for other in ("docs/runbook/future.md", "scripts/lib/cn_admission_future.py",
+                      "tests/test_cn_admission_future.py", "yueops/node_labels.py"):
+            with self.subTest(other=other):
+                self.assertEqual(set(scope.affected_services(changed + [other])),
+                                 {"yue-bot", "checkin-api", "yueops-web"})
+
     def test_unknown_and_shared_paths_keep_every_ops_service(self) -> None:
         cases = [
             ["yueops/runtime.py"],
