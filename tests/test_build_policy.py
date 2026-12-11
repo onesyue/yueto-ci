@@ -834,7 +834,7 @@ class BuildPolicyTest(unittest.TestCase):
         ]
         expected = {
             "name: Set up YueBoard Go": ("yueboard", "1.27.5"),
-            "name: Set up Go": ("yue-node", "1.27.4"),
+            "name: Set up Go": ("yue-node", "1.27.5"),
         }
         self.assertCountEqual([step.splitlines()[0] for step in setup], expected)
         for step in setup:
@@ -854,10 +854,12 @@ class BuildPolicyTest(unittest.TestCase):
         self.assert_release_go_toolchains(self.workflow)
 
         jobs = yaml.safe_load(self.workflow)["jobs"]
-        validate = next(step for step in jobs["validate"]["steps"] if step.get("name") == "Set up YueBoard Go")
-        audit = next(step for step in jobs["freshness"]["steps"] if step.get("name") == "Audit YueBoard dependencies")
-        self.assertEqual(audit["env"]["GOTOOLCHAIN"], "go" + validate["with"]["go-version"])
-        self.assertIn('test "$(go env GOVERSION)" = "$GOTOOLCHAIN"', audit["run"].splitlines())
+        for setup_name, audit_name in (("Set up YueBoard Go", "Audit YueBoard dependencies"),
+                                       ("Set up Go", "Audit yue-node vendored profiles")):
+            validate = next(step for step in jobs["validate"]["steps"] if step.get("name") == setup_name)
+            audit = next(step for step in jobs["freshness"]["steps"] if step.get("name") == audit_name)
+            self.assertEqual(audit["env"]["GOTOOLCHAIN"], "go" + validate["with"]["go-version"])
+            self.assertIn('test "$(go env GOVERSION)" = "$GOTOOLCHAIN"', audit["run"].splitlines())
 
     def test_release_go_toolchain_rejects_wrong_service_or_version(self) -> None:
         blocks = {}
@@ -873,7 +875,7 @@ class BuildPolicyTest(unittest.TestCase):
         mutations = {
             "swapped-versions": self.workflow.replace(
                 board, board.replace("'1.27.5'", "'1.27.2'")
-            ).replace(node, node.replace("'1.27.4'", "'1.27.2'")),
+            ).replace(node, node.replace("'1.27.5'", "'1.27.2'")),
             "swapped-services": self.workflow.replace(
                 board, board.replace("== 'yueboard'", "== 'yue-node'")
             ).replace(node, node.replace("== 'yue-node'", "== 'yueboard'")),
@@ -1921,7 +1923,7 @@ class BuildPolicyTest(unittest.TestCase):
         for gate in required:
             with self.subTest(gate=gate):
                 self.assertIn(gate, self.workflow)
-        self.assertIn("run: bash scripts/check-vulnerabilities.sh", self.workflow.split("\n  freshness:\n")[1])
+        self.assertIn("bash scripts/check-vulnerabilities.sh", self.workflow.split("\n  freshness:\n")[1])
         self.assertNotIn("npm install --global squawk", self.workflow)
         self.assertIn('board-validation-output.py', self.workflow)
         frontend = (ROOT / 'scripts/board-validation.sh').read_text()

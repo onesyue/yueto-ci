@@ -850,10 +850,10 @@ jobs:
         if: matrix.validation == 'yue-node'
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          # yue-node requires the net/http fix in Go 1.27.4 (GO-2026-6859).
+          # yue-node requires the net/http fix in Go 1.27.5 (GO-2026-7051).
           # The policy test binds each service to its exact compiler, while the
           # workspace toolchain-pin-agreement guard checks repository pins.
-          go-version: '1.27.4'
+          go-version: '1.27.5'
           cache: false
 
       - name: Set up Python for host Board e2e
@@ -3068,7 +3068,10 @@ jobs:
       - name: Audit yue-node vendored profiles
         if: matrix.validation == 'yue-node'
         env:
-          CGO_ENABLED: '1'
+          GOTOOLCHAIN: go1.27.5
           GOFLAGS: -mod=vendor
           NODE_PROFILE: vless
-        run: bash scripts/check-vulnerabilities.sh
+        run: |
+          set -euo pipefail
+          test "$(go env GOVERSION)" = "$GOTOOLCHAIN"
+          bash scripts/check-vulnerabilities.sh
