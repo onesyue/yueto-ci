@@ -183,6 +183,51 @@ class OpsServiceScopeTest(unittest.TestCase):
                 self.assertEqual({row["service"] for row in plan["matrix"]}, expected)
                 self.assertEqual(plan["validation_matrix"][0]["ops_services"], sorted(expected))
 
+    def test_host_checks_keep_complete_validation_and_publish_only_image_consumers(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            self.repo = Path(temp)
+            self.image_source(self.repo)
+            web_recipe = self.repo / "services/yueops-web/Dockerfile"
+            web_recipe.write_text("FROM scratch\nCOPY web/ /web/\n")
+            host = "scripts/relay-forwarding-witness.py"
+            test = "tests/test_relay_agent_single_target.py"
+            skill = ".claude/skills/yueops-telegram/SKILL.md"
+            for name in (host, test, skill):
+                path = self.repo / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("old\n")
+            self.base = self._commit(self.repo, "separate web inputs")
+            for name in (host, test, skill, "telegram-bot/yue/runtime_config/publish.py"):
+                (self.repo / name).write_text("new\n")
+            self._commit(self.repo, "change shared bot code with host checks")
+            paths = scope.changed_paths(self.repo, self.base)
+            template = json.loads(self.planner("yueops").stdout)
+            all_services = ["checkin-api", "yue-bot", "yueops-web"]
+            for plan in (template, dict(template, matrix=[], has_builds=False)):
+                result, selected, _ = scope.filter_plan(plan, paths, "yueops", source=self.repo, base=self.base)
+                self.assertEqual([row["service"] for row in selected], ["checkin-api", "yue-bot"])
+                self.assertEqual(result["validation_matrix"][0]["ops_services"], all_services)
+                self.assertEqual({row["service"] for row in result["matrix"]},
+                                 {"checkin-api", "yue-bot"} if plan["matrix"] else set())
+
+            for unknown in ("scripts/new-witness.py", "tests/test_new_witness.py", "yueops/common.py"):
+                _, selected, _ = scope.filter_plan(template, paths + [unknown], "yueops",
+                                                   source=self.repo, base=self.base)
+                self.assertEqual([row["service"] for row in selected], all_services)
+            for base in (None, "0" * 40):
+                _, selected, _ = scope.filter_plan(template, paths, "yueops", source=self.repo, base=base)
+                self.assertEqual([row["service"] for row in selected], all_services)
+
+            with web_recipe.open("a") as recipe:
+                recipe.write(f"COPY {host} /witness.py\n")
+            self.base = self._commit(self.repo, "web now consumes the host script")
+            (self.repo / host).write_text("changed again\n")
+            (self.repo / "telegram-bot/yue/runtime_config/publish.py").write_text("changed again\n")
+            self._commit(self.repo, "update web input and bot code")
+            result = self.planner("yueops", scope.changed_paths(self.repo, self.base))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(sorted(row["service"] for row in json.loads(result.stdout)["matrix"]), all_services)
+
     def test_missing_or_unknown_fingerprints_keep_their_images(self) -> None:
         raw = self.planner("yueops").stdout
         paths = ["web/app.py"]
