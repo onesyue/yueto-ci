@@ -39,9 +39,14 @@ class CiToolchainImageTest(unittest.TestCase):
             r"ghcr\.io/onesyue/yueops-ci-toolchain@sha256:[0-9a-f]{64}",
         )
         self.assertNotIn("DIGEST_PLACEHOLDER", workflow)
-        job = yaml.safe_load(workflow)['jobs']['validate']
+        jobs = yaml.safe_load(workflow)['jobs']
+        job = jobs['validate']
         self.assertRegex(job['container']['image'],
                          r"^\$\{\{ matrix.board_role != 'e2e' && 'ghcr\.io/onesyue/yueops-ci-toolchain@sha256:[0-9a-f]{64}' \|\| '' \}\}$")
+        image = jobs['ops-service-selection']['container']['image']
+        self.assertEqual(jobs['freshness']['container']['image'], image)
+        self.assertEqual(job['container']['image'],
+                         "${{ matrix.board_role != 'e2e' && '" + image + "' || '' }}")
         for step in job['steps']:
             if 'apt-get' in step.get('run', ''):
                 self.assertEqual(step['if'], "matrix.board_role == 'e2e'")
