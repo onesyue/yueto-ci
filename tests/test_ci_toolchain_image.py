@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -54,6 +56,51 @@ class CiToolchainImageTest(unittest.TestCase):
         self.assertNotIn("install-native-nginx.sh", validate)
         self.assertIn("sing-box-1.14 version", validate)
         self.assertIn("shell: bash", validate)
+
+    def test_shallow_push_with_pin_changed_before_the_last_commit_exercises_image(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            origin = work / "origin"
+            clone = work / "shallow"
+            origin.mkdir()
+
+            def git(*args: str, cwd: Path = origin) -> str:
+                return subprocess.check_output(
+                    ["git", "-c", "user.name=Fixture", "-c", "user.email=test@example.invalid",
+                     "-c", "commit.gpgsign=false", *args], cwd=cwd, text=True, stderr=subprocess.PIPE,
+                ).strip()
+
+            git("init", "-q")
+            for filename in (".github/workflows/build.yml", "scripts/verify-selected-toolchain.sh",
+                             "scripts/ci_check_local.py", "scripts/ci_check_failures.py",
+                             "scripts/lib/ci_constants.py"):
+                destination = origin / filename
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(ROOT / filename, destination)
+            git("add", ".")
+            git("commit", "-qm", "Original consumer")
+            before = git("rev-parse", "HEAD")
+            workflow = origin / ".github/workflows/build.yml"
+            pin_pattern = r"(?<=yueops-ci-toolchain@sha256:)[0-9a-f]{64}"
+            workflow.write_text(re.sub(pin_pattern, "1" * 64, workflow.read_text()))
+            git("commit", "-qam", "Select a different image")
+            git("commit", "-q", "--allow-empty", "-m", "Unrelated last commit")
+            git("clone", "--depth=2", origin.as_uri(), str(clone))
+            self.assertEqual(git("rev-parse", "--is-shallow-repository", cwd=clone), "true")
+            self.assertNotEqual(subprocess.run(
+                ["git", "cat-file", "-e", before], cwd=clone, capture_output=True,
+            ).returncode, 0)
+
+            docker = work / "docker"
+            docker.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+            docker.chmod(0o755)
+            env = os.environ | {"BEFORE": before, "GITHUB_WORKSPACE": str(clone),
+                                "PATH": os.pathsep.join((str(work), str(Path(sys.executable).parent), os.environ["PATH"]))}
+            output = subprocess.check_output(
+                ["bash", "scripts/verify-selected-toolchain.sh"], cwd=clone, env=env, text=True,
+            )
+            self.assertIn("ghcr.io/onesyue/yueops-ci-toolchain@sha256:" + "1" * 64,
+                          output.splitlines())
 
     def test_host_e2e_keeps_python_temp_database_and_visual_contract(self) -> None:
         job = yaml.safe_load(WORKFLOW.read_text())['jobs']['validate']
