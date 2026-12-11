@@ -17,7 +17,11 @@ class PolicyCiLaneTrigger(unittest.TestCase):
         job = workflow["jobs"]["policy"]
         self.assertEqual(job["name"], "policy tests + workflow lint")
         # The job must run for push events (only dispatch is excluded).
-        self.assertEqual(job["if"], "github.event_name != 'workflow_dispatch'")
+        self.assertEqual(job["if"], "github.event_name != 'workflow_dispatch' && !cancelled()")
+        self.assertEqual(job["needs"], "selected-toolchain")
+        result_step = next(step for step in job["steps"] if "TOOLCHAIN_RESULT" in step.get("env", {}))
+        self.assertEqual(result_step["env"]["TOOLCHAIN_RESULT"], "${{ needs.selected-toolchain.result }}")
+        self.assertEqual(result_step["run"], 'test "$TOOLCHAIN_RESULT" = success')
 
 
 if __name__ == "__main__":

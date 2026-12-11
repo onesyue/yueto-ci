@@ -28,7 +28,8 @@ concurrency:
 
 jobs:
   policy:
-    if: github.event_name != 'workflow_dispatch'
+    needs: selected-toolchain
+    if: github.event_name != 'workflow_dispatch' && !cancelled()
     name: policy tests + workflow lint
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -36,7 +37,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          fetch-depth: 2
 
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
@@ -73,10 +73,10 @@ jobs:
       - name: Install locked pytest for actual recorder policy controls
         run: 'python3 -m pip install --require-hashes --only-binary=:all: -r requirements-policy.txt'
 
-      - name: Verify the selected validation image offline
+      - name: Require the selected validation image check
         env:
-          BEFORE: ${{ github.event.before || github.event.pull_request.base.sha }}
-        run: bash scripts/verify-selected-toolchain.sh
+          TOOLCHAIN_RESULT: ${{ needs.selected-toolchain.result }}
+        run: test "$TOOLCHAIN_RESULT" = success
 
       - name: Validate central policy
         run: scripts/check-policy.sh ci
@@ -208,3 +208,30 @@ jobs:
             ${{ runner.temp }}/ci-check-replay/local/*/container.cid
             ${{ runner.temp }}/ci-check-replay/local/*/temp/docker-daemon.log
             ${{ runner.temp }}/ci-check-replay/local/evidence/**
+
+  selected-toolchain:
+    name: selected validation image
+    if: github.event_name != 'workflow_dispatch'
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.13'
+
+      - name: Install the locked workflow parser
+        run: |
+          set -euo pipefail
+          grep '^pyyaml==' requirements-policy.txt | python3 -m pip install --require-hashes --only-binary=:all: -r /dev/stdin
+
+      - name: Verify the selected validation image offline
+        env:
+          BEFORE: ${{ github.event.before || github.event.pull_request.base.sha }}
+        run: bash scripts/verify-selected-toolchain.sh

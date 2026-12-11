@@ -1379,6 +1379,22 @@ class BuildPolicyTest(unittest.TestCase):
         ordinary = self.policy_workflow.split("\n  policy:\n", 1)[1].split("\n  local-replay:\n", 1)[0].casefold()
         self.assertNotIn("secrets.", ordinary)
         self.assertNotIn("docker", ordinary)
+        # An isolated public job may read and run the selected validation image.
+        # It has no product credentials, daemon socket, image builder or writable checkout.
+        offline = yaml.safe_load(self.policy_workflow)["jobs"]["selected-toolchain"]
+        self.assertEqual(offline["permissions"], {"contents": "read"})
+        self.assertEqual(offline["runs-on"], "ubuntu-24.04")
+        self.assertNotIn("secrets.", str(offline).lower())
+        self.assertFalse(offline["steps"][0]["with"]["persist-credentials"])
+        self.assertEqual(offline["steps"][-1]["run"], "bash scripts/verify-selected-toolchain.sh")
+        check = (ROOT / "scripts/verify-selected-toolchain.sh").read_text()
+        self.assertEqual(re.findall(r"(?m)^\s*docker\s+(\w+)", check), ["run"])
+        self.assertIn("--network none --read-only", check)
+        self.assertIn("--user 1001:1001", check)
+        self.assertIn("dst=/work/.ci-policy,readonly", check)
+        for forbidden in ("docker.sock", "--privileged", "--cap-add", "--entrypoint",
+                          "GH_TOKEN", "GITHUB_TOKEN"):
+            self.assertNotIn(forbidden, check)
         self.assertIn("if: github.event_name != 'workflow_dispatch'", ordinary)
         self.assertNotRegex(policy_lower, r"docker\s+(?:push|build|login)\b")
         for forbidden in (
