@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 """Deterministic build-input fingerprints for the central image builds.
 
-SHADOW MODE ONLY (P2, 2026-09-24).  Nothing in the build or promotion path
-consumes a verdict from this file: it computes and *reports* whether an image's
-build inputs changed relative to the last promoted image.  Turning a verdict
-into a skipped build is a separate, reviewed P3 change.
+Ops group planning compares exact Git revisions before omitting any sibling
+image. Release carry-forward verifies the previous artifact's source inputs
+again. The shadow commands below also report these fingerprints for analysis.
 
 What is fingerprinted, per image (``services.json`` entry):
 

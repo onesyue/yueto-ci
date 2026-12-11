@@ -75,7 +75,8 @@ plan="$(jq -nc \
 if [ -n "${OPS_CHANGED_PATHS:-}" ]; then
   printf '%s\n' "$plan" | python3 "$script_dir/ops-service-scope.py" filter-plan \
     --dispatch "$service" \
-    --paths "$OPS_CHANGED_PATHS"
+    --paths "$OPS_CHANGED_PATHS" \
+    --source "${OPS_SOURCE:-}" --base "${OPS_MIGRATION_BASE:-}"
 else
   printf '%s\n' "$plan"
 fi

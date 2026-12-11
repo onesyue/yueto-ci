@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Per-service YueOps build scope, owned pytest selection, and promotion verdicts.
 
-Path filtering is logical ownership. Dockerfile COPY closure is intentionally
-not the selector: a telegram-bot change must rebuild yue-bot only.
+Group builds include the logical path owners and every image whose native
+build inputs cannot be proved unchanged between the specified Git revisions.
 """
 
 from __future__ import annotations
@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import runpy
 import subprocess
 import sys
 from pathlib import Path
@@ -182,6 +183,22 @@ def affected_services(paths: list[str] | None, manifest: dict | None = None) -> 
     return [name for name in services if name in chosen]
 
 
+def required_image_consumers(candidates: list[str], source: Path | None, base: str | None) -> list[str]:
+    """Keep a sibling unless its canonical Git build-input fingerprint is unchanged."""
+    if not candidates or source is None or not base or not re.fullmatch(r"[0-9a-f]{40}", base):
+        return candidates
+    fingerprint = runpy.run_path(str(Path(__file__).with_name("input-fingerprint.py")))
+    git = fingerprint["LocalGit"](source)
+    catalog = fingerprint["load_services"](services_catalog_path())
+    needed = []
+    for name in candidates:
+        before = fingerprint["compute"](git, base, catalog[name])
+        after = fingerprint["compute"](git, "HEAD", catalog[name])
+        if fingerprint["compare"](before, after) != "unchanged":
+            needed.append(name)
+    return needed
+
+
 def _ops_builds(plan: dict) -> list[dict]:
     return [row for row in plan["matrix"] if row.get("validation") == OPS_VALIDATION]
 
@@ -223,13 +240,15 @@ def filter_plan(
     paths: list[str] | None,
     dispatch: str,
     *,
+    source: Path | None = None,
+    base: str | None = None,
     paths_known: bool = True,
     keep_all: bool = False,
     manifest: dict | None = None,
 ) -> tuple[dict, list[dict], bool]:
     """Return (plan, selection, stamped). Unstamped plans must be byte-copied."""
     document = manifest if manifest is not None else load_manifest()
-    services = list(document["services"])
+    services: list[str] = list(document["services"])
     if not isinstance(plan, dict) or "matrix" not in plan or "validation_matrix" not in plan:
         raise ScopeError("plan is missing matrix or validation_matrix")
     if not isinstance(plan["matrix"], list) or not isinstance(plan["validation_matrix"], list):
@@ -262,14 +281,16 @@ def filter_plan(
             selection = []
         return copied, selection, False
 
-    affected = affected_services(list(paths or []), document)
+    if not builds and not validations:
+        return copied, [], False
+    affected = affected_services(paths, document)
+    siblings = [name for name in services if name not in affected]
+    affected.extend(required_image_consumers(siblings, source, base))
     if builds:
         present = set(build_names)
         chosen = [name for name in services if name in affected and name in present]
-    elif validations:
-        chosen = [name for name in services if name in affected]
     else:
-        return copied, [], False
+        chosen = [name for name in services if name in affected]
 
     if builds:
         copied["matrix"] = [
@@ -504,6 +525,8 @@ def command_filter_plan(args: argparse.Namespace) -> None:
         parsed,
         paths,
         args.dispatch,
+        source=Path(args.source) if args.source else None,
+        base=args.base,
         paths_known=True,
         keep_all=keep_all,
     )
@@ -541,6 +564,8 @@ def build_parser() -> argparse.ArgumentParser:
     filter_plan_command = commands.add_parser("filter-plan")
     filter_plan_command.add_argument("--dispatch", required=True)
     filter_plan_command.add_argument("--paths")
+    filter_plan_command.add_argument("--source", help="exact checked-out Ops source")
+    filter_plan_command.add_argument("--base", help="previous Ops source commit")
     filter_plan_command.add_argument("--keep-all", action="store_true")
     filter_plan_command.add_argument("--selection-output")
     filter_plan_command.set_defaults(func=command_filter_plan)

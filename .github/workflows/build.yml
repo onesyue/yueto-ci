@@ -586,6 +586,7 @@ jobs:
               --base "$OPS_MIGRATION_BASE" >"${RUNNER_TEMP:?}/ops-changed-paths.txt"
             python3 scripts/ops-service-scope.py filter-plan \
               --dispatch "$DISPATCH_SERVICE" \
+              --source .ops-shard-source --base "$OPS_MIGRATION_BASE" \
               --paths "${RUNNER_TEMP:?}/ops-changed-paths.txt" \
               --selection-output "$selection" <"$plan" >"$next"
           fi
