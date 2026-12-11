@@ -17,7 +17,7 @@ from pathlib import Path
 
 OPS_VALIDATION = "yueops"
 SCHEMA = 1
-MANIFEST_KEYS = {"schema", "services", "owned", "shared", "tests"}
+MANIFEST_KEYS = {"schema", "services", "owned", "shared", "host_and_validation_files", "tests"}
 MODULE_RE = re.compile(r"tests/(?:[A-Za-z0-9_.-]+/)*test_[A-Za-z0-9_.-]+\.py")
 DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}")
 HEX = set("0123456789abcdef")
@@ -59,7 +59,7 @@ def load_manifest(path: Path | None = None, services_path: Path | None = None) -
     except (OSError, json.JSONDecodeError) as exc:
         raise ScopeError(f"scope manifest is unreadable: {exc}") from exc
     if not isinstance(raw, dict) or set(raw) != MANIFEST_KEYS:
-        raise ScopeError("manifest keys must be schema, services, owned, shared, tests")
+        raise ScopeError("unexpected scope manifest keys")
     if type(raw["schema"]) is not int or raw["schema"] != SCHEMA:
         raise ScopeError("schema must be 1")
     services = raw["services"]
@@ -118,6 +118,18 @@ def load_manifest(path: Path | None = None, services_path: Path | None = None) -
         for _, owned_prefix in owned_prefixes:
             if _prefix_overlap(prefix, owned_prefix):
                 raise ScopeError(f"shared overlaps owned: {prefix} and {owned_prefix}")
+    host_files = raw["host_and_validation_files"]
+    if not isinstance(host_files, list):
+        raise ScopeError("host_and_validation_files must be a list")
+    for path in host_files:
+        if not isinstance(path, str) or not path or normalize_path(path) != path:
+            raise ScopeError("host and validation files must be canonical repository paths")
+        if any(_matches_prefix(path, prefix) for _, prefix in owned_prefixes) or any(
+            _matches_prefix(path, prefix) for prefix in shared
+        ):
+            raise ScopeError(f"host and validation file overlaps a service input: {path}")
+    if host_files != sorted(set(host_files)):
+        raise ScopeError("host and validation files must be sorted and unique")
     return raw
 
 
@@ -283,7 +295,14 @@ def filter_plan(
 
     if not builds and not validations:
         return copied, [], False
-    affected = affected_services(paths, document)
+    # Host programs and test fixtures still require full source validation. Only
+    # reviewed exact paths can defer their image selection to the Git fingerprints.
+    changed = paths or []
+    host_files = set(document["host_and_validation_files"])
+    image_paths = [
+        path for path in changed if not isinstance(path, str) or normalize_path(path) not in host_files
+    ]
+    affected = affected_services(image_paths, document)
     siblings = [name for name in services if name not in affected]
     affected.extend(required_image_consumers(siblings, source, base))
     if builds:
@@ -307,7 +326,7 @@ def filter_plan(
 
     for row in copied["validation_matrix"]:
         if row.get("validation") == OPS_VALIDATION:
-            _stamp(row, chosen)
+            _stamp(row, services if len(image_paths) != len(changed) else chosen)
     if builds:
         selection = _selection_from(_ops_builds(copied), services)
     else:
