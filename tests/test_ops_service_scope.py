@@ -44,9 +44,35 @@ def _run_scope(args: list[str], stdin: str | None = None) -> subprocess.Complete
 
 
 class OpsServiceScopeTest(unittest.TestCase):
+    @classmethod
+    def image_source(cls, repo: Path) -> str:
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        inputs = {
+            "yue-bot": ["telegram-bot/yue/"],
+            "checkin-api": ["telegram-bot/yue/", "checkin-api/"],
+            "yueops-web": ["telegram-bot/yue/", "checkin-api/", "web/"],
+        }
+        for service, sources in inputs.items():
+            recipe = repo / "services" / service / "Dockerfile"
+            recipe.parent.mkdir(parents=True)
+            recipe.write_text("FROM scratch\n" + "".join(f"COPY {src} /{src}\n" for src in sources))
+        for name in ("telegram-bot/yue/runtime_config/publish.py", "checkin-api/main.py", "web/app.py"):
+            path = repo / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("original\n")
+        return cls._commit(repo, "inputs")
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        root = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(root.cleanup)
+        cls.repo = Path(root.name)
+        cls.base = cls.image_source(cls.repo)
+
     def planner(self, service: str, paths: list[str] | None = None, *, empty_env: bool = False) -> subprocess.CompletedProcess[str]:
         env = os.environ.copy()
         env.pop("OPS_CHANGED_PATHS", None)
+        env.update(OPS_SOURCE=str(self.repo), OPS_MIGRATION_BASE=self.base)
         if empty_env:
             env["OPS_CHANGED_PATHS"] = ""
         if paths is not None:
@@ -69,14 +95,14 @@ class OpsServiceScopeTest(unittest.TestCase):
             mode = path.stat().st_mode
             self.assertTrue(mode & stat.S_IXUSR, path.name)
 
-    def test_telegram_only_change_builds_yue_bot_and_keeps_sibling_digests(self) -> None:
+    def test_bot_recipe_change_builds_yue_bot_and_keeps_sibling_digests(self) -> None:
         plain = self.planner("all")
         self.assertEqual(plain.returncode, 0, plain.stderr)
         self.assertNotIn("ops_service", plain.stdout)
         empty = self.planner("all", empty_env=True)
         self.assertEqual(empty.stdout, plain.stdout)
 
-        filtered = self.planner("all", paths=["telegram-bot/yue/handlers.py"])
+        filtered = self.planner("all", paths=["services/yue-bot/Dockerfile"])
         self.assertEqual(filtered.returncode, 0, filtered.stderr)
         plan = json.loads(filtered.stdout)
         names = [row["service"] for row in plan["matrix"]]
@@ -119,7 +145,7 @@ class OpsServiceScopeTest(unittest.TestCase):
         odd_previous["checkin-api"] = "not-a-digest"
         self.assertEqual(scope.image_digests(odd_previous, plan, rebuilt)["checkin-api"], "not-a-digest")
 
-        group = self.planner("yueops", paths=["telegram-bot/yue/handlers.py"])
+        group = self.planner("yueops", paths=["services/yue-bot/Dockerfile"])
         self.assertEqual(group.returncode, 0, group.stderr)
         group_plan = json.loads(group.stdout)
         self.assertEqual([row["service"] for row in group_plan["matrix"]], ["yue-bot"])
@@ -131,8 +157,49 @@ class OpsServiceScopeTest(unittest.TestCase):
         self.assertEqual(group_digests["checkin-api"], previous["checkin-api"])
         self.assertEqual(group_digests["yueops-web"], previous["yueops-web"])
 
+    def test_real_git_changes_select_every_image_consumer(self) -> None:
+        all_ops = {"yue-bot", "yueops-web", "checkin-api"}
+        cases = [
+            ("telegram-bot/yue/runtime_config/publish.py", all_ops),
+            ("checkin-api/main.py", {"checkin-api", "yueops-web"}),
+            ("web/app.py", {"yueops-web"}),
+            ("services/yue-bot/Dockerfile", {"yue-bot"}),
+        ]
+        for name, expected in cases:
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as temp:
+                self.repo = Path(temp)
+                self.base = self.image_source(self.repo)
+                changed = self.repo / name
+                if name == "checkin-api/main.py":
+                    changed.unlink()
+                else:
+                    with changed.open("a") as file:
+                        file.write("# changed\n")
+                self._commit(self.repo, "change")
+                paths = scope.changed_paths(self.repo, self.base)
+                result = self.planner("yueops", paths)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                plan = json.loads(result.stdout)
+                self.assertEqual({row["service"] for row in plan["matrix"]}, expected)
+                self.assertEqual(plan["validation_matrix"][0]["ops_services"], sorted(expected))
+
+    def test_missing_or_unknown_fingerprints_keep_their_images(self) -> None:
+        raw = self.planner("yueops").stdout
+        paths = ["web/app.py"]
+        all_ops = {"yue-bot", "yueops-web", "checkin-api"}
+        for source, base in ((None, None), (self.repo, "0" * 40)):
+            plan, _, _ = scope.filter_plan(json.loads(raw), paths, "yueops", source=source, base=base)
+            self.assertEqual({row["service"] for row in plan["matrix"]}, all_ops)
+        with tempfile.TemporaryDirectory() as temp:
+            repo = Path(temp)
+            base = self.image_source(repo)
+            (repo / "services/yue-bot/Dockerfile").write_text("FROM unpinned:latest\nCOPY . /all\n")
+            self._commit(repo, "unknown bot inputs")
+            plan, _, _ = scope.filter_plan(json.loads(raw), paths, "yueops", source=repo, base=base)
+            self.assertEqual({row["service"] for row in plan["matrix"]}, {"yue-bot", "yueops-web"})
+
     def test_group_dispatch_and_multi_owned_paths(self) -> None:
-        both = self.planner("all", paths=["telegram-bot/yue/handlers.py", "frontend/src/app.tsx"])
+        both = self.planner("all", paths=["telegram-bot/README.md", "frontend/src/app.tsx"])
         self.assertEqual(both.returncode, 0, both.stderr)
         plan = json.loads(both.stdout)
         self.assertEqual(
@@ -149,7 +216,7 @@ class OpsServiceScopeTest(unittest.TestCase):
             ["scripts/foo.sh"],
             ["docs/README.md"],
             ["alembic/versions/x.py"],
-            ["telegram-bot/yue/handlers.py", "docs/README.md"],
+            ["telegram-bot/README.md", "docs/README.md"],
             ["telegram-bot-extra/x.py"],
             ["services/yue-bot-extra/app.py"],
             [],
@@ -167,24 +234,24 @@ class OpsServiceScopeTest(unittest.TestCase):
                 self.assertNotIn("ops_service", ops[0])
 
     def test_path_edges_and_explicit_dispatch_are_not_filtered(self) -> None:
-        dotted = self.planner("all", paths=["./telegram-bot/yue/handlers.py"])
+        dotted = self.planner("all", paths=["./telegram-bot/README.md"])
         self.assertEqual([row["service"] for row in json.loads(dotted.stdout)["matrix"] if row["validation"] == "yueops"], ["yue-bot"])
         bare = self.planner("all", paths=["telegram-bot"])
         self.assertEqual([row["service"] for row in json.loads(bare.stdout)["matrix"] if row["validation"] == "yueops"], ["yue-bot"])
-        windows = self.planner("all", paths=["telegram-bot\\yue\\handlers.py"])
+        windows = self.planner("all", paths=["telegram-bot\\README.md"])
         self.assertEqual([row["service"] for row in json.loads(windows.stdout)["matrix"] if row["validation"] == "yueops"], ["yue-bot"])
         with self.assertRaises(scope.ScopeError):
-            scope.affected_services(["/telegram-bot/yue/handlers.py"])
+            scope.affected_services(["/telegram-bot/README.md"])
         with self.assertRaises(scope.ScopeError):
             scope.affected_services(["telegram-bot/../frontend/x"])
 
         plain = self.planner("checkin-api")
-        filtered = self.planner("checkin-api", paths=["telegram-bot/yue/handlers.py"])
+        filtered = self.planner("checkin-api", paths=["telegram-bot/README.md"])
         self.assertEqual(filtered.returncode, 0, filtered.stderr)
         self.assertEqual(filtered.stdout, plain.stdout)
         self.assertNotIn("ops_service", filtered.stdout)
         full = json.loads(self.planner("all").stdout)
-        kept, selection, stamped = scope.filter_plan(full, ["telegram-bot/yue/handlers.py"], "checkin-api")
+        kept, selection, stamped = scope.filter_plan(full, ["telegram-bot/README.md"], "checkin-api")
         self.assertFalse(stamped)
         self.assertEqual(kept, full)
         self.assertEqual([row["service"] for row in selection], ["checkin-api", "yue-bot", "yueops-web"])
@@ -468,7 +535,7 @@ class OpsServiceScopeTest(unittest.TestCase):
         self.assertEqual(explicit["has_builds"], False)
         self.assertEqual([row["service"] for row in selection], ["checkin-api"])
         self.assertNotIn("ops_service", explicit["validation_matrix"][0])
-        hosted, hosted_selection, hosted_stamped = scope.filter_plan(plan, ["telegram-bot/yue/handlers.py"], "all")
+        hosted, hosted_selection, hosted_stamped = scope.filter_plan(plan, ["telegram-bot/yue/handlers.py"], "all", source=self.repo, base=self.base)
         self.assertTrue(hosted_stamped)
         self.assertEqual(hosted["has_builds"], False)
         self.assertEqual(hosted["validation_matrix"][0]["ops_service"], "yue-bot")
@@ -509,6 +576,8 @@ class OpsServiceScopeTest(unittest.TestCase):
         scope_step = workflow.split("- name: Scope YueOps services by changed paths", 1)[1].split("\n      - name:", 1)[0]
         self.assertIn("id: ops_scope", scope_step)
         self.assertIn("changed-paths", scope_step)
+        native_filter = scope_step.rsplit("python3 scripts/ops-service-scope.py filter-plan", 1)[1]
+        self.assertIn('--source .ops-shard-source --base "$OPS_MIGRATION_BASE"', native_filter)
         self.assertIn("--keep-all", scope_step)
         self.assertIn("yue-local-release", scope_step)
         self.assertIn("python3 scripts/ops-service-scope.py", scope_step)
@@ -578,6 +647,7 @@ class OpsServiceScopeTest(unittest.TestCase):
         cases = (
             workflow.replace("Refuse promotion without a passed service selection", "Skip owned selection"),
             workflow.replace("changed-paths", "changed-files"),
+            workflow.replace('--source .ops-shard-source --base "$OPS_MIGRATION_BASE"', ""),
             workflow.replace("\n  ops-service-selection:\n", "\n  dropped-selection:\n"),
         )
         for broken in cases:
@@ -588,7 +658,8 @@ class OpsServiceScopeTest(unittest.TestCase):
         with self.assertRaises(AssertionError):
             self.assert_workflow_gate(workflow, python_source + "\nshell=True\n")
 
-    def _commit(self, repo: Path, message: str) -> str:
+    @staticmethod
+    def _commit(repo: Path, message: str) -> str:
         subprocess.run(["git", "add", "-A"], cwd=repo, check=True, capture_output=True)
         subprocess.run(
             [
