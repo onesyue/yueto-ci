@@ -76,23 +76,7 @@ jobs:
       - name: Verify the selected validation image offline
         env:
           BEFORE: ${{ github.event.before || github.event.pull_request.base.sha }}
-        run: |
-          set -euo pipefail
-          if git cat-file -e "${BEFORE}^{commit}" 2>/dev/null &&
-             git diff --quiet "$BEFORE" HEAD -- .github/workflows/{build,policy-ci}.yml \
-               scripts/ci_check_local.py scripts/ops-validation-gitleaks.sh; then
-            exit 0
-          fi
-          image=$(PYTHONPATH=scripts python3 -c 'from ci_check_local import image_from_workflow; print(image_from_workflow())')
-          docker run --rm --platform linux/amd64 --network none --read-only \
-            --user 1001:1001 --tmpfs /tmp:rw,exec,mode=1777 --shm-size=256m \
-            --mount "type=bind,src=$GITHUB_WORKSPACE,dst=/work/.ci-policy,readonly" \
-            --env GITHUB_WORKSPACE=/work --env RUNNER_TEMP=/tmp "$image" bash -euc '
-              test -x /usr/local/bin/gitleaks
-              test "$(stat -c %u /usr/local/bin/gitleaks)" = "$(id -u)"
-              bash "$GITHUB_WORKSPACE/.ci-policy/scripts/ops-validation-gitleaks.sh"
-              yueops-ci-toolchain-selfcheck
-            '
+        run: bash scripts/verify-selected-toolchain.sh
 
       - name: Validate central policy
         run: scripts/check-policy.sh ci
