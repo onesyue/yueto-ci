@@ -36,6 +36,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 2
 
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
@@ -71,6 +72,27 @@ jobs:
 
       - name: Install locked pytest for actual recorder policy controls
         run: 'python3 -m pip install --require-hashes --only-binary=:all: -r requirements-policy.txt'
+
+      - name: Verify the selected validation image offline
+        env:
+          BEFORE: ${{ github.event.before || github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          if git cat-file -e "${BEFORE}^{commit}" 2>/dev/null &&
+             git diff --quiet "$BEFORE" HEAD -- .github/workflows/{build,policy-ci}.yml \
+               scripts/ci_check_local.py scripts/ops-validation-gitleaks.sh; then
+            exit 0
+          fi
+          image=$(PYTHONPATH=scripts python3 -c 'from ci_check_local import image_from_workflow; print(image_from_workflow())')
+          docker run --rm --platform linux/amd64 --network none --read-only \
+            --user 1001:1001 --tmpfs /tmp:rw,exec,mode=1777 --shm-size=256m \
+            --mount "type=bind,src=$GITHUB_WORKSPACE,dst=/work/.ci-policy,readonly" \
+            --env GITHUB_WORKSPACE=/work --env RUNNER_TEMP=/tmp "$image" bash -euc '
+              test -x /usr/local/bin/gitleaks
+              test "$(stat -c %u /usr/local/bin/gitleaks)" = "$(id -u)"
+              bash "$GITHUB_WORKSPACE/.ci-policy/scripts/ops-validation-gitleaks.sh"
+              yueops-ci-toolchain-selfcheck
+            '
 
       - name: Validate central policy
         run: scripts/check-policy.sh ci

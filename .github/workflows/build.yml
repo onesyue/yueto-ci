@@ -735,7 +735,7 @@ jobs:
     if: needs.plan.outputs.evidence_run == ''
     container:
       # Visual baselines were captured on the host; an empty image disables the job container.
-      image: ${{ matrix.board_role != 'e2e' && 'ghcr.io/onesyue/yueops-ci-toolchain@sha256:96b3439fd16effe9686cb6297026e97fac605db4d1ab8ce674aa45c121873017' || '' }}
+      image: ${{ matrix.board_role != 'e2e' && 'ghcr.io/onesyue/yueops-ci-toolchain@sha256:016577cdcc2a267a5712235bdbe9f5f2cde732c17a125d3425b497053a8f6241' || '' }}
       options: --user runner --volume /var/run/docker.sock:/var/run/docker.sock
     # A job container defaults to sh, which rejects `set -o pipefail`.
     defaults:
@@ -2306,7 +2306,7 @@ jobs:
     needs: [plan]
     if: needs.plan.outputs.evidence_run == '' && needs.plan.outputs.ops_selection_matrix != '[]' && needs.plan.outputs.ops_selection_matrix != ''
     container:
-      image: ghcr.io/onesyue/yueops-ci-toolchain@sha256:96b3439fd16effe9686cb6297026e97fac605db4d1ab8ce674aa45c121873017
+      image: ghcr.io/onesyue/yueops-ci-toolchain@sha256:016577cdcc2a267a5712235bdbe9f5f2cde732c17a125d3425b497053a8f6241
       options: --user runner --volume /var/run/docker.sock:/var/run/docker.sock
     defaults:
       run:
@@ -3006,7 +3006,7 @@ jobs:
     name: freshness-${{ matrix.validation }}
     runs-on: ${{ fromJSON(github.event_name == 'workflow_dispatch' && github.event.inputs.runner == 'yue-local-release' && '["self-hosted","Linux","X64","yue-local-release"]' || '["ubuntu-24.04"]') }}
     container:
-      image: ghcr.io/onesyue/yueops-ci-toolchain@sha256:96b3439fd16effe9686cb6297026e97fac605db4d1ab8ce674aa45c121873017
+      image: ghcr.io/onesyue/yueops-ci-toolchain@sha256:016577cdcc2a267a5712235bdbe9f5f2cde732c17a125d3425b497053a8f6241
       options: --user runner
     defaults:
       run:
