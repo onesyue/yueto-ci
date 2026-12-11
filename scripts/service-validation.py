@@ -5,6 +5,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from pytest_shards.artifacts import validation_passed
 from pytest_shards.reporting import envelope
 
 
@@ -18,17 +19,6 @@ def results(builds, validations, jobs):
         if len(matches) == 1 and matches[0].get("status") == "completed":
             return matches[0]
         return {}
-
-    def passed(job, service):
-        if job.get("conclusion") == "success":
-            return True
-        if job.get("conclusion") != "failure" or not job.get("name", "").startswith("validate-yueops"):
-            return False
-        # Owned pytest failures in a shared Ops shard are re-raised by the
-        # final per-owner steps. Setup, collection and shared failures stay red.
-        failed = {s["name"] for s in job.get("steps", []) if s.get("conclusion") == "failure"}
-        owned = {"Owned pytest verdict for " + b["service"] for b in builds if b["validation"] == "yueops"}
-        return bool(failed) and failed <= owned and "Owned pytest verdict for " + service not in failed
 
     groups = {}
     for row in validations:
@@ -46,10 +36,10 @@ def results(builds, validations, jobs):
     for build in builds:
         service, group = build["service"], build["validation"]
         checks = groups.get(group, [])
-        services[service] = bool(checks) and all(passed(job, service) for job in checks)
+        services[service] = bool(checks) and all(validation_passed(job, builds, service) for job in checks)
         if group == "yueops":
             services[service] &= completed("select-" + service).get("conclusion") == "success"
-    shared_ops_ok = all(passed(job, "") for job in groups.get("yueops", []))
+    shared_ops_ok = all(validation_passed(job, builds, "") for job in groups.get("yueops", []))
     return services, shared_ops_ok
 
 

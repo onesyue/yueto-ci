@@ -24,7 +24,7 @@ def _collect_step() -> str:
     doc = yaml.safe_load(WORKFLOW.read_text())
     for job in doc["jobs"].values():
         for step in job.get("steps", []):
-            if step.get("name") == "Collect service validation conclusions":
+            if step.get("name") == "Read the latest jobs for this run":
                 return step["run"]
     raise AssertionError("Collect service validation conclusions step missing")
 

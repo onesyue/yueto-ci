@@ -7,6 +7,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -224,19 +225,23 @@ def execute(value, source, board, role, output, site):
     if result.returncode == 5 and role != "reference":
         # A zero-case command is not passed; the independent reference must
         # still prove that its assigned modules were actually empty at join.
-        inspect_session(output, expected, assignments[role], expected_empty=True)
+        inspect_session(output, expected, assignments[role], expected_empty=True,
+                        execution_attempt=os.environ["GITHUB_RUN_ATTEMPT"])
         print("EMPTY_ASSIGNED_COLLECTION: exit 5 retained; reference join still required")
         return 0
     return result.returncode
 
 
-def native_context(value):
-    return {"schema": 1, "admission_sha256": value["admission_sha256"],
+def native_context(value, execution_attempt=None):
+    context = {"schema": 1, "admission_sha256": value["admission_sha256"],
             "identity": value["identity"], "source_revision": value["source_revision"],
             "board_revision": value["board_revision"], "role": "native"}
+    if execution_attempt and execution_attempt != value["identity"]["run_attempt"]:
+        context["execution_attempt"] = execution_attempt
+    return context
 
 
-def native_execution_context(value, output):
+def native_execution_context(value, output, execution_attempt=None):
     result = read_json(output / "native-context.json")
     require(isinstance(result, dict), "invalid native context")
     observed = result.get("runner_context", {})
@@ -246,7 +251,7 @@ def native_execution_context(value, output):
     validated = runner_context(value["ops_plan"]["context"], {
         "RUNNER_OS": observed["runner_os"], "RUNNER_ARCH": observed["runner_arch"],
         "ImageVersion": observed["runner_image"]})
-    require(result == native_context(value) | {"runner_context": validated},
+    require(result == native_context(value, execution_attempt) | {"runner_context": validated},
             "native context differs")
     return result
 
@@ -257,16 +262,16 @@ def native_start(value, source, board, output):
     observed = (runner_context(value["ops_plan"]["context"], os.environ)
                 if value["mode"] == "sharded" else None)
     output.mkdir(parents=True, exist_ok=False)
-    result = native_context(value)
+    result = native_context(value, os.environ["GITHUB_RUN_ATTEMPT"])
     if observed is not None:
         result["runner_context"] = observed
     (output / "native-context.json").write_text(json.dumps(result) + "\n")
     return result
 
 
-def native_receipts(value, output):
+def native_receipts(value, output, execution_attempt=None):
     require(output.is_dir() and not output.is_symlink(), "invalid native evidence directory")
-    context = native_execution_context(value, output)
+    context = native_execution_context(value, output, execution_attempt)
     expected_files = {"native-context.json", *[Path(t).stem + ".json" for t in NATIVE_TARGETS]}
     actual_files = {p.name for p in output.iterdir()}
     require(actual_files in (expected_files, expected_files | {"native.json"}),
@@ -299,10 +304,11 @@ def native_receipts(value, output):
 def native_terminal(value, source, board, output):
     check_source(value, source, board)
     require(value["mode"] == "sharded", "unexpected native terminal")
-    context = native_execution_context(value, output)
+    attempt = os.environ["GITHUB_RUN_ATTEMPT"]
+    context = native_execution_context(value, output, attempt)
     require(context["runner_context"] == runner_context(value["ops_plan"]["context"], os.environ),
             "native runner identity changed during execution")
-    result = context | {"status": "success"} | native_receipts(value, output)
+    result = context | {"status": "success"} | native_receipts(value, output, attempt)
     seal(result, "native_sha256")
     with (output / "native.json").open("x") as handle:
         handle.write(json.dumps(result) + "\n")
@@ -376,14 +382,22 @@ def export_source_baseline(source, revision):
             "admission": False}
 
 
-def materialize_split_reference(evidence, prefix, assignments, dest):
+def materialize_split_reference(directories, assignments, dest, *, bindings=None):
     """Union per-assignment reference parts into the single tree aggregate reads."""
     dest.mkdir()
     (dest / "parts").mkdir()
     payloads = []
     for assignment in assignments:
-        src = evidence / (prefix + "reference-" + assignment["id"])
+        src = directories["reference-" + assignment["id"]]
         payload = read_json(src / "joined.json")
+        if bindings is not None:
+            metadata = read_json(src / "parts" / assignment["id"] / "metadata.json")
+            role = "reference-" + assignment["id"]
+            require(metadata["identity"]["GITHUB_RUN_ATTEMPT"] == bindings[role]["attempt"]
+                    and metadata["identity"]["GITHUB_RUN_ID"] == os.environ["GITHUB_RUN_ID"]
+                    and metadata["identity"]["GITHUB_SHA"] == os.environ["GITHUB_SHA"]
+                    and metadata["invocation_id"] == payload["invocation_id"],
+                    "reference execution identity differs")
         require(payload.get("parts") == [assignment["id"]],
                 "reference part does not match its assignment")
         shutil.copytree(src / "parts" / assignment["id"], dest / "parts" / assignment["id"])
@@ -413,7 +427,7 @@ def materialize_split_reference(evidence, prefix, assignments, dest):
     return dest
 
 
-def join(value, evidence, validation_result, expected_sha, source=None):
+def join(value, evidence, validation_result, expected_sha, source=None, role_artifacts=None):
     envelope(value)
     if value.get("validation_only") is True:
         require(source is not None, "validation_only join requires the source checkout")
@@ -430,35 +444,53 @@ def join(value, evidence, validation_result, expected_sha, source=None):
                 "mode": value["mode"], "admission_sha256": value["admission_sha256"],
                 "sharded_corpus_evaluated": False}
     expected = validate_plan(value["ops_plan"])
-    prefix = f"ops-shard-{value['identity']['run_id']}-{value['identity']['run_attempt']}-"
+    identity = value["identity"]
     assignment_ids = [a["id"] for a in expected["assignments"]]
-    legacy = ["reference", *assignment_ids, "native"]
-    split = [*(f"reference-{assignment}" for assignment in assignment_ids),
-             *assignment_ids, "native"]
     require(evidence.is_dir() and not evidence.is_symlink(), "missing evidence directory")
-    names = sorted(p.name for p in evidence.iterdir())
-    legacy_names = sorted(prefix + role for role in legacy)
-    split_names = sorted(prefix + role for role in split)
-    require(names in (legacy_names, split_names), "missing or unexpected evidence roles")
-    native_directory = evidence / (prefix + "native")
+    prefix = f"ops-shard-{identity['run_id']}-{identity['run_attempt']}-"
+    names = {p.name for p in evidence.iterdir()}
+    if role_artifacts is None:
+        require(all(name.startswith(prefix) for name in names), "unexpected evidence attempt")
+        directories = {name[len(prefix):]: evidence / name for name in names}
+        attempts = {}
+    else:
+        roles = {row["ops_role"] for row in value["validation_matrix"] if row["validation"] == "yueops"}
+        require(set(role_artifacts) == roles, "job artifact roles differ from the signed plan")
+        attempts = {role: row["attempt"] for role, row in role_artifacts.items()}
+        directories = {}
+        for role, binding in role_artifacts.items():
+            attempt = attempts[role]
+            require(isinstance(attempt, str) and re.fullmatch(r"[1-9][0-9]*", attempt) and
+                    int(identity["run_attempt"]) <= int(attempt) <= int(os.environ["GITHUB_RUN_ATTEMPT"]),
+                    "role execution attempt outside the admitted run")
+            name = f"ops-shard-{identity['run_id']}-{attempt}-{role}"
+            require(binding["artifact_name"] == name, "role artifact name differs")
+            directories[role] = evidence / name
+        require(names == {d.name for d in directories.values()}, "missing or unexpected evidence roles")
+    legacy = {"reference", *assignment_ids, "native"}
+    split = {*(f"reference-{role}" for role in assignment_ids), *assignment_ids, "native"}
+    require(set(directories) in (legacy, split), "missing or unexpected evidence roles")
+    native_directory = directories["native"]
     native = read_json(native_directory / "native.json")
-    expected_native = (native_execution_context(value, native_directory)
-                       | {"status": "success"} | native_receipts(value, native_directory))
+    native_attempt = attempts.get("native")
+    expected_native = (native_execution_context(value, native_directory, native_attempt)
+                       | {"status": "success"} | native_receipts(value, native_directory, native_attempt))
     seal(expected_native, "native_sha256")
     require(native == expected_native, "native/source gate receipt differs")
-    shard_dirs = [evidence / (prefix + assignment) for assignment in assignment_ids]
-    if names == legacy_names:
-        result = aggregate(expected, evidence / (prefix + "reference"), shard_dirs)
+    shard_dirs = [directories[role] for role in assignment_ids]
+    if set(directories) == legacy:
+        result = aggregate(expected, directories["reference"], shard_dirs, execution_attempts=attempts)
     else:
         with tempfile.TemporaryDirectory() as tmp:
             reference = materialize_split_reference(
-                evidence, prefix, expected["assignments"], Path(tmp) / "reference")
-            result = aggregate(expected, reference, shard_dirs)
+                directories, expected["assignments"], Path(tmp) / "reference", bindings=role_artifacts)
+            result = aggregate(expected, reference, shard_dirs, execution_attempts=attempts)
     runners = {r["assignment_id"]: r["runner_context"]
                for r in [result["reference"], *result["shards"]]}
     runners["native"] = native["runner_context"]
     return {"schema": 1, "status": "VALIDATION_MATRIX_COMPLETE", "mode": "sharded",
             "admission_sha256": value["admission_sha256"], "ordinary": result,
+            **({"role_artifacts": role_artifacts} if role_artifacts is not None else {}),
             "skip_admission": admit_skips(value, result, native, source),
             "runner_observations": runner_summary(expected["context"], runners),
             "native_and_source_gates": native, "host_linux_skip_policy": "ROOT_GATE_UNCHANGED"}
@@ -530,6 +562,7 @@ def main():
     join_cli.add_argument("--validation-result", required=True)
     join_cli.add_argument("--expected-sha", required=True)
     join_cli.add_argument("--source", type=Path)
+    join_cli.add_argument("--role-artifacts", type=Path)
     export_cli = sub.add_parser("export-source-baseline")
     export_cli.add_argument("--source", type=Path, required=True)
     export_cli.add_argument("--revision", required=True)
@@ -595,8 +628,11 @@ def main():
             function = native_start if args.command == "native-start" else native_terminal
             result = function(read_json(args.admission), args.source, args.board, args.output)
         else:
-            result = join(read_json(args.admission), args.evidence, args.validation_result,
-                          args.expected_sha, args.source)
+            admission = read_json(args.admission)
+            bindings = (read_json(args.role_artifacts)
+                        if args.role_artifacts is not None and admission["mode"] == "sharded" else None)
+            result = join(admission, args.evidence, args.validation_result,
+                          args.expected_sha, args.source, bindings)
     except (ValueError, OSError, KeyError, TypeError, subprocess.CalledProcessError) as error:
         if args.command == "expand":
             from admission_diagnostics import rejection

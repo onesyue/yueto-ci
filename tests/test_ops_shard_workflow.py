@@ -524,7 +524,38 @@ class OpsShardWorkflow(unittest.TestCase):
         payload_path.write_text(json.dumps(payload) + "\n")
         with self.assertRaisesRegex(ValueError, "reference part execution context differs"):
             self.consumer.cli.materialize_split_reference(
-                self.artifacts, self.prefix, assignments, self.base / "mutated-reference")
+                {"reference-" + a["id"]: self.artifacts / (self.prefix + "reference-" + a["id"])
+                 for a in assignments}, assignments, self.base / "mutated-reference")
+
+    def test_join_keeps_real_attempts_when_only_some_jobs_rerun(self):
+        current = "2"
+        bindings = {}
+        roles = [row["ops_role"] for row in self.admission["validation_matrix"] if row["validation"] == "yueops"]
+        for index, role in enumerate(roles):
+            attempt = current if role in {"native", "serial", "reference-serial"} else "1"
+            r = self.run_role(role, {"YUETO_HANDOFF_ATTEMPT":"1", "GITHUB_RUN_ATTEMPT":attempt})
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            name = f"ops-shard-42-{attempt}-{role}"
+            if attempt != "1":
+                (self.artifacts / (self.prefix + role)).rename(self.artifacts / name)
+            bindings[role] = {"attempt": attempt, "artifact_name": name, "artifact_id": index+1,
+                              "latest_job_id": index+101, "job_conclusion": "success"}
+        with patch.dict(self.env, {"YUETO_HANDOFF_ATTEMPT":"1", "GITHUB_RUN_ATTEMPT":current}):
+            def verify():
+                return self.call(self.consumer.cli.join, self.admission, self.artifacts, "success",
+                                 self.admission["admission_sha256"], self.source, bindings)
+            report = verify()
+            self.assertEqual(report["status"], "VALIDATION_MATRIX_COMPLETE")
+            self.assertEqual(report["role_artifacts"], bindings)
+            self.assertEqual(report["native_and_source_gates"]["execution_attempt"], current)
+            wrong = bindings["serial"]["artifact_name"]
+            (self.artifacts / wrong).rename(self.artifacts / (self.prefix + "serial"))
+            with self.assertRaisesRegex(ValueError, "missing or unexpected evidence"):
+                verify()
+            # Relabeling a fresh receipt as an earlier artifact must fail its recorder identity.
+            bindings["serial"].update(attempt="1", artifact_name=self.prefix + "serial")
+            with self.assertRaisesRegex(ValueError, "run/attempt/runner identity mismatch"):
+                verify()
 
     def join(self, result="success", expected=None):
         return self.call(self.consumer.cli.join, self.admission, self.artifacts, result,
@@ -693,6 +724,10 @@ class OpsShardWorkflow(unittest.TestCase):
         (runner / "ops-admission/ops-admission.json").write_text(json.dumps(self.admission))
         self.artifacts.rename(runner / "ops-shard-evidence")
         self.artifacts = runner / "ops-shard-evidence"
+        bindings = {d.name.removeprefix(self.prefix): {"attempt": "1", "artifact_name": d.name,
+                    "artifact_id": i + 1, "latest_job_id": i + 101, "job_conclusion": "success"}
+                    for i, d in enumerate(self.artifacts.iterdir())}
+        (runner / "ops-role-artifacts.json").write_text(json.dumps(bindings))
         _, script = yaml_consumer.step("Require complete selected validation and corpus")
         report = runner / f"ops-validation-evidence-{self.env['GITHUB_RUN_ID']}-{self.env['GITHUB_RUN_ATTEMPT']}.json"
         for status in ("success", "failure", "cancelled", "skipped"):
@@ -706,7 +741,7 @@ class OpsShardWorkflow(unittest.TestCase):
                 self.assertEqual(executed.returncode, 0, executed.stdout + executed.stderr)
                 summary = json.loads(executed.stdout)
                 full = report.read_bytes()
-                self.assertEqual(json.loads(full), result)
+                self.assertEqual(json.loads(full), result | {"role_artifacts": bindings})
                 self.assertEqual(summary["status"], "VALIDATION_MATRIX_COMPLETE")
                 self.assertEqual(summary["identity"], self.admission["identity"])
                 self.assertEqual(summary["admission_sha256"], self.admission["admission_sha256"])
@@ -1164,7 +1199,7 @@ class OpsShardWorkflow(unittest.TestCase):
             self.assertIn("matrix.ops_role == 'native' || matrix.ops_role == 'legacy'", body)
             self.assertLess(text.index("- name: " + name), native_pos)
         self.assertIn("if: always() && matrix.validation == 'yueops' && matrix.ops_role != 'legacy'",
-                      yaml_consumer.step("Retain owned Ops evidence even after failure")[0])
+                      yaml_consumer.step("Retain owned Ops evidence even after failure (attempt ${{ github.run_attempt }})")[0])
         assert_only_named_caches_are_optional(self, text)
 
 
