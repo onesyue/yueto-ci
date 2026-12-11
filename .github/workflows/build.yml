@@ -752,8 +752,8 @@ jobs:
     # release runner and developer workstations (+08) are not. A local
     # gauntlet that is green under a different zone is not evidence.
     env:
-      YUETO_HANDOFF_ATTEMPT: ${{ matrix.validation == 'yueops' && needs.plan.outputs.admission_attempt || '' }}
       TZ: UTC
+      YUETO_HANDOFF_ATTEMPT: ${{ matrix.validation == 'yueops' && needs.plan.outputs.admission_attempt || '' }}
       # npm ci otherwise sends an advisory request even for a locked install.
       NPM_CONFIG_AUDIT: 'false'
       # The host ImageVersion is not passed into a job container. Shard
