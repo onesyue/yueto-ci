@@ -228,6 +228,22 @@ class OpsServiceScopeTest(unittest.TestCase):
                 self.assertEqual(set(scope.affected_services(changed + [other])),
                                  {"yue-bot", "checkin-api", "yueops-web"})
 
+    def test_console_knowledge_gap_validation_only_builds_web(self) -> None:
+        browser = "qa/tests/console-knowledge-gap.spec.ts"
+        frontend = "tests/test_literal_classes_frontend_20261126.py"
+        for changed in ([browser], [frontend], [browser, frontend, "frontend/src/App.tsx"]):
+            with self.subTest(changed=changed):
+                result = self.planner("yueops", changed)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                plan = json.loads(result.stdout)
+                self.assertEqual([row["service"] for row in plan["matrix"]], ["yueops-web"])
+                self.assertEqual(plan["validation_matrix"][0]["ops_services"], ["yueops-web"])
+        self.assertEqual(scope.owned_modules("yueops-web", modules=[frontend]), [frontend])
+        for unknown in ("qa/tests/future.spec.ts", "tests/test_literal_classes_future.py"):
+            with self.subTest(unknown=unknown):
+                self.assertCountEqual(scope.affected_services([frontend, unknown]),
+                                      ["yueops-web", "yue-bot", "checkin-api"])
+
     def test_unknown_and_shared_paths_keep_every_ops_service(self) -> None:
         cases = [
             ["yueops/runtime.py"],
