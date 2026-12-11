@@ -169,10 +169,10 @@ class PublicationWiringTest(unittest.TestCase):
         self.assertIn("CANDIDATE_BUILT_ATTEMPT: ${{ steps.candidate_artifact.outputs.built_attempt }}", publish)
         self.assertIn("actions: read", publish)
         evidence = workflow.split("\n  validation-evidence:\n", 1)[1].split("\n  build:\n", 1)[0]
-        self.assertIn("--family admission", evidence)
-        self.assertIn("YUETO_HANDOFF_ATTEMPT: ${{ steps.handoff.outputs.built_attempt }}", evidence)
-        self.assertIn("ops-admission-${{ github.run_id }}-${{ steps.resume_handoff.outputs.built_attempt || steps.handoff.outputs.built_attempt }}", evidence)
-        self.assertIn("ops-shard-${{ github.run_id }}-${{ steps.resume_handoff.outputs.built_attempt || steps.handoff.outputs.built_attempt }}-*", evidence)
+        self.assertIn("scripts/select-ops-shard-artifacts.py", evidence)
+        self.assertIn("YUETO_HANDOFF_ATTEMPT: ${{ needs.plan.outputs.admission_attempt }}", evidence)
+        self.assertIn("ops-admission-${{ github.run_id }}-${{ needs.plan.outputs.admission_attempt }}", evidence)
+        self.assertIn("artifact-ids: ${{ steps.shard_artifacts.outputs.ids }}", evidence)
         self.assertIn("actions: read", evidence)
         self.assertIn("overwrite: false", build)
         self.assertIn("digest-mismatch: error", publish)
@@ -201,7 +201,7 @@ class PublicationWiringTest(unittest.TestCase):
             ("bash scripts/freeze-build-plan.sh", "cat"),
             ("candidate-artifact.py select", "echo skipped"),
             ("steps.candidate_artifact.outputs.name", "candidate-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.service }}"),
-            ("steps.handoff.outputs.built_attempt", "github.run_attempt"),
+            ("needs.plan.outputs.admission_attempt", "github.run_attempt"),
         ):
             with self.subTest(old=old), self.assertRaises(AssertionError):
                 self.assert_handoff(workflow.replace(old, new))

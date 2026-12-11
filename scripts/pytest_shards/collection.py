@@ -54,7 +54,7 @@ def _normalize_pytest_argv(argv, collect_only, reference, modules):
     return argv, has_xml
 
 
-def _require_run_identity(metadata, value, argv):
+def _require_run_identity(metadata, value, argv, execution_attempt):
     require(metadata.get("source_revision") == value["source_revision"]
             and metadata.get("policy_revision") == value["context"]["policy_revision"]
             and metadata.get("source_tracked_dirty") is False
@@ -63,9 +63,9 @@ def _require_run_identity(metadata, value, argv):
             and metadata.get("entry_sha256") == value["entry_sha256"]
             and metadata.get("serial") is True, "source/policy/recorder identity mismatch")
     identity = metadata.get("identity", {})
-    mapping = {"GITHUB_RUN_ID": "run_id", "GITHUB_RUN_ATTEMPT": "run_attempt",
-               "GITHUB_SHA": "policy_revision"}
+    mapping = {"GITHUB_RUN_ID": "run_id", "GITHUB_SHA": "policy_revision"}
     require(identity.get("GITHUB_REPOSITORY") == "onesyue/yueto-ci"
+            and identity.get("GITHUB_RUN_ATTEMPT") == (execution_attempt or value["context"]["run_attempt"])
             and all(identity.get(k) == value["context"][v] for k, v in mapping.items()),
             "run/attempt/runner identity mismatch")
     actual_runner = runner_context(value["context"], identity)
@@ -147,7 +147,7 @@ def _require_process_result(directory, collect_only, nodeids, reference, rows, t
     return rc, expected_rc, begin, end
 
 
-def inspect_session(directory, value, assignment, *, expected_empty=False):
+def inspect_session(directory, value, assignment, *, expected_empty=False, execution_attempt=None):
     """Validate immutable invocation binding before consuming passive case evidence."""
     _require_evidence_directory(directory)
     metadata = read_json(directory / "metadata.json")
@@ -155,7 +155,7 @@ def inspect_session(directory, value, assignment, *, expected_empty=False):
     reference, collect_only, modules, role = _selection_plan(selection, value, assignment)
     argv, has_xml = _normalize_pytest_argv(
         selection["pytest_argv"], collect_only, reference, modules)
-    actual_runner = _require_run_identity(metadata, value, argv)
+    actual_runner = _require_run_identity(metadata, value, argv, execution_attempt)
     rows, start, terminal, session, timing, collection, corpus = _require_session_events(directory)
     _require_bound_session(metadata, session, timing, collection, corpus, rows)
     nodeids = _require_corpus(corpus)
