@@ -495,7 +495,6 @@ def changed_paths(source: Path, base: str) -> list[str]:
             "--name-only",
             "-z",
             "--no-renames",
-            "--diff-filter=ACMRD",
             base,
             "HEAD",
         ],
