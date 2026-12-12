@@ -184,6 +184,29 @@ class OpsServiceScopeTest(unittest.TestCase):
                 self.assertEqual({row["service"] for row in plan["matrix"]}, expected)
                 self.assertEqual(plan["validation_matrix"][0]["ops_services"], sorted(expected))
 
+    def test_changed_paths_include_type_changes_alongside_ordinary_edits(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            self.repo = Path(temp)
+            self.image_source(self.repo)
+            handler = self.repo / "checkin-api/handler.py"
+            entry = self.repo / "web/entry.py"
+            handler.write_text("original\n")
+            entry.write_text("app.py")
+            self.base = self._commit(self.repo, "two ordinary files")
+            handler.write_text("changed\n")
+            entry.unlink()
+            entry.symlink_to("app.py")
+            self._commit(self.repo, "change handler and switch entry to a symlink")
+            paths = scope.changed_paths(self.repo, self.base)
+            self.assertEqual(paths, ["checkin-api/handler.py", "web/entry.py"])
+            expected = ["checkin-api", "yueops-web"]
+            self.assertEqual(scope.affected_services(paths), expected)
+            result = self.planner("yueops", paths)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            plan = json.loads(result.stdout)
+            self.assertEqual(sorted(row["service"] for row in plan["matrix"]), expected)
+            self.assertEqual(plan["validation_matrix"][0]["ops_services"], expected)
+
     def test_host_checks_keep_complete_validation_and_publish_only_image_consumers(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             self.repo = Path(temp)
@@ -235,12 +258,16 @@ class OpsServiceScopeTest(unittest.TestCase):
         raw = runpy.run_path(str(SCRIPT))
         owners = raw["affected_services"]
         all_services = ["checkin-api", "yue-bot", "yueops-web"]
+        checkin = "services/checkin-api/Dockerfile"
         cases = (
-            ("services/checkin-api/Dockerfile", "tests/test_checkin_dockerfile_copies_modules.py", "checkin-api"),
+            (checkin, "tests/test_checkin_dockerfile_copies_modules.py", "checkin-api"),
+            (checkin, "tests/fixtures/r4-import/workspace-grok-worker.json", "checkin-api"),
+            (checkin, "tests/fixtures/r4-import/workspace-grok-worker.tar.gz", "checkin-api"),
+            (checkin, "tests/test_r4_import_workspace_guards.py", "checkin-api"),
             ("telegram-bot/yue/adapters/tg_group.py", "tests/test_yuebao_group_qa_20261010.py", "yue-bot"),
         )
         for source, test, owner in cases:
-            with self.subTest(owner=owner), tempfile.TemporaryDirectory() as temp:
+            with self.subTest(owner=owner, test=test), tempfile.TemporaryDirectory() as temp:
                 self.repo = Path(temp)
                 self.image_source(self.repo)
                 for service, directory in (("checkin-api", "checkin-api"), ("yueops-web", "web")):

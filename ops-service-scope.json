@@ -46,6 +46,8 @@
     "scripts/relay-forwarding-witness.py",
     "scripts/rollout-yueops-agent-relay-20261008.sh",
     "tests/_anti_spam_source.py",
+    "tests/fixtures/r4-import/workspace-grok-worker.json",
+    "tests/fixtures/r4-import/workspace-grok-worker.tar.gz",
     "tests/test_alert_chain_deadman.py",
     "tests/test_alert_chain_deploy_window.py",
     "tests/test_alert_chain_dispatcher_bypass_20260927.py",
@@ -55,6 +57,7 @@
     "tests/test_cf_zone_inventory_floor_20261122.py",
     "tests/test_checkin_dockerfile_copies_modules.py",
     "tests/test_media_quarantine_accounting.py",
+    "tests/test_r4_import_workspace_guards.py",
     "tests/test_relay_agent_single_target.py",
     "tests/test_relay_forwarding_witness_inventory.py",
     "tests/test_yuebao_group_qa_20261010.py"
