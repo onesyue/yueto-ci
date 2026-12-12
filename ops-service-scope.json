@@ -53,9 +53,11 @@
     "tests/test_anti_spam_import_order_20260922.py",
     "tests/test_cf_scoped_token_mint_20260924.py",
     "tests/test_cf_zone_inventory_floor_20261122.py",
+    "tests/test_checkin_dockerfile_copies_modules.py",
     "tests/test_media_quarantine_accounting.py",
     "tests/test_relay_agent_single_target.py",
-    "tests/test_relay_forwarding_witness_inventory.py"
+    "tests/test_relay_forwarding_witness_inventory.py",
+    "tests/test_yuebao_group_qa_20261010.py"
   ],
   "tests": {
     "checkin-api": ["tests/test_checkin_", "tests/test_ticket_"],

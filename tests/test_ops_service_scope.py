@@ -6,6 +6,7 @@ import importlib.util
 import json
 import os
 import re
+import runpy
 import stat
 import subprocess
 import tempfile
@@ -201,6 +202,7 @@ class OpsServiceScopeTest(unittest.TestCase):
                 (self.repo / name).write_text("new\n")
             self._commit(self.repo, "change shared bot code with host checks")
             paths = scope.changed_paths(self.repo, self.base)
+            self.assertEqual(scope.affected_services(paths), ["yue-bot"])
             template = json.loads(self.planner("yueops").stdout)
             all_services = ["checkin-api", "yue-bot", "yueops-web"]
             for plan in (template, dict(template, matrix=[], has_builds=False)):
@@ -227,6 +229,54 @@ class OpsServiceScopeTest(unittest.TestCase):
             result = self.planner("yueops", scope.changed_paths(self.repo, self.base))
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(sorted(row["service"] for row in json.loads(result.stdout)["matrix"]), all_services)
+
+    def test_reviewed_regressions_keep_raw_owners_and_full_source_validation(self) -> None:
+        # Local release callers load the raw path selector and verify sibling fingerprints separately.
+        raw = runpy.run_path(str(SCRIPT))
+        owners = raw["affected_services"]
+        all_services = ["checkin-api", "yue-bot", "yueops-web"]
+        cases = (
+            ("services/checkin-api/Dockerfile", "tests/test_checkin_dockerfile_copies_modules.py", "checkin-api"),
+            ("telegram-bot/yue/adapters/tg_group.py", "tests/test_yuebao_group_qa_20261010.py", "yue-bot"),
+        )
+        for source, test, owner in cases:
+            with self.subTest(owner=owner), tempfile.TemporaryDirectory() as temp:
+                self.repo = Path(temp)
+                self.image_source(self.repo)
+                for service, directory in (("checkin-api", "checkin-api"), ("yueops-web", "web")):
+                    recipe = self.repo / "services" / service / "Dockerfile"
+                    recipe.write_text(f"FROM scratch\nCOPY {directory}/ /app/\n")
+                for name in (source, test):
+                    path = self.repo / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.touch()
+                self.base = self._commit(self.repo, "separate service inputs")
+                for name in (source, test):
+                    with (self.repo / name).open("a") as handle:
+                        handle.write("# changed\n")
+                self._commit(self.repo, "change service and its regression")
+                paths = scope.changed_paths(self.repo, self.base)
+                self.assertCountEqual(paths, [source, test])
+                self.assertEqual(owners(paths), [owner])
+                result = self.planner("yueops", paths)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                plan = json.loads(result.stdout)
+                self.assertEqual([row["service"] for row in plan["matrix"]], [owner])
+                self.assertEqual(plan["validation_matrix"][0]["ops_services"], all_services)
+                self.assertNotIn("ops_service", plan["validation_matrix"][0])
+
+                self.assertEqual(owners([test]), all_services)
+                template = json.loads(self.planner("yueops").stdout)
+                for changed, base in (([test], self.base), (paths, None)):
+                    _, selected, _ = scope.filter_plan(template, changed, "yueops", source=self.repo, base=base)
+                    self.assertEqual([row["service"] for row in selected], all_services)
+                for extra in (test + ".bak", "tests/test_other.py", "yueops/common.py", ""):
+                    self.assertEqual(owners(paths + [extra]), all_services)
+                for alias in (" " + test, test + " ", "./" + test, test.replace("/", "\\")):
+                    with self.subTest(alias=alias):
+                        self.assertEqual(owners([source, alias]), all_services)
+                with self.assertRaises(raw["ScopeError"]):
+                    owners([test, "tests/test_other.py", "../outside"])
 
     def test_missing_or_unknown_fingerprints_keep_their_images(self) -> None:
         raw = self.planner("yueops").stdout
@@ -512,6 +562,31 @@ class OpsServiceScopeTest(unittest.TestCase):
             self.assertEqual(missing.stdout, "")
             with self.assertRaises(scope.ScopeError):
                 scope.changed_paths(repo, "A" * 40)
+
+    def test_changed_paths_rejects_lossy_git_names_before_emitting_any_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            repo = Path(temporary)
+            base = self.image_source(repo)
+            valid = "telegram-bot/内部 空格.py"
+            (repo / valid).touch()
+            head = self._commit(repo, "valid UTF-8 path with internal space")
+            with self.subTest(name=valid):
+                self.assertEqual(scope.changed_paths(repo, base), [valid])
+            base = head
+            test = "tests/test_yuebao_group_qa_20261010.py"
+            for name in (test + " ", " " + test, test + "\nother", test + "\u2028other", test.replace("/", "\\")):
+                path = repo / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.touch()
+                (repo / valid).write_text(base)
+                head = self._commit(repo, "distinct Git path")
+                with self.subTest(name=name):
+                    with self.assertRaises(scope.ScopeError):
+                        scope.changed_paths(repo, base)
+                    listed = _run_scope(["changed-paths", "--source", str(repo), "--base", base])
+                    self.assertEqual(listed.returncode, 1)
+                    self.assertEqual(listed.stdout, "")
+                base = head
 
     def test_planner_invokes_the_filter_only_when_paths_are_present(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

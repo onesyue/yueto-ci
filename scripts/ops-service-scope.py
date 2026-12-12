@@ -163,20 +163,21 @@ def _matches_prefix(path: str, prefix: str) -> bool:
     return path == prefix or path.startswith(prefix + "/")
 
 
-def affected_services(paths: list[str] | None, manifest: dict | None = None) -> list[str]:
-    document = manifest if manifest is not None else load_manifest()
+def _path_scope(paths: list[str] | None, document: dict) -> tuple[list[str], bool]:
+    """Return logical image owners and whether a reviewed path requires full validation."""
     services = list(document["services"])
-    if not paths:
-        return services
+    host_files = set(document["host_and_validation_files"])
     chosen: set[str] = set()
-    saw_path = False
-    for raw in paths:
-        if not isinstance(raw, str) or raw.strip() == "":
-            return services
-        normalized = normalize_path(raw)
+    full_validation = False
+    for raw in paths or []:
+        normalized = normalize_path(raw) if isinstance(raw, str) else None
         if normalized is None:
-            return services
-        saw_path = True
+            chosen.update(services)
+            continue
+        # Only a literal reviewed path can defer image selection to fingerprints.
+        if raw in host_files:
+            full_validation = True
+            continue
         hits = [
             name
             for name in services
@@ -188,11 +189,18 @@ def affected_services(paths: list[str] | None, manifest: dict | None = None) -> 
         if len(hits) > 1:
             raise ScopeError(f"path matches multiple services: {normalized}")
         if shared_hit or not hits:
-            return services
-        chosen.add(hits[0])
-    if not saw_path:
-        return services
-    return [name for name in services if name in chosen]
+            chosen.update(services)
+        else:
+            chosen.add(hits[0])
+    # Empty and host-only changes have no narrower image ownership evidence.
+    return [name for name in services if name in chosen] or services, full_validation
+
+
+def affected_services(paths: list[str] | None, manifest: dict | None = None) -> list[str]:
+    """Callers must still prove unchanged native inputs for every omitted sibling."""
+    document = manifest if manifest is not None else load_manifest()
+    owners, _ = _path_scope(paths, document)
+    return owners
 
 
 def required_image_consumers(candidates: list[str], source: Path | None, base: str | None) -> list[str]:
@@ -295,14 +303,7 @@ def filter_plan(
 
     if not builds and not validations:
         return copied, [], False
-    # Host programs and test fixtures still require full source validation. Only
-    # reviewed exact paths can defer their image selection to the Git fingerprints.
-    changed = paths or []
-    host_files = set(document["host_and_validation_files"])
-    image_paths = [
-        path for path in changed if not isinstance(path, str) or normalize_path(path) not in host_files
-    ]
-    affected = affected_services(image_paths, document)
+    affected, full_validation = _path_scope(paths, document)
     siblings = [name for name in services if name not in affected]
     affected.extend(required_image_consumers(siblings, source, base))
     if builds:
@@ -326,7 +327,7 @@ def filter_plan(
 
     for row in copied["validation_matrix"]:
         if row.get("validation") == OPS_VALIDATION:
-            _stamp(row, services if len(image_paths) != len(changed) else chosen)
+            _stamp(row, services if full_validation else chosen)
     if builds:
         selection = _selection_from(_ops_builds(copied), services)
     else:
@@ -492,23 +493,27 @@ def changed_paths(source: Path, base: str) -> list[str]:
             root,
             "diff",
             "--name-only",
+            "-z",
             "--no-renames",
             "--diff-filter=ACMRD",
             base,
             "HEAD",
         ],
         capture_output=True,
-        text=True,
         check=False,
     )
     if diff.returncode != 0:
         raise ScopeError("git diff failed")
-    paths: list[str] = []
-    for line in diff.stdout.splitlines():
-        normalized = normalize_path(line)
-        if normalized is None:
-            raise ScopeError("git diff returned an empty path")
-        paths.append(normalized)
+    # Git names must round-trip through the planner's UTF-8 line file unchanged.
+    try:
+        paths = diff.stdout.decode("utf-8").split("\0")
+    except UnicodeDecodeError as exc:
+        raise ScopeError("git diff returned a non-UTF-8 path") from exc
+    if paths.pop():
+        raise ScopeError("git diff returned an unterminated path")
+    for path in paths:
+        if path.splitlines() != [path] or normalize_path(path) != path:
+            raise ScopeError("git diff returned a noncanonical or multiline path")
     return paths
 
 
