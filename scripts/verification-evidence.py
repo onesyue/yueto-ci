@@ -76,13 +76,18 @@ POST_VALIDATION_PATHS = frozenset({
     "scripts/weekly_scan_deadman.py",
     "tests/test_release_pr.py",
     ".github/workflows/alert-chain-deadman.yml",
+    ".github/workflows/board-visual-capture.yml",
+    ".github/workflows/client-core-matrix.yml",
     ".github/workflows/gitleaks.yml",
+    ".github/workflows/hy2-probe.yml",
     ".github/workflows/image-rescan.yml",
     ".github/workflows/policy-ci.yml",
     ".github/workflows/quality-ratchet.yml",
+    ".github/workflows/retention.yml",
     ".github/workflows/weekly-scan-deadman.yml",
     ".github/workflows/weekly-vuln-sbom.yml",
     ".github/workflows/yueops-master-validate.yml",
+    ".github/workflows/yueops-visual-capture.yml",
 })
 POST_VALIDATION_PREFIXES = (
     "docs/",
