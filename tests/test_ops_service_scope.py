@@ -366,15 +366,55 @@ class OpsServiceScopeTest(unittest.TestCase):
                 self.assertCountEqual(scope.affected_services([frontend, unknown]),
                                       ["yueops-web", "yue-bot", "checkin-api"])
 
+    def test_alembic_and_service_owned_tests_scope_to_owning_service(self) -> None:
+        cases = (
+            (["alembic/versions/0026_test.py"], ["yueops-web"]),
+            (["alembic.ini"], ["yueops-web"]),
+            (["alembic.ini", "alembic/env.py", "tests/test_web_alembic.py"], ["yueops-web"]),
+            (["checkin-api/ck_auth.py", "tests/test_checkin_auth.py"], ["checkin-api"]),
+            (["tests/test_ticket_worker_retry.py"], ["checkin-api"]),
+            (["telegram-bot/yue/service/yue_quiz.py", "tests/test_bot_quiz.py"], ["yue-bot"]),
+            (["tests/test_miniapp_invite.py"], ["yue-bot"]),
+            (["tests/test_frontend_login.py"], ["yueops-web"]),
+        )
+        for paths, expected in cases:
+            with self.subTest(paths=paths):
+                self.assertEqual(scope.affected_services(paths), expected)
+                result = self.planner("yueops", paths)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                plan = json.loads(result.stdout)
+                self.assertEqual(sorted(row["service"] for row in plan["matrix"]), expected)
+                self.assertEqual(plan["validation_matrix"][0]["ops_services"], expected)
+
+        host_batch = [
+            "scripts/deploy-yueops-digests.sh",
+            "scripts/fleet-lifecycle-ops.py",
+            "scripts/lib/fleet_lifecycle.py",
+            "scripts/relay-sni-drift-audit.sh",
+            "tests/test_fleet_lifecycle_20261215.py",
+            "tests/test_yueops_speed_upgrades_20261215.py",
+        ]
+        self.assertEqual(
+            scope.affected_services(["web/app.py", *host_batch]),
+            ["yueops-web"],
+        )
+        host_plan = json.loads(self.planner("yueops", ["web/app.py", *host_batch]).stdout)
+        self.assertEqual([row["service"] for row in host_plan["matrix"]], ["yueops-web"])
+        self.assertEqual(
+            host_plan["validation_matrix"][0]["ops_services"],
+            ["checkin-api", "yue-bot", "yueops-web"],
+        )
+
     def test_unknown_and_shared_paths_keep_every_ops_service(self) -> None:
         cases = [
             ["yueops/runtime.py"],
             ["scripts/foo.sh"],
             ["docs/README.md"],
-            ["alembic/versions/x.py"],
+            ["alembic_extra/versions/x.py"],
             ["telegram-bot/README.md", "docs/README.md"],
             ["telegram-bot-extra/x.py"],
             ["services/yue-bot-extra/app.py"],
+            ["tests/test_checkin_not_py.txt"],
             [],
         ]
         for paths in cases:

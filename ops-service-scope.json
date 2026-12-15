@@ -5,6 +5,8 @@
     "checkin-api": ["checkin-api/", "services/checkin-api/"],
     "yue-bot": ["services/yue-bot/", "telegram-bot/"],
     "yueops-web": [
+      "alembic/",
+      "alembic.ini",
       "docs/runbook/cn-admission.md",
       "frontend/",
       "qa/tests/console-knowledge-gap.spec.ts",
@@ -43,7 +45,11 @@
     "scripts/alert-chain-heartbeat.sh",
     "scripts/automation-2026/yue-media-dedupe.py",
     "scripts/credential-provider-rotation-20260822.sh",
+    "scripts/deploy-yueops-digests.sh",
+    "scripts/fleet-lifecycle-ops.py",
+    "scripts/lib/fleet_lifecycle.py",
     "scripts/relay-forwarding-witness.py",
+    "scripts/relay-sni-drift-audit.sh",
     "scripts/rollout-yueops-agent-relay-20261008.sh",
     "tests/_anti_spam_source.py",
     "tests/fixtures/r4-import/workspace-grok-worker.json",
@@ -56,11 +62,13 @@
     "tests/test_cf_scoped_token_mint_20260924.py",
     "tests/test_cf_zone_inventory_floor_20261122.py",
     "tests/test_checkin_dockerfile_copies_modules.py",
+    "tests/test_fleet_lifecycle_20261215.py",
     "tests/test_media_quarantine_accounting.py",
     "tests/test_r4_import_workspace_guards.py",
     "tests/test_relay_agent_single_target.py",
     "tests/test_relay_forwarding_witness_inventory.py",
-    "tests/test_yuebao_group_qa_20261010.py"
+    "tests/test_yuebao_group_qa_20261010.py",
+    "tests/test_yueops_speed_upgrades_20261215.py"
   ],
   "tests": {
     "checkin-api": ["tests/test_checkin_", "tests/test_ticket_"],

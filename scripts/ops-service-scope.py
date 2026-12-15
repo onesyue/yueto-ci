@@ -163,6 +163,27 @@ def _matches_prefix(path: str, prefix: str) -> bool:
     return path == prefix or path.startswith(prefix + "/")
 
 
+def _is_test_module(path: str) -> bool:
+    return (
+        not path.startswith("-")
+        and path.startswith("tests/")
+        and MODULE_RE.fullmatch(path) is not None
+    )
+
+
+def _service_hits(normalized: str, services: list[str], document: dict) -> list[str]:
+    is_test = _is_test_module(normalized)
+    return [
+        name
+        for name in services
+        if any(_matches_prefix(normalized, prefix) for prefix in document["owned"][name])
+        or (
+            is_test
+            and any(normalized.startswith(prefix) for prefix in document["tests"][name])
+        )
+    ]
+
+
 def _path_scope(paths: list[str] | None, document: dict) -> tuple[list[str], bool]:
     """Return logical image owners and whether a reviewed path requires full validation."""
     services = list(document["services"])
@@ -178,11 +199,10 @@ def _path_scope(paths: list[str] | None, document: dict) -> tuple[list[str], boo
         if raw in host_files:
             full_validation = True
             continue
-        hits = [
-            name
-            for name in services
-            if any(_matches_prefix(normalized, prefix) for prefix in document["owned"][name])
-        ]
+        if normalized in host_files:
+            chosen.update(services)
+            continue
+        hits = _service_hits(normalized, services, document)
         shared_hit = any(_matches_prefix(normalized, prefix) for prefix in document["shared"])
         if hits and shared_hit:
             raise ScopeError(f"path matches owned and shared: {normalized}")
