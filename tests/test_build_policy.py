@@ -2370,7 +2370,7 @@ class BuildPolicyTest(unittest.TestCase):
     def test_native_node_contract_is_central_and_blocks_all_product_repositories(
         self,
     ) -> None:
-        self.assertEqual(self.native_contract["version"], 8)
+        self.assertEqual(self.native_contract["version"], 9)
         # The pin is informational. Computed checks at the commit under build
         # replace pin equality; schema_floor stays a positive integer here.
         self.assertIsInstance(self.native_contract["schema_floor"], int)

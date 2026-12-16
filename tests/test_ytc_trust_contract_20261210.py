@@ -119,7 +119,7 @@ class YtcTrustTest(unittest.TestCase):
             validate_trust(kind, _write(Path(tmp), files), contract)
 
     def test_contract_is_v7_and_self_consistent(self) -> None:
-        self.assertEqual(CONTRACT["version"], 8)
+        self.assertEqual(CONTRACT["version"], 9)
         validate_contract_core(CONTRACT)
         self.assertEqual(CONTRACT["compat"]["yuelink_serving_floor"], "1.3.106")
         self.assertEqual(sorted(CONTRACT["transport_policy"]["forbidden_transports"]),
@@ -269,3 +269,77 @@ class YtcCapabilityRegistryTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class YtcV9MixedAutoGroupTest(unittest.TestCase):
+    """YTC v9 (2026-12-16): 悦·自动选择 may mix HY2 and VLESS-Reality (owner 17:01)."""
+
+    def core(self, contract: dict) -> None:
+        validate_contract_core(contract)
+
+    def mutated(self, edit) -> dict:
+        contract = copy.deepcopy(CONTRACT)
+        edit(contract)
+        return contract
+
+    def test_v9_records_the_mixed_latency_auto_group(self) -> None:
+        auto = CONTRACT["transport_policy"]["auto_select_group"]
+        self.assertEqual(CONTRACT["transport_policy"]["protocol_choice"], "user")
+        self.assertEqual(auto["type"], "url-test")
+        self.assertEqual(auto["selection"], "latency")
+        self.assertEqual(sorted(auto["transports"]), ["hy2", "reality"])
+        self.assertIs(auto["mixed_protocols"], True)
+        self.core(CONTRACT)
+
+    def test_v9_keeps_manual_choice_and_refuses_unknown_values(self) -> None:
+        self.core(CONTRACT)
+        with self.assertRaisesRegex(RuntimeError, "protocol_choice"):
+            self.core(self.mutated(lambda c: c["transport_policy"].update(protocol_choice="auto")))
+
+    def test_v9_requires_the_auto_group(self) -> None:
+        with self.assertRaisesRegex(RuntimeError, "auto_select_group is required"):
+            self.core(self.mutated(lambda c: c["transport_policy"].pop("auto_select_group")))
+
+    def test_v9_refuses_a_reality_only_auto_group(self) -> None:
+        with self.assertRaisesRegex(RuntimeError, "exactly hy2 and reality"):
+            self.core(self.mutated(
+                lambda c: c["transport_policy"]["auto_select_group"].update(transports=["reality"])))
+        with self.assertRaisesRegex(RuntimeError, "mixed_protocols"):
+            self.core(self.mutated(
+                lambda c: c["transport_policy"]["auto_select_group"].update(mixed_protocols=False)))
+
+    def test_v9_refuses_a_non_latency_auto_group(self) -> None:
+        with self.assertRaisesRegex(RuntimeError, "latency url-test"):
+            self.core(self.mutated(
+                lambda c: c["transport_policy"]["auto_select_group"].update(type="select")))
+
+    def test_forbidden_transports_stay_forbidden(self) -> None:
+        for name in ("xhttp", "anytls", "tuic"):
+            with self.subTest(name=name):
+                with self.assertRaisesRegex(RuntimeError, "missing"):
+                    self.core(self.mutated(
+                        lambda c, n=name: c["transport_policy"].update(
+                            forbidden_transports=[t for t in ("xhttp", "anytls", "tuic") if t != n])))
+        with self.assertRaisesRegex(RuntimeError, "exactly hy2 and reality"):
+            self.core(self.mutated(
+                lambda c: c["transport_policy"]["auto_select_group"].update(
+                    transports=["hy2", "reality", "tuic"])))
+
+    def test_pre_v9_contract_keeps_the_v8_rule(self) -> None:
+        old = self.mutated(lambda c: c.update(version=8))
+        old["transport_policy"].pop("auto_select_group")
+        self.core(old)
+        old["transport_policy"]["protocol_choice"] = "auto"
+        with self.assertRaisesRegex(RuntimeError, "protocol_choice"):
+            self.core(old)
+
+    def test_device_proof_stays_observe_only_as_final_state(self) -> None:
+        proof = CONTRACT["device_proof"]
+        self.assertEqual(proof["capability"], "device-proof-v1")
+        self.assertEqual(proof["mode"], "observe-only")
+        self.assertIs(proof["final"], True)
+        with self.assertRaisesRegex(RuntimeError, "observe-only"):
+            self.core(self.mutated(lambda c: c["device_proof"].update(mode="enforce")))
+
+    def test_forced_update_stays_off(self) -> None:
+        self.assertIs(CONTRACT["compat"]["forced_update"], False)

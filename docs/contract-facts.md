@@ -31,15 +31,19 @@ pin below records a separate release decision.
 | `device_identity.portal_installation_authority`, `device_identity.synthetic_install_identity` | Record retirement of portal installation authority and synthetic installation identities. |
 | `device_identity.presence_sources` | Select the approved sources of presence observations. |
 
-## YueTo contract (YTC) sections, version 8 (2026-12-10)
+## YueTo contract (YTC) sections, version 9 (2026-12-16; v8 2026-12-10)
 
 | Field | Decision recorded |
 | --- | --- |
 | `trust_plane.keys`, `trust_plane.planes` | Every Ed25519 public key a product trusts, grouped into separate planes (roster, client-config, update-manifest). A key belongs to one plane only, so a compromise in one plane cannot sign for another. |
 | `trust_plane.documents` | Each signed document kind: signer product, plane, current signing key, canonical form, serving path and verifying products. A signer may only use a key every verifier already trusts; rotation ships the next key to verifier rings before the signer switches, so no release is lockstep. `known-fields` documents are frozen; new data goes in a new `full-object` document. |
-| `transport_policy` | Node inbound protocols per build profile, the forbidden transports (XHTTP, AnyTLS, TUIC) and `protocol_choice: user` (clients never auto-pick VLESS vs HY2). |
+| `transport_policy` | Node inbound protocols per build profile, the forbidden transports (XHTTP, AnyTLS, TUIC, which stay forbidden) and `protocol_choice: user` (a manual protocol choice stays available to the user). |
 | `compat` | YueLink serving floor 1.3.106, no forced update, third-party import stays the account subscription, and capability negotiation where an absent capability means today's behaviour. |
 | `capabilities` (v8) | One registry of negotiated capability tokens, each with its producer and consumers. The client advertises tokens in `X-YueLink-Capabilities`; the producer answers with the signed `capabilities` document (client-config plane, full-object) naming what it serves and accepts. A product may serve or advertise only registered tokens; a product without negotiation code passes, and no request, 404, 503 or an unverifiable answer means today's behaviour. |
 | `capabilities.registry.device-proof-v1` (v8, additive) | Per-device tokens: YueBoard mints a client-config-key signed `yueto-device-token` (POST /api/v1/client/device-token) binding a YueLink device key to a hash of the subscription token, and classifies device proofs on subscription fetches observe-only. YueLink sends proofs only when the signed capability answer accepts the token; third-party and older clients are byte-identical. |
+| `transport_policy.auto_select_group` (v9, additive) | Owner 2026-12-16 17:01 SGT: 「悦·自动选择」 keeps HY2 and VLESS-Reality mixed in one latency url-test group (`type: url-test`, `selection: latency`, `transports: [hy2, reality]`, `mixed_protocols: true`), which is mainstream practice and live from yueboard 488da371 (2026-12-14). This supersedes the 2026-11-04 rule that clients never auto-pick between VLESS and HY2. `protocol_choice` stays `user`, so the v8 record is unchanged apart from the added field and older validators and clients keep validating. From v9 the check requires this group and refuses a reality-only or non-latency auto group. |
+| `device_proof` (v9, additive) | `device-proof-v1` stays `observe-only`, and observe-only is the intended final state: enforcing it would change device-limit behaviour. Board classifies and counts proofs only; a request without proof headers, or with a bad proof, is delivered byte-identically. Enforcement would be a separate owner decision. |
+
+Version history: v7 trust plane, transport policy and compat; v8 capability registry; v9 mixed latency auto group and the device-proof observe-only record. Every bump so far is additive: existing fields keep their meaning and new fields are optional for older readers.
 
 Each product's validation checks only its own side (`scripts/native_node_contract/trust.py`), so a mismatch fails the product that drifted and no other.

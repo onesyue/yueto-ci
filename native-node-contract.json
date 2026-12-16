@@ -1,5 +1,5 @@
 {
-  "version": 8,
+  "version": 9,
   "schema_floor": 181,
   "yueboard_contract_pin": "0a441d641123f0e45f5ba2ef4d06066c24c882f6",
   "deprecated_fields": {
@@ -185,7 +185,18 @@
       "anytls",
       "tuic"
     ],
-    "protocol_choice": "user"
+    "protocol_choice": "user",
+    "auto_select_group": {
+      "group": "悦·自动选择",
+      "type": "url-test",
+      "selection": "latency",
+      "transports": [
+        "hy2",
+        "reality"
+      ],
+      "mixed_protocols": true,
+      "decision": "owner 2026-12-16 17:01 SGT: 悦·自动选择 keeps HY2 and VLESS-Reality mixed in one latency url-test group (mainstream; live from yueboard 488da371). Supersedes the 2026-11-04 rule that clients never auto-pick between VLESS and HY2."
+    }
   },
   "compat": {
     "yuelink_serving_floor": "1.3.106",
@@ -217,5 +228,11 @@
         ]
       }
     }
+  },
+  "device_proof": {
+    "capability": "device-proof-v1",
+    "mode": "observe-only",
+    "final": true,
+    "reason": "Observe-only is the intended final state: enforcing device proof would change device-limit behaviour. Detection and counting only; enforcement would be a separate owner decision."
   }
 }

@@ -1,4 +1,4 @@
-"""YueTo contract (YTC) v7/v8: trust plane, transport policy, compatibility and
+"""YueTo contract (YTC) v7/v8/v9: trust plane, transport policy, compatibility and
 the negotiated capability registry (v8).
 
 The central contract records which product signs which document with which
@@ -84,12 +84,14 @@ def validate_contract_core(contract: dict) -> None:
     forbidden = policy.get("forbidden_transports")
     if not isinstance(protocols, dict) or not isinstance(forbidden, list) or not forbidden:
         _fail("transport_policy needs node_inbound_protocols and forbidden_transports")
+    missing = sorted({"xhttp", "anytls", "tuic"} - set(forbidden))
+    if missing:
+        _fail(f"forbidden_transports must keep xhttp, anytls and tuic forbidden (missing {missing})")
     for profile, allowed in protocols.items():
         bad = sorted(set(allowed) & set(forbidden))
         if bad:
             _fail(f"profile {profile} allows forbidden transports {bad}")
-    if policy.get("protocol_choice") != "user":
-        _fail("protocol_choice must stay 'user': clients never auto-pick VLESS vs HY2")
+    _validate_protocol_choice(contract, policy)
     if compat.get("forced_update") is not False:
         _fail("compat.forced_update must be false")
     if not re.fullmatch(r"\d+\.\d+\.\d+", str(compat.get("yuelink_serving_floor", ""))):
@@ -100,6 +102,51 @@ def validate_contract_core(contract: dict) -> None:
 
 
 _CAP_TOKEN_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,39}")
+
+
+# v9: the user still picks a protocol manually (protocol_choice "user"); the
+# subscription's 悦·自动选择 group may additionally mix HY2 and VLESS-Reality in
+# one latency url-test group (owner 2026-12-16 17:01 SGT, mainstream practice).
+_AUTO_GROUP_TRANSPORTS = ("hy2", "reality")
+_MIXED_FROM_VERSION = 9
+
+
+def _validate_protocol_choice(contract: dict, policy: dict) -> None:
+    version = contract.get("version")
+    if not isinstance(version, int) or isinstance(version, bool):
+        _fail("contract version must be an integer")
+    choice = policy.get("protocol_choice")
+    auto = policy.get("auto_select_group")
+    if version < _MIXED_FROM_VERSION:
+        if choice != "user":
+            _fail("protocol_choice must stay 'user'")
+        return
+    if choice != "user":
+        _fail("protocol_choice must stay 'user': a manual protocol choice stays available")
+    if not isinstance(auto, dict):
+        _fail("transport_policy.auto_select_group is required from contract v9")
+    if auto.get("type") != "url-test" or auto.get("selection") != "latency":
+        _fail("auto_select_group must be a latency url-test group")
+    transports = auto.get("transports")
+    if not isinstance(transports, list) or sorted(transports) != sorted(_AUTO_GROUP_TRANSPORTS):
+        _fail("auto_select_group.transports must be exactly hy2 and reality")
+    forbidden = set(policy.get("forbidden_transports") or [])
+    if forbidden & set(transports):
+        _fail("auto_select_group lists a forbidden transport")
+    if auto.get("mixed_protocols") is not True:
+        _fail("auto_select_group.mixed_protocols must be true (owner 2026-12-16 17:01)")
+    _validate_device_proof(contract)
+
+
+def _validate_device_proof(contract: dict) -> None:
+    """Device proof (device-proof-v1) stays observe-only; that is its final state."""
+    proof = contract.get("device_proof")
+    if proof is None:
+        return
+    if not isinstance(proof, dict) or proof.get("capability") != "device-proof-v1":
+        _fail("device_proof must describe capability device-proof-v1")
+    if proof.get("mode") != "observe-only":
+        _fail("device_proof.mode must stay observe-only: enforcement would change device-limit behaviour")
 
 
 def validate_capability_registry(contract: dict) -> None:
