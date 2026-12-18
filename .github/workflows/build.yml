@@ -70,9 +70,8 @@ on:
         options:
           - ubuntu-24.04
           - yue-local-release
-  # repository_dispatch 入口已于 2026-09-28 删除：最近 300 次构建全部是 workflow_dispatch，
-  # 工作区没有任何发送方，而它仍能以 onesyue 身份触发 promote——死入口只增加攻击面。
-  # 下方 plan 里对 repository_dispatch 的守卫分支保留为无害的死代码，避免改动 promote 判定逻辑。
+  # repository_dispatch 入口已于 2026-09-28 删除。计划步骤只接受 workflow_dispatch，
+  # 不再读取 client_payload。未知事件名直接拒绝。
 
 permissions:
   contents: read
@@ -89,7 +88,7 @@ env:
 # waits behind that in-flight validation and reuses its evidence instead of
 # double-running 40 jobs simultaneously, while never interrupting a run mid-flight.
 concurrency:
-  group: build-${{ github.event.inputs.service || github.event.client_payload.service || 'all' }}-${{ github.event.inputs.ref || 'registry-default' }}
+  group: build-${{ github.event.inputs.service || 'all' }}-${{ github.event.inputs.ref || 'registry-default' }}
   cancel-in-progress: false
 
 jobs:
@@ -251,16 +250,14 @@ jobs:
           RESUME_BUILD_ATTEMPT: ${{ github.event.inputs.resume_build_attempt || '' }}
           RESUME_BUILD_SOURCE: ${{ github.event.inputs.resume_build_source || '' }}
           RESUME_RUNNER: ${{ github.event.inputs.runner || 'ubuntu-24.04' }}
-          SERVICE: ${{ github.event.inputs.service || github.event.client_payload.service || 'all' }}
-          REF_OVERRIDE: ${{ github.event.inputs.ref || github.event.client_payload.ref || '' }}
+          SERVICE: ${{ github.event.inputs.service || 'all' }}
+          REF_OVERRIDE: ${{ github.event.inputs.ref || '' }}
           MIGRATION_BASE: ${{ github.event.inputs.migration_base || '' }}
           EVENT_NAME: ${{ github.event_name }}
-          EVENT_ACTOR: ${{ github.actor }}
           WORKFLOW_GIT_REF: ${{ github.ref }}
           DISPATCH_NONCE: ${{ inputs.nonce }}
           VALIDATION_ONLY: ${{ inputs.validation_only && 'true' || 'false' }}
           MANUAL_PROMOTE: ${{ github.event.inputs.promote || 'false' }}
-          DISPATCH_PROMOTE: ${{ github.event.client_payload.promote || 'false' }}
           # Service packages owned by other private repositories (yueboard,
           # yue-node) do not grant this repository's GITHUB_TOKEN access: since
           # 09bc43b every plan printed "cannot resolve promoted YueBoard
@@ -268,7 +265,7 @@ jobs:
           # GHCR access uses YUETO_CI_PAT as it did before 09bc43b.
           GHCR_USER: onesyue
           GHCR_PASSWORD: ${{ secrets.YUETO_CI_PAT }}
-          YUEBOARD_CONTRACT_REF: ${{ github.event.inputs.yueboard_contract_ref || github.event.client_payload.yueboard_contract_ref || '' }}
+          YUEBOARD_CONTRACT_REF: ${{ github.event.inputs.yueboard_contract_ref || '' }}
         run: |
           set -euo pipefail
           promote=false
@@ -313,30 +310,6 @@ jobs:
                   ;;
               esac
               ;;
-            repository_dispatch)
-              case "$DISPATCH_PROMOTE" in
-                true)
-                  [ "$EVENT_ACTOR" = "onesyue" ] || {
-                    echo "repository_dispatch promotion is restricted to the trusted onesyue actor" >&2
-                    exit 1
-                  }
-                  [[ "$REF_OVERRIDE" =~ ^[0-9a-f]{40}$ ]] || {
-                    echo "repository_dispatch promotion requires an exact 40-hex source ref" >&2
-                    exit 1
-                  }
-                  [ "$SERVICE" != "all" ] || {
-                    echo "repository_dispatch promotion may not target all services" >&2
-                    exit 1
-                  }
-                  promote=true
-                  ;;
-                false|'') ;;
-                *)
-                  echo "invalid repository_dispatch promote value: $DISPATCH_PROMOTE" >&2
-                  exit 1
-                  ;;
-              esac
-              ;;
             *)
               echo "unsupported event for image build: $EVENT_NAME" >&2
               exit 1
@@ -351,8 +324,7 @@ jobs:
             # different jobs minutes apart. A branch/tag ref (or the empty
             # default, i.e. the registry's `master`) can move in between, so
             # the image could be built from a commit validate never judged.
-            # A promotion therefore names one immutable commit, for every
-            # event type (repository_dispatch already required this).
+            # A promotion therefore names one immutable commit.
             [[ "$REF_OVERRIDE" =~ ^[0-9a-f]{40}$ ]] || {
               echo "promotion requires an exact 40-hex source ref so validate and build judge the same commit" >&2
               exit 1
@@ -568,7 +540,7 @@ jobs:
           # Do not name these SERVICE or MIGRATION_BASE: GitHub prints step
           # env into the plan job log, and ship identity requires a single
           # SERVICE:/MIGRATION_BASE block from the `plan` step.
-          DISPATCH_SERVICE: ${{ github.event.inputs.service || github.event.client_payload.service || 'all' }}
+          DISPATCH_SERVICE: ${{ github.event.inputs.service || 'all' }}
           OPS_MIGRATION_BASE: ${{ github.event.inputs.migration_base || '' }}
           RUNNER: ${{ github.event.inputs.runner || 'ubuntu-24.04' }}
         run: |
@@ -803,8 +775,7 @@ jobs:
           repository: ${{ matrix.repo }}
           ref: ${{ matrix.ref }}
           token: ${{ secrets.YUETO_CI_PAT }}
-          # repository_dispatch carries the source push's `before` SHA so a
-          # multi-commit push cannot hide an earlier SQL migration from lint.
+          # Full history so a multi-commit push cannot hide an earlier SQL migration.
           fetch-depth: 0
           persist-credentials: false
 
@@ -2705,8 +2676,6 @@ jobs:
           SOURCE_REPO: ${{ matrix.repo }}
           VALIDATION_KIND: ${{ matrix.validation }}
           SOURCE_SHA: ${{ steps.meta.outputs.source_sha }}
-          EVENT_NAME: ${{ github.event_name }}
-          DISPATCH_REF: ${{ github.event.client_payload.ref || '' }}
           DIGEST: ${{ steps.build.outputs.digest }}
           IMAGE: ${{ steps.meta.outputs.image }}
           SHA_TAG: sha-${{ steps.meta.outputs.source_sha }}
@@ -2730,11 +2699,6 @@ jobs:
             python3 .ci-policy/scripts/verify-yueboard-commit.py --source .
             bash .ci-policy/scripts/authorize-yueboard-promotion.sh \
               "$SOURCE_SHA" "" true
-          fi
-          if [ "$EVENT_NAME" = "repository_dispatch" ] &&
-             [ "$DISPATCH_REF" != "$SOURCE_SHA" ]; then
-            echo "::error::repository_dispatch ref did not resolve to its exact source SHA"
-            exit 1
           fi
           api_headers=(
             -H "Authorization: Bearer ${GH_API_TOKEN}"

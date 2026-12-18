@@ -210,10 +210,8 @@ class PlanPromotionGateTest(unittest.TestCase):
                 "REF_OVERRIDE": "",
                 "MIGRATION_BASE": "a" * 40,
                 "EVENT_NAME": "workflow_dispatch",
-                "EVENT_ACTOR": "onesyue",
                 "WORKFLOW_GIT_REF": "refs/heads/master",
                 "MANUAL_PROMOTE": "false",
-                "DISPATCH_PROMOTE": "false",
                 "YUEBOARD_CONTRACT_REF": "",
                 "GHCR_USER": "fixture",
                 "GHCR_PASSWORD": "fixture",
@@ -275,6 +273,23 @@ class PlanPromotionGateTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         rows = getattr(result, "target_plan")["validation_matrix"]
         self.assertEqual({row["node_board_ref"] for row in rows}, {"d" * 40})
+
+    def test_retired_repository_dispatch_cannot_promote(self):
+        # The 2026-09-28 trigger removal left a planner arm that still set
+        # promote=true for this payload. The arm is gone; the event is rejected.
+        result = self.run_plan(
+            EVENT_NAME="repository_dispatch",
+            EVENT_ACTOR="onesyue",
+            DISPATCH_PROMOTE="true",
+            SERVICE="yue-node",
+            REF_OVERRIDE="b" * 40,
+            MANUAL_PROMOTE="false",
+            VALIDATION_ONLY="false",
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("unsupported event for image build: repository_dispatch", result.stderr)
+        self.assertEqual(getattr(result, "outputs"), "")
+        self.assertIsNone(getattr(result, "target_plan"))
 
     def test_all_keeps_node_lock_separate_from_promoted_board(self):
         result = self.run_plan(SERVICE="all", REF_OVERRIDE="b" * 40)

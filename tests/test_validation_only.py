@@ -95,7 +95,7 @@ class ValidationOnlyTest(unittest.TestCase):
             self.assertNotIn('concurrency', jobs[name])
         self.assertEqual(
             workflow['concurrency']['group'],
-            "build-${{ github.event.inputs.service || github.event.client_payload.service || 'all' }}-${{ github.event.inputs.ref || 'registry-default' }}",
+            "build-${{ github.event.inputs.service || 'all' }}-${{ github.event.inputs.ref || 'registry-default' }}",
         )
         self.assertIs(workflow['concurrency']['cancel-in-progress'], False)
         self.assertEqual(jobs['validate']['strategy']['matrix']['include'], '${{ fromJSON(needs.plan.outputs.validation_matrix) }}')

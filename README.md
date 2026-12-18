@@ -130,7 +130,7 @@ dispatch uses GITHUB_TOKEN with actions:write.
 Source repositories no longer need
 `YUETO_CI_DISPATCH_PAT`. The `repository_dispatch` trigger has been removed;
 builds enter through `workflow_dispatch`, including requests from the poller.
-Retained compatibility guards in the plan do not expose a dispatch entry point.
+The plan accepts only `workflow_dispatch` and rejects every other event name.
 [Credential tests](tests/test_credential_policy.py)
 protect these boundaries.
 

@@ -1672,10 +1672,9 @@ class BuildPolicyTest(unittest.TestCase):
         # re-checked immediately before the tags move (tests/test_skip_and_source_gates.py
         # drives the gate itself).
         required = (
-            'EVENT_ACTOR" = "onesyue"',
             r"^onesyue/[A-Za-z0-9._-]+$",
             r"^[0-9a-f]{40}$",
-            "repository_dispatch ref did not resolve to its exact source SHA",
+            "unsupported event for image build",
             "https://api.github.com/repos/${SOURCE_REPO}",
             "python3 .ci-policy/scripts/promote-source-gate.py",
             '--branch "$default_branch"',
@@ -1685,6 +1684,14 @@ class BuildPolicyTest(unittest.TestCase):
         for invariant in required:
             with self.subTest(invariant=invariant):
                 self.assertIn(invariant, self.workflow)
+        code = "\n".join(
+            line for line in self.workflow.splitlines()
+            if not line.lstrip().startswith("#")
+        )
+        self.assertNotIn("repository_dispatch", code)
+        self.assertNotIn("client_payload", code)
+        self.assertNotIn("DISPATCH_PROMOTE", code)
+        self.assertNotIn("DISPATCH_REF", code)
 
     def test_yueboard_promotion_uses_computed_checks_not_pin_equality(self) -> None:
         classifier_start = self.workflow.index(
