@@ -48,21 +48,9 @@
       "ccn": 36,
       "nloc": 51
     },
-    "scripts/pytest_shards/transitions_admit.py::_admit_existing_shared_inputs( baseline , common , files = None )#1": {
-      "ccn": 132,
-      "nloc": 256
-    },
-    "scripts/pytest_shards/transitions_admit.py::admit_shared_inputs( baseline , common , files = None , * , source_revision = None , estate_successor_of = None , template_writer_retired_at = None , pin_is_ancestor = False )#1": {
-      "ccn": 111,
-      "nloc": 210
-    },
     "scripts/pytest_shards/transitions_estate.py::reviewed_case_file_transition( baseline , files = None )#1": {
       "ccn": 38,
       "nloc": 75
-    },
-    "scripts/pytest_shards/transitions_pr.py::estate_successor_proof( baseline , source , revision )#1": {
-      "ccn": 55,
-      "nloc": 166
     },
     "scripts/validate-native-node-contract.py::validate_yueboard( root : Path , contract : dict )#1": {
       "ccn": 11,

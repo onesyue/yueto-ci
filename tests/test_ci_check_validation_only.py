@@ -14,7 +14,6 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 from pytest_shards import cli as shard_cli
-from pytest_shards import transitions_admit
 from pytest_shards.cli import expand
 from pytest_shards.support import source_evidence
 
@@ -106,15 +105,16 @@ class ValidationOnlyAdmission(unittest.TestCase):
                 patch.object(shard_cli, "plan", return_value=expected), \
                 patch.object(shard_cli, "serial_modules", return_value=["tests/test_serial.py"]), \
                 patch.object(shard_cli, "tree_inputs", return_value={}), \
-                patch.object(shard_cli, "shared_inputs", return_value={}), \
-                patch.object(transitions_admit, "admit_shared_inputs",
-                             side_effect=AssertionError("seal opened")):
+                patch.object(shard_cli, "shared_inputs", return_value={}):
             result = expand(
                 _targets(sha), repo, "b" * 40, "ubuntu-24.04", 20, 16,
                 validation_only=True)
         self.assertIs(result["validation_only"], True)
         self.assertEqual(result["mode"], "sharded")
         self.assertNotIn("pin_is_ancestor", result)
+        self.assertNotIn("admit_shared_inputs", Path(shard_cli.__file__).read_text(encoding="utf-8"))
+        self.assertFalse((ROOT / "scripts/pytest_shards/transitions_admit.py").exists())
+        self.assertFalse((ROOT / "scripts/pytest_shards/transitions_pr.py").exists())
 
 
 class CiCheckSurface(unittest.TestCase):

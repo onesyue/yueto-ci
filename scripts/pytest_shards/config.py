@@ -105,18 +105,6 @@ NATIVE_INPUTS = {
 }
 
 
-# Reviewed pins of the same installer, oldest admitted tip last excluded.
-# The historical predecessor stays rejected. Unknown blobs stay rejected.
-# Each entry was the signed after-blob of a loadshed row-count ratchet.
-NATIVE_INPUT_CHAIN = {
-    "tests/native_loadshed_installer_20261030.py": frozenset({
-        "b4a70d6d7c6c1b3e20e7263d8f12c4a69143b385",
-        "4fe2c7b40110f20fa496b0fdd85cfe8c75da8591",
-        "441aa89516d7a8afa651486cb893090563efe9d9",
-    }),
-}
-
-
 NATIVE_INPUT_SUCCESSOR_KEY = "reviewed_loadshed_native_input_successor"
 
 
@@ -148,14 +136,6 @@ ESTATE_INPUT_PATHS = {
 
 
 ESTATE_ADDED_INPUT = "tests/native/subscribe_template_baseline_cas_pg.py"
-
-
-# Preserve the historical estate seal, but retire its source-copy writer probe
-# only after the exact reviewed deletion. No historical execution is credited.
-TEMPLATE_WRITER_RETIREMENT = "6f7a1f635c94c9c5a0aeeb993c7893d7efe48dfc"
-
-
-TEMPLATE_WRITER_BEFORE_BLOB = "1933467673713272e85f47a5732692d1c285a858"
 
 
 SITE_LOCK_INPUT = "site/pnpm-lock.yaml"
@@ -262,93 +242,6 @@ OPS_PACKAGING_INPUTS = frozenset({
 })
 
 
-# Outermost first; historical seals remain unchanged.
-PR_SHARED_INPUT_SEALS = (
-    (256, "894176392f12701905ae38034d84fbb1ed922a9a76266e5ec08f23abd1db3636",
-     frozenset({"pyproject.toml", "uv.lock"})),
-    (122, "c2d8f9c57343ec12fcbaecda2bd3ef2e4fcf68c0fba3c4b86dd2f4c4bbdd7a46",
-     frozenset({"checkin-api/requirements.txt", "pyproject.toml",
-                "telegram-bot/yue/requirements.txt", "uv.lock"})),
-)
-
-
-# Activate only for these exact after-blobs; historical policy fixtures need no new evidence.
-PR_SHARED_INPUT_AFTER_BLOBS = frozenset({
-    ('pyproject.toml', '1d861dc9e1da3fbe876ded02f454a3fd26f2cd27'),
-    ('uv.lock', 'a432bb987a9b6f8f7871647680e9078c6a56b6a3'),
-
-    ('checkin-api/requirements.txt', 'a5bd445e3f132c2fd090490ab07bb8ee79de6a2f'),
-    ('pyproject.toml', 'ba32ad966dc0d67280ba04c03c1f911c8839780a'),
-    ('telegram-bot/yue/requirements.txt', '6d87484afee325a2c00630c6eb1c9ed411b130f1'),
-    ('uv.lock', '18d0dc71583fcd55ae726dd6c533e0f2111539f2'),
-})
-
-
-PR_SHARED_INPUT_SOURCE_REVISIONS = (
-    "4b64bf9a9b26a24aecdc551bbe7eaa7a840558cd",
-    "56a7e0412e9bd1d297ba4a5dd3d363147fac463c",
-)
-
-
-MINIAPP_MEMBERSHIP_TRANSITION_SHA256 = "ca92f22e6699afa5e9dd48457b79968d8cfb540a43c6e2f7d715158423703638"
-
-
-MINIAPP_MEMBERSHIP_INPUT = "tests/_miniapp_source.py"
-
-
-# New shared-input seals are outermost, as with the MiniApp membership seal.
-# Keep the historical baseline and every prior_baseline_sha256 byte-identical.
-REVIEWED_PR_INPUTS = {
-    "ruff_retired_video": ("7c952fe87ad22cce6bcadd7408c727afe31075d5a11650e9a714fa2cb0d6f88e", frozenset({"pyproject.toml"})),
-    "deploy_ai_exit": (
-        "e2c2ccc85646e12c1172fc83b1da76efa9e8c4e30884ddfc4abe7ce006ec6f81",
-        frozenset({"tests/_deploy_source.py"}),
-    ),
-    "site_devdeps": (
-        "b9fc088633186556e350eee3c090748d7dc18655e3aea6bbd83bd5bd92fe9de0",
-        frozenset({"site/package.json", "site/pnpm-lock.yaml"}),
-    ),
-    # yueops #411 (short PG socket dir) + #415 (pytest tmp retention), pin 3beb7b8c.
-    "test_inputs_1105": (
-        "2113cfed645784355f1cbd250def65e000076f5b71f6a4d9e65772a3003d3510",
-        frozenset({"pytest.ini", "tests/_native_postgres.py"}),
-    ),
-    # yueops 00f1063f0 (t823u): drop site npm script refresh-plans; lockfile unchanged.
-    "site_refresh_plans": (
-        "9e2912667e20acb474d995fffe67bbfae47a79d3e2842207fa900e49b80f3568",
-        frozenset({"site/package.json"}),
-    ),
-    # yueops a8bdd4684 + 5c4cc83a7 (ship 9): tests/conftest.py empty retired-entry
-    # quarantine fixture and direct-gfw domestic probe off in tests.
-    "conftest_quarantine_1111": (
-        "f0d8ba5b5660dadf4caf8690384a30ca99f540d47b519bd04d1736a1b608ccf5",
-        frozenset({"tests/conftest.py"}),
-    ),
-}
-
-
-# Later sidecars live in their own file so earlier outer seals' hashes stay exact.
-REVIEWED_PR_INPUT_FILES = {"ruff_retired_video": "ops-shared-input-successors-1106.json", "test_inputs_1105": "ops-shared-input-successors-1105.json", "site_refresh_plans": "ops-shared-input-successors-1110.json", "conftest_quarantine_1111": "ops-shared-input-successors-1111.json"}
-
-
-# Activate these sidecars only for their exact after-blobs (historical trees need no evidence).
-REVIEWED_PR_INPUT_ACTIVATION = {"ruff_retired_video": frozenset({
-    ("pyproject.toml", "fbedf7789a78aaa402835eb3747e8be2e24772d2"),
-}), "test_inputs_1105": frozenset({
-    ("pytest.ini", "9599c104c7dcfcfa3718c9be2335362731d4758f"),
-    ("tests/_native_postgres.py", "5ac0ed066b88979b123bb0dab037ca497e41e23c"),
-}), "site_devdeps": frozenset({
-    # Activate only on the reviewed after package.json. The lockfile after-blob
-    # is unchanged by later site_refresh_plans, so using it here would keep
-    # this bundle live and reject the new package.json successor.
-    ("site/package.json", "09ceb094c9286134cce8e770196ce70159a5bec6"),
-}), "site_refresh_plans": frozenset({
-    ("site/package.json", "2ee14b2010387075336100cd89318730b23c5c06"),
-}), "conftest_quarantine_1111": frozenset({
-    ("tests/conftest.py", "3776755a872e2919f9ca3360fb9a4c630b5b2ec8"),
-})}
-
-
 LOG_LINE_LIMIT = 400
 
 
@@ -383,8 +276,6 @@ BOARD139_BEFORE_BLOB = "7031c88d7b25d3b61ff40429cc8e54f3e7248466"
 BOARD139_AFTER_BLOB = "2d510c6a2e765ae7eb0379ab7671ba64d6770ef4"
 BOARD139_RENEWAL_BLOB = "0509528f81cd39c6e308e130650670a874b1b3df"
 NEZHA_RETIRED_CASE_BLOB = "f378f0ec5098b6f2664e97b266efd4031df0165c"
-NATIVE_PROTOCOL_HELPER_POLICY_SHA256 = "1ee4183d8f902df6839936adfc6ec8bfcb995892352cf2fcdf44d51f993383ee"
-P015_HELPER_POLICY_SHA256 = "cb32a56317731b0e57429ac7ca333c24bb527a7e3bc778af518e3ebc95c918a5"
 
 _POLICY_HELPERS = (
     "_invoke_native_successor", "synthetic_native_obligations",

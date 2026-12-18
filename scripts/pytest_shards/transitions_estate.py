@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import json
 import re
-import subprocess
 
 from .config import (
     CASE_FILE_TRANSITION_SHA256,
@@ -16,14 +15,11 @@ from .config import (
     RETIRED_HOST_PRIOR_SHA256,
     SHA,
     SITE_LOCK_INPUT,
-    TEMPLATE_WRITER_BEFORE_BLOB,
-    TEMPLATE_WRITER_RETIREMENT,
 )
 from .support import (
     RETIRED_HOST_IDS,
     _brand,
     encoded,
-    git,
     read_json,
     require,
     safe_module,
@@ -39,46 +35,6 @@ from .transitions_relay import (
     reviewed_relay_skip_module_transition,
     reviewed_skip_module_transition,
 )
-
-
-def template_writer_retirement_proof(source, revision):
-    """Prove the one retired helper disappeared in the reviewed source history."""
-    try:
-        git(source, "cat-file", "-e", TEMPLATE_WRITER_RETIREMENT + "^{commit}")
-    except subprocess.CalledProcessError:
-        return None  # Old checkouts need not contain a future retirement commit.
-    try:
-        git(source, "merge-base", "--is-ancestor", TEMPLATE_WRITER_RETIREMENT, revision)
-    except subprocess.CalledProcessError as exc:
-        require(exc.returncode == 1, "template writer retirement ancestry unavailable")
-        return None
-    parent = git(source, "rev-parse", TEMPLATE_WRITER_RETIREMENT + "^1").decode().strip()
-    before = tree_inputs(source, parent)
-    retired = tree_inputs(source, TEMPLATE_WRITER_RETIREMENT)
-    current = tree_inputs(source, revision)
-    require(before.get(ESTATE_ADDED_INPUT) == ("100644", TEMPLATE_WRITER_BEFORE_BLOB)
-            and ESTATE_ADDED_INPUT not in retired and ESTATE_ADDED_INPUT not in current,
-            "template writer retirement tree differs")
-    return TEMPLATE_WRITER_RETIREMENT
-
-
-def admit_retired_template_writer(baseline, common, files, source_revision,
-                                  estate_successor_of, template_writer_retired_at):
-    if template_writer_retired_at is None:
-        return common, files
-    _, estate = reviewed_estate_input_transition(baseline)
-    require(template_writer_retired_at == TEMPLATE_WRITER_RETIREMENT
-            and isinstance(source_revision, str) and SHA.fullmatch(source_revision)
-            and estate is not None and source_revision != estate["source_after"]
-            and estate_successor_of == estate["source_after"]
-            and estate["changes"][ESTATE_ADDED_INPUT]["after_blob"] == TEMPLATE_WRITER_BEFORE_BLOB
-            and isinstance(common, dict) and ESTATE_ADDED_INPUT not in common,
-            "invalid template writer retirement admission")
-    if files is not None:
-        require(ESTATE_ADDED_INPUT not in files, "retired template writer is present")
-        files = dict(files) | {ESTATE_ADDED_INPUT: ("100644", TEMPLATE_WRITER_BEFORE_BLOB)}
-    # Comparison-only copy: the sealed current source map still records absence.
-    return dict(common) | {ESTATE_ADDED_INPUT: TEMPLATE_WRITER_BEFORE_BLOB}, files
 
 
 def _require_case_file_identity(record, original):
