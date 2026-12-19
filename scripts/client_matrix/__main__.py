@@ -9,20 +9,35 @@ from __future__ import annotations
 
 import argparse
 import json
+import subprocess
 import sys
 from pathlib import Path
 from urllib.request import urlopen
 
+from native_node_contract.diagnostics import Diagnostics, argument_parser
+
 from client_matrix.catalog import CLIENTS, is_commit_ref, validate_catalog
+from client_matrix.explain import explain
 from client_matrix.live import FetchError, LiveDialer, resolve_client
 from client_matrix.material import generate_material
-from client_matrix.runner import build_report, execute, plans, strict_exit, write_report
+from client_matrix.runner import (
+    build_report,
+    client_records,
+    execute,
+    plans,
+    strict_exit,
+    write_report,
+)
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="client_matrix")
+    parser = argument_parser(argv, prog="client_matrix")
+    parser.add_argument("--json", action="store_true", help="print a diagnostic summary")
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("catalog")
+    catalog = commands.add_parser("catalog")
+    offline = commands.add_parser("explain", help="check a saved catalog or matrix report offline")
+    offline.add_argument("path", type=Path)
+    offline.add_argument("--yue-node-ref", help="also verify the report's node commit")
     fetch = commands.add_parser("fetch")
     fetch.add_argument("--cache", required=True)
     fetch.add_argument("--source-client", action="append", default=[])
@@ -35,64 +50,49 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--source-client", action="append", default=[])
     run.add_argument("--cache", required=True)
     run.add_argument("--output", required=True)
+    for command in (catalog, offline, fetch, run):
+        command.add_argument("--json", action="store_true", default=argparse.SUPPRESS,
+                             help="print a diagnostic summary")
     args = parser.parse_args(argv)
+    check = Diagnostics(args.command)
     try:
         validate_catalog(CLIENTS)
-    except ValueError as exc:
-        print(str(exc), file=sys.stderr)
-        return 2
-    if args.command == "catalog":
-        return _catalog()
-    if args.command == "fetch":
-        return _fetch(args.cache, args.source_client)
-    return _run(args)
+        if args.command == "catalog":
+            if not args.json:
+                print(json.dumps(client_records(include_asset=False), indent=2))
+                return 0
+            cells = plans()
+            check.summary = {"clients": len(CLIENTS), "total": len(cells),
+                             "supported": sum(cell.supported for cell in cells)}
+        elif args.command == "explain":
+            explain(args.path, args.yue_node_ref, check)
+        elif args.command == "fetch":
+            clients = _resolve_all(Path(args.cache), _source_map(args.source_client))
+            check.summary["clients"] = len(clients)
+        else:
+            return _run(args, check)
+    except (FetchError, ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
+        if not args.json:
+            print(str(exc), file=sys.stderr)
+            return 2
+        reason = type(exc).__name__ if isinstance(exc, (OSError, subprocess.SubprocessError)) else str(exc)
+        check.add("$", reason)
+        return check.emit(True, 2)
+    return check.emit(args.json)
 
 
-def _catalog() -> int:
-    pins = [
-        {
-            "client_id": pin.client_id,
-            "version": pin.version,
-            "repository": pin.repository,
-            "commit": pin.commit,
-            "sha256": pin.sha256,
-            "archive": pin.archive,
-        }
-        for pin in CLIENTS
-    ]
-    json.dump(pins, sys.stdout, indent=2)
-    sys.stdout.write("\n")
-    return 0
-
-
-def _fetch(cache: str, source_clients: list[str]) -> int:
-    try:
-        _resolve_all(Path(cache), _source_map(source_clients))
-    except (FetchError, ValueError) as exc:
-        print(str(exc), file=sys.stderr)
-        return 2
-    return 0
-
-
-def _run(args: argparse.Namespace) -> int:
+def _run(args: argparse.Namespace, check: Diagnostics) -> int:
     if args.report_only == args.strict:
-        print("choose exactly one of --report-only or --strict", file=sys.stderr)
-        return 2
+        raise ValueError("choose exactly one of --report-only or --strict")
     if not is_commit_ref(args.yue_node_ref):
-        print("yue-node ref must be 40 lowercase hex characters", file=sys.stderr)
-        return 2
+        raise ValueError("yue-node ref must be 40 lowercase hex characters")
     node_bins = {"hy2": Path(args.node_hy2), "vless": Path(args.node_vless)}
     for path in node_bins.values():
         if not path.is_file():
-            print("missing node binary", file=sys.stderr)
-            return 2
+            raise ValueError("missing node binary")
     cache = Path(args.cache)
-    try:
-        sources = _source_map(args.source_client)
-        client_bins = _resolve_all(cache, sources)
-    except (FetchError, ValueError) as exc:
-        print(str(exc), file=sys.stderr)
-        return 2
+    sources = _source_map(args.source_client)
+    client_bins = _resolve_all(cache, sources)
     dialer = LiveDialer(
         node_bins=node_bins,
         client_bins=client_bins,
@@ -107,11 +107,13 @@ def _run(args: argparse.Namespace) -> int:
     try:
         write_report(Path(args.output), report)
     except OSError as exc:
-        print(f"report write failed: {exc}", file=sys.stderr)
-        return 2
-    if args.report_only:
-        return 0
-    return strict_exit(results)
+        if not args.json:
+            print(f"report write failed: {exc}", file=sys.stderr)
+        check.add("output", "report write failed")
+        return check.emit(args.json, 2)
+    check.summary = {**report["summary"], "yue_node_ref": args.yue_node_ref,
+                     "report_only": args.report_only}
+    return check.emit(args.json, 0 if args.report_only else strict_exit(results))
 
 
 def _resolve_all(cache: Path, sources: dict[str, str]) -> dict[str, Path]:

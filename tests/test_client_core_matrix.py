@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import gzip
 import io
+import json
 import sys
 import tarfile
 import tempfile
@@ -240,6 +241,100 @@ class FetchTest(unittest.TestCase):
 
 
 class CliTest(unittest.TestCase):
+    def diagnostic(self, *args, code=0):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.assertEqual(main([*args, "--json"]), code)
+        result = json.loads(output.getvalue())
+        self.assertEqual(result["ok"], code == 0)
+        self.assertEqual(result["command"], args[0])
+        return result
+
+    def test_catalog_explainer_is_offline_and_checks_source_and_asset_pins(self):
+        with tempfile.TemporaryDirectory() as tmp, patch("client_matrix.__main__.resolve_client") as fetch:
+            saved = Path(tmp) / "catalog.json"
+            self.assertEqual(self.diagnostic("catalog")["summary"],
+                             {"clients": 4, "total": 24, "supported": 20})
+            with saved.open("w") as stream, contextlib.redirect_stdout(stream):
+                self.assertEqual(main(["catalog"]), 0)
+            pins = json.loads(saved.read_text())
+            self.assertNotIn("asset", pins[0])
+            self.assertFalse(self.diagnostic("explain", str(saved))["issues"])
+            del pins[0]["sha256"]
+            pins[-1]["commit"] = "private-value"
+            pins.append(pins[1])
+            saved.write_text(json.dumps(pins))
+            result = self.diagnostic("explain", str(saved), code=1)
+            self.assertEqual(result["issues"], [
+                {"field": "clients[sing-box].sha256", "reason": "missing"},
+                {"field": "clients[yue-mihomo].commit", "reason": "mismatch"},
+                {"field": "clients[4]", "reason": "duplicate entry"},
+            ])
+            fetch.assert_not_called()
+
+    def test_report_explainer_checks_cells_totals_and_revision_without_dialing(self):
+        report = build_report(REF, True, execute(plans(), lambda _: ("fail", "private-detail")))
+        with tempfile.TemporaryDirectory() as tmp, patch("client_matrix.__main__.LiveDialer") as dialer:
+            path = Path(tmp) / "matrix.json"
+            report["cells"].reverse()
+            path.write_text(json.dumps(report))
+            result = self.diagnostic("explain", str(path), "--yue-node-ref", REF)
+            self.assertEqual(result["summary"]["fail"], 20)
+            self.assertNotIn("private-detail", json.dumps(result))
+            report["private-key"] = "private-value"
+            report["cells"][3]["private-key"] = "private-value"
+            report["cells"][0] = report["cells"][1]
+            report["cells"][2]["protocol"] = []
+            report["summary"]["pass"] = False
+            path.write_text(json.dumps(report))
+            result = self.diagnostic("explain", str(path), "--yue-node-ref", "b" * 40, code=1)
+            self.assertIn({"field": "cells[1]", "reason": "duplicate entry"}, result["issues"])
+            self.assertIn({"field": "summary.pass", "reason": "wrong type"}, result["issues"])
+            self.assertIn({"field": "yue_node_ref", "reason": "mismatch"}, result["issues"])
+            self.assertEqual(sum(i["reason"] == "missing" for i in result["issues"]), 2)
+            self.assertEqual(sum(i["reason"] == "unexpected field" for i in result["issues"]), 2)
+            self.assertNotIn("private", json.dumps(result))
+            dialer.assert_not_called()
+
+    def test_malformed_json_and_missing_fields_have_structured_failures(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "bad.json"
+            for body in ("{", "null", '{"clients":[],"clients":[]}', "NaN"):
+                with self.subTest(body=body):
+                    path.write_text(body)
+                    self.assertTrue(self.diagnostic("explain", str(path), code=2)["issues"])
+            path.write_text("{}")
+            result = self.diagnostic("explain", str(path), code=1)
+            self.assertEqual({i["field"] for i in result["issues"]},
+                             {"clients", "yue_node_ref", "cells", "summary", "report_only"})
+
+    def test_json_covers_usage_and_fetch_errors(self):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), self.assertRaises(SystemExit) as usage:
+            main(["--json", "run", "--strict"])
+        self.assertEqual(usage.exception.code, 2)
+        self.assertEqual(json.loads(output.getvalue())["issues"][0]["field"], "arguments")
+        result = self.diagnostic("fetch", "--cache", "unused", "--source-client", "bad", code=2)
+        self.assertTrue(result["issues"])
+
+    def test_run_summary_respects_report_only_and_strict_without_changing_files(self):
+        with (tempfile.TemporaryDirectory() as tmp,
+              patch("client_matrix.__main__._resolve_all", return_value={}),
+              patch("client_matrix.__main__.generate_material", return_value=MATERIAL),
+              patch("client_matrix.__main__.LiveDialer") as dialer):
+            dialer.return_value.dial.return_value = ("fail", "private-detail")
+            output = Path(tmp) / "matrix"
+            for flag, code in (("--report-only", 0), ("--strict", 1)):
+                result = self.diagnostic("run", flag, "--node-hy2", __file__, "--node-vless", __file__,
+                                         "--cache", tmp, "--output", str(output), "--yue-node-ref", REF,
+                                         code=code)
+                self.assertEqual(result["summary"]["fail"], 20)
+                self.assertNotIn("private-detail", json.dumps(result))
+                report = json.loads(output.with_suffix(".json").read_text())
+                self.assertEqual(set(report), {"clients", "summary", "cells", "report_only", "yue_node_ref"})
+                self.assertEqual(report["report_only"], code == 0)
+                self.assertTrue(output.with_suffix(".md").is_file())
+
     def test_duplicate_source_arguments_do_not_overwrite_or_fetch(self) -> None:
         with patch("client_matrix.__main__.resolve_client") as resolve:
             self.assertEqual(main(["fetch", "--cache", "unused", "--source-client", "yue-mihomo=a",

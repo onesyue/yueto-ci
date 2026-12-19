@@ -30,9 +30,68 @@ class CandidateReceiptTest(unittest.TestCase):
                         GITHUB_RUN_ID="123", GITHUB_RUN_ATTEMPT="2",
                         CANDIDATE_DIGEST="sha256:" + "c" * 64)
 
-    def cli(self, operation, env=None):
-        return subprocess.run([sys.executable, str(RECEIPT), operation, str(self.path)],
-                              env=env or self.env, text=True, capture_output=True, timeout=10)
+    def cli(self, operation, env=None, *options):
+        return subprocess.run([sys.executable, str(RECEIPT), operation, str(self.path), *options],
+                              env=self.env if env is None else env, text=True, capture_output=True, timeout=10)
+
+    def test_json_is_opt_in_and_cannot_replace_workflow_identity(self):
+        result = self.cli("write", self.env, "--json")
+        self.assertTrue(json.loads(result.stdout)["ok"])
+        self.assertEqual(len(json.loads(self.path.read_text())), 9)
+        later = dict(self.env, GITHUB_RUN_ATTEMPT="3", CANDIDATE_BUILT_ATTEMPT="2")
+        result = self.cli("read", later, "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        summary = json.loads(result.stdout)["summary"]
+        self.assertEqual(summary["run_attempt"], "2")
+        self.assertEqual(summary["digest"], self.env["CANDIDATE_DIGEST"])
+        for operation, env, options in (
+            ("read", dict(later, CANDIDATE_BUILT_ATTEMPT="1"), ()),
+            ("read", dict(self.env, GITHUB_SHA=""), ()),
+            ("read", {}, ("--against", str(self.path))),
+            ("write", self.env, ()),
+        ):
+            with self.subTest(operation=operation, options=options):
+                failed = self.cli(operation, env, "--json", *options)
+                self.assertEqual(failed.returncode, 1)
+                self.assertTrue(json.loads(failed.stdout)["issues"])
+                self.assertNotIn("sha256:", failed.stdout)
+
+    def test_offline_explain_compares_to_reference_without_environment_or_writes(self):
+        self.assertEqual(self.cli("write").returncode, 0)
+        reference = self.path.with_name("reference.json")
+        original = self.path.read_bytes()
+        reference.write_bytes(original)
+        options = ("--against", str(reference))
+        result = self.cli("explain", {}, *options)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "contract matches\n")
+        changed = json.loads(original)
+        del changed["workflow_sha"]
+        changed.update(source_sha="a-secret-value", digest="sha256:" + "d" * 64, schema=True)
+        self.path.write_text(json.dumps(changed))
+        result = self.cli("explain", {}, *options, "--json")
+        self.assertEqual(result.returncode, 1)
+        issues = json.loads(result.stdout)["issues"]
+        self.assertEqual({issue["field"] for issue in issues},
+                         {"source_sha", "workflow_sha", "digest", "schema"})
+        self.assertNotIn("a-secret-value", result.stdout)
+        self.assertNotIn("sha256:", result.stdout)
+        self.assertEqual(reference.read_bytes(), original)
+        self.assertEqual(json.loads(self.path.read_text()), changed)
+        reference.write_text("{}")
+        self.assertEqual(self.cli("explain", {}, *options).returncode, 1)
+
+    def test_explain_without_reference_uses_read_rules_and_rejects_invalid_json(self):
+        self.assertEqual(self.cli("write").returncode, 0)
+        later = dict(self.env, GITHUB_RUN_ATTEMPT="3", CANDIDATE_BUILT_ATTEMPT="2")
+        self.assertEqual(self.cli("explain", later).returncode, 0)
+        for body in ("{", "[]", "{}", '{"schema":true,"schema":1}'):
+            with self.subTest(body=body):
+                self.path.write_text(body)
+                result = self.cli("explain", later, "--json")
+                self.assertEqual(result.returncode, 1)
+                self.assertFalse(json.loads(result.stdout)["ok"])
+                self.assertIn("issues", json.loads(result.stdout))
 
     def test_actual_producer_consumer_round_trip_and_no_overwrite(self):
         self.assertEqual(self.cli("write").returncode, 0)

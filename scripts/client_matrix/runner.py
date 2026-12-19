@@ -88,6 +88,21 @@ def strict_exit(results: tuple[CellResult, ...]) -> int:
     return 0
 
 
+def client_records(*, include_asset: bool) -> list[dict]:
+    return [
+        {
+            "client_id": pin.client_id,
+            "version": pin.version,
+            "repository": pin.repository,
+            "commit": pin.commit,
+            **({"asset": pin.asset} if include_asset else {}),
+            "sha256": pin.sha256,
+            "archive": pin.archive,
+        }
+        for pin in CLIENTS
+    ]
+
+
 def build_report(
     yue_node_ref: str,
     report_only: bool,
@@ -111,18 +126,7 @@ def build_report(
     return {
         "yue_node_ref": yue_node_ref,
         "report_only": report_only,
-        "clients": [
-            {
-                "client_id": pin.client_id,
-                "version": pin.version,
-                "repository": pin.repository,
-                "commit": pin.commit,
-                "asset": pin.asset,
-                "sha256": pin.sha256,
-                "archive": pin.archive,
-            }
-            for pin in CLIENTS
-        ],
+        "clients": client_records(include_asset=True),
         "summary": summary,
         "cells": cells,
     }
