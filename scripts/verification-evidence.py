@@ -12,6 +12,7 @@ import re
 import sys
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from http.client import HTTPException
 from pathlib import Path
 
 _CI_LIB = str(Path(__file__).resolve().parent / "lib")
@@ -197,7 +198,8 @@ def inputs_digest(admission, selection, service, migration_base):
 
 
 def eligible_run(current, run, now):
-    return (run["id"] != current["run_id"]
+    return (type(run.get("id")) is int and run["id"] > 0 and run["id"] != current["run_id"]
+            and type(run.get("run_attempt")) is int and run["run_attempt"] > 0
             and (run.get("head_repository") or {}).get("full_name") == current["repository"]
             and run.get("path") == WORKFLOW_PATH and run.get("event") == "workflow_dispatch"
             and run.get("head_branch") == current["default_branch"]
@@ -338,23 +340,36 @@ class Api:
         return data.decode("utf-8", "replace") if raw else json.loads(data)
 
 
-def main():
+def _rows(value, *fields):
+    if not isinstance(value, list) or any(
+        not isinstance(row, dict)
+        or any(not isinstance(row.get(key), str) or not row[key].strip() for key in fields)
+        for row in value
+    ):
+        raise ValueError("验证记录不完整")
+    return value
+
+
+def _evidence(command, json_output):
     env = os.environ
     admission = json.loads((Path(env["RUNNER_TEMP"]) / "ops-admission.json").read_bytes())
-    selection = json.loads(env["EVIDENCE_SELECTION"])
-    if sys.argv[1] == "identity":
+    matrix = _rows(admission["validation_matrix"], "validation", "ref")
+    selection = _rows(json.loads(env["EVIDENCE_SELECTION"]), "service", "validation", "ref")
+    summary = {"command": command, "validation_jobs": len(matrix), "selection_jobs": len(selection)}
+    if command == "identity":
         inputs = inputs_digest(admission, selection, env["EVIDENCE_SERVICE"], env["EVIDENCE_BASE"])
         workflow = hashlib.sha256(Path(WORKFLOW_PATH).read_bytes()).hexdigest()
-        print(f"binding={workflow}:{inputs}")
+        binding = f"{workflow}:{inputs}"
+        if json_output:
+            print(json.dumps({**summary, "ok": True, "binding": binding}))
+        else:
+            print(f"binding={binding}")
         return
-    if sys.argv[1] != "decide":
-        raise ValueError("unknown command")
-    matrix = admission["validation_matrix"]
     group = {row["validation"] for row in matrix}
     flags = {"yue-node": "REUSE_YUE_NODE", "yueops": "REUSE_YUEOPS", "yueboard": "REUSE_YUEBOARD"}
     flag = flags.get(next(iter(group)), "") if len(group) == 1 else ""
     enabled = bool(flag) and env.get(flag, "").strip().lower() != "false"
-    builds = json.loads(env["EVIDENCE_BUILDS"])
+    builds = _rows(json.loads(env["EVIDENCE_BUILDS"]), "service", "validation", "ref")
     validation_only = env.get("VALIDATION_ONLY", "").strip().lower() == "true"
     promote = env.get("EVIDENCE_PROMOTE") == "true"
     if validation_only:
@@ -380,24 +395,54 @@ def main():
                    and env["GITHUB_REF"] == "refs/heads/" + env["DEFAULT_BRANCH"]
                    and all(row["ref"] == env["EVIDENCE_REF"] for row in matrix),
     }
+    summary.update(enabled=current["enabled"], covered=covered, reusable=False)
     try:
         run = reusable_run(current, Api(current["repository"], env["GH_TOKEN"]), dt.datetime.now(dt.timezone.utc))
-    except (OSError, ValueError, KeyError, TypeError) as exc:
+    except (OSError, HTTPException, ValueError, KeyError, TypeError, AttributeError,
+            RecursionError, OverflowError) as exc:
         # Log only the error class: storage redirects may include signed URLs.
-        print(f"Evidence lookup unavailable ({type(exc).__name__}). Full validation required.")
+        if json_output:
+            print(json.dumps({**summary, "ok": False, "error": "无法读取验证证据，需要完整验证"},
+                             ensure_ascii=False))
+        else:
+            print(f"Evidence lookup unavailable ({type(exc).__name__}). Full validation required.")
         return
     if run:
         message = f"REPRODUCED_BY_IDENTITY from run {run['id']} attempt {run['run_attempt']}"
-        print(message)
+        summary.update(reusable=True, run_id=run["id"], run_attempt=run["run_attempt"])
+        if not json_output:
+            print(message)
         with open(env["GITHUB_STEP_SUMMARY"], "a") as out:
             print(message, file=out)
             for residual in NOT_REPRODUCED_BY_IDENTITY:
                 print(f"- Original run observed {residual}", file=out)
         with open(env["GITHUB_OUTPUT"], "a") as out:
             print(f"attempt={int(run['run_attempt'])}\nrun={int(run['id'])}", file=out)
-    else:
+    elif not json_output:
         print("Full validation required")
+    if json_output:
+        print(json.dumps({**summary, "ok": True}))
+
+
+def main():
+    args = sys.argv[1:]
+    json_output = "--json" in args
+    if json_output:
+        args.remove("--json")
+    try:
+        if args not in (["identity"], ["decide"]):
+            raise ValueError("命令无效")
+        _evidence(args[0], json_output)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError) as exc:
+        # Never echo environment values, job logs or exception text.
+        error = "验证证据输入无效或无法读写"
+        if json_output:
+            print(json.dumps({"ok": False, "error": error}, ensure_ascii=False))
+        else:
+            print(f"{error}（{type(exc).__name__}）", file=sys.stderr)
+        return 1
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

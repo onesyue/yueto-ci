@@ -7,6 +7,7 @@ scanner binaries, or a scan-floor miss exit 2. This never opens a pull request.
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 from datetime import datetime, timezone
 import json
 import os
@@ -52,6 +53,7 @@ REQUIRED_PINS = (
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
 REPO_NAME = re.compile(r"^[a-z][a-z0-9-]*$")
 FULL_SHA = re.compile(r"^[0-9a-f]{40}$")
+SEVERITIES = ("critical", "high", "medium", "low", "info", "unknown")
 PIN_LINE = re.compile(r"^readonly ([A-Z0-9_]+)='([^']*)'$")
 SKIP_DIR_NAMES = {
     ".git",
@@ -96,9 +98,10 @@ def require_pins(pins: dict[str, str]) -> None:
 def load_catalog(path: Path) -> dict:
     try:
         catalog = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise ScanError(f"catalog is unreadable: {exc}") from exc
-    if not isinstance(catalog, dict) or catalog.get("schema_version") != 1:
+    except (OSError, ValueError, RecursionError) as exc:
+        raise ScanError("无法读取扫描目录") from exc
+    if (not isinstance(catalog, dict) or type(catalog.get("schema_version")) is not int
+            or catalog["schema_version"] != 1):
         raise ScanError("catalog schema_version must be 1")
     if catalog.get("report_only") is not True:
         raise ScanError("catalog must declare report_only true")
@@ -113,19 +116,18 @@ def load_catalog(path: Path) -> dict:
         scanners = entry.get("scanners")
         private = entry.get("private")
         if not isinstance(name, str) or REPO_NAME.fullmatch(name) is None:
-            raise ScanError(f"invalid repository name: {name!r}")
+            raise ScanError("仓库名称无效")
         if name in names:
             raise ScanError(f"duplicate repository: {name}")
-        if private not in (True, False):
+        if not isinstance(private, bool):
             raise ScanError(f"{name}: private must be a boolean")
         if not isinstance(scanners, list) or not scanners:
             raise ScanError(f"{name}: scanners must be a non-empty list")
-        unknown = [item for item in scanners if item not in KNOWN_SCANNERS]
-        if unknown:
-            raise ScanError(f"{name}: unknown scanners {unknown}")
+        if any(item not in KNOWN_SCANNERS for item in scanners):
+            raise ScanError("扫描目录包含未知扫描器")
         names.append(name)
     minimum = catalog.get("minimum_repositories")
-    if not isinstance(minimum, int) or minimum < 1 or len(repos) < minimum:
+    if type(minimum) is not int or minimum < 1 or len(repos) < minimum:
         raise ScanError("catalog does not meet minimum_repositories")
     kinds = catalog.get("required_kinds")
     if not isinstance(kinds, list) or not kinds or any(k not in KNOWN_SCANNERS for k in kinds):
@@ -135,7 +137,7 @@ def load_catalog(path: Path) -> dict:
     if missing:
         raise ScanError(f"catalog omits required kinds: {missing}")
     runs = catalog.get("minimum_scanner_runs")
-    if not isinstance(runs, int) or runs < 1:
+    if type(runs) is not int or runs < 1:
         raise ScanError("catalog minimum_scanner_runs must be a positive integer")
     return catalog
 
@@ -241,48 +243,87 @@ def parse_json_output(text: str) -> object:
         return items
 
 
-def count_govulncheck(payload: object) -> int:
-    if isinstance(payload, list):
-        return sum(
-            1 for item in payload if isinstance(item, dict) and "finding" in item
-        )
-    if isinstance(payload, dict):
-        if isinstance(payload.get("Vulns"), list):
-            return len(payload["Vulns"])
-        if "finding" in payload:
-            return 1
-    return 0
+def _objects(items: object) -> list[dict]:
+    if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
+        raise ScanError("扫描结果缺少有效的记录列表")
+    return items
 
 
-def count_pip_audit(payload: object) -> int:
+def _severity(value: object) -> str:
+    level = value.strip().lower() if isinstance(value, str) else ""
+    if level == "moderate":
+        return "medium"
+    return level if level in SEVERITIES else "unknown"
+
+
+def _count_records(records: list[dict], counts: Counter | None) -> int:
+    if counts is not None:
+        counts.update(_severity(item.get("severity")) for item in records)
+    return len(records)
+
+
+def count_govulncheck(payload: object, counts: Counter | None = None) -> int:
+    if isinstance(payload, dict) and "Vulns" in payload:
+        return _count_records(_objects(payload["Vulns"]), counts)
+    messages = _objects(payload if isinstance(payload, list) else [payload])
+    findings = []
+    for item in messages:
+        if "finding" in item:
+            finding = item["finding"]
+            if not isinstance(finding, dict) or not isinstance(finding.get("osv"), str) or not finding["osv"]:
+                raise ScanError("Go 漏洞记录缺少标识")
+            findings.append(finding)
+        elif not any(isinstance(item.get(key), dict) for key in ("config", "progress", "osv", "sbom")):
+            raise ScanError("Go 扫描记录无效")
+    if not messages:
+        raise ScanError("Go 扫描结果为空")
+    return _count_records(findings, counts)
+
+
+def count_pip_audit(payload: object, counts: Counter | None = None) -> int:
     if not isinstance(payload, dict):
-        return 0
-    deps = payload.get("dependencies")
-    if not isinstance(deps, list):
-        return 0
+        raise ScanError("Python 依赖扫描结果无效")
     total = 0
-    for item in deps:
-        if isinstance(item, dict) and isinstance(item.get("vulns"), list):
-            total += len(item["vulns"])
+    for dep in _objects(payload.get("dependencies")):
+        if "vulns" not in dep and dep.get("skip_reason"):
+            continue
+        total += _count_records(_objects(dep.get("vulns")), counts)
     return total
 
 
-def count_npm_audit(payload: object) -> int:
-    if not isinstance(payload, dict):
-        return 0
-    vulns = payload.get("vulnerabilities")
-    if isinstance(vulns, dict):
-        return len(vulns)
+def count_npm_audit(payload: object, counts: Counter | None = None) -> int:
+    if not isinstance(payload, dict) or "error" in payload:
+        raise ScanError("Node.js 依赖扫描结果无效")
+    # npm 同时返回明细和汇总，沿用明细的计数口径，避免重复累加。
+    if "vulnerabilities" in payload:
+        vulns = payload["vulnerabilities"]
+        if not isinstance(vulns, dict):
+            raise ScanError("漏洞明细无效")
+        return _count_records(_objects(list(vulns.values())), counts)
     metadata = payload.get("metadata")
-    if isinstance(metadata, dict) and isinstance(metadata.get("vulnerabilities"), dict):
-        counts = metadata["vulnerabilities"]
-        total = counts.get("total")
-        if isinstance(total, int):
-            return total
-    return 0
+    levels = metadata.get("vulnerabilities") if isinstance(metadata, dict) else None
+    if not isinstance(levels, dict) or not levels or any(
+        type(n) is not int or n < 0 for n in levels.values()
+    ):
+        raise ScanError("漏洞统计缺失或无效")
+    if "total" not in levels and any(key not in (*SEVERITIES, "moderate") for key in levels):
+        raise ScanError("无法确定漏洞总数")
+    grouped = Counter()
+    for level, n in levels.items():
+        if level != "total":
+            grouped[_severity(level)] += n
+    classified = sum(grouped.values())
+    total = levels.get("total", classified)
+    remainder = total - classified
+    if remainder < 0:
+        raise ScanError("分级统计超过漏洞总数")
+    grouped["unknown"] += remainder
+    if counts is not None:
+        counts.update(grouped)
+    return total
 
 
-def run_govulncheck(source: Path, runner: Runner | None) -> list[dict]:
+def run_govulncheck(source: Path, runner: Runner | None, counts: Counter | None = None) -> list[dict]:
     require_command("govulncheck")
     modules = find_files(source, "go.mod")
     if not modules:
@@ -302,14 +343,14 @@ def run_govulncheck(source: Path, runner: Runner | None) -> list[dict]:
                 "govulncheck",
                 target=str(module.parent.relative_to(source)),
                 status="ran",
-                findings=count_govulncheck(payload),
+                findings=count_govulncheck(payload, counts),
                 output={"exit_code": result.returncode},
             )
         )
     return rows
 
 
-def run_pip_audit(source: Path, runner: Runner | None) -> list[dict]:
+def run_pip_audit(source: Path, runner: Runner | None, counts: Counter | None = None) -> list[dict]:
     require_command("pip-audit")
     uv_lock = source / "uv.lock"
     rows = []
@@ -353,7 +394,7 @@ def run_pip_audit(source: Path, runner: Runner | None) -> list[dict]:
                 "pip-audit",
                 target="uv.lock",
                 status="ran",
-                findings=count_pip_audit(payload),
+                findings=count_pip_audit(payload, counts),
                 output={"exit_code": result.returncode},
             )
         )
@@ -382,14 +423,14 @@ def run_pip_audit(source: Path, runner: Runner | None) -> list[dict]:
                 "pip-audit",
                 target=req.name,
                 status="ran",
-                findings=count_pip_audit(payload),
+                findings=count_pip_audit(payload, counts),
                 output={"exit_code": result.returncode},
             )
         )
     return rows
 
 
-def run_npm_audit(source: Path, runner: Runner | None) -> list[dict]:
+def run_npm_audit(source: Path, runner: Runner | None, counts: Counter | None = None) -> list[dict]:
     require_command("npm")
     locks = find_files(source, "package-lock.json")
     if not locks:
@@ -407,14 +448,16 @@ def run_npm_audit(source: Path, runner: Runner | None) -> list[dict]:
                 "npm-audit",
                 target=str(lock.parent.relative_to(source)),
                 status="ran",
-                findings=count_npm_audit(payload),
+                findings=count_npm_audit(payload, counts),
                 output={"exit_code": result.returncode},
             )
         )
     return rows
 
 
-def run_pnpm_audit(source: Path, pins: dict[str, str], runner: Runner | None) -> list[dict]:
+def run_pnpm_audit(
+    source: Path, pins: dict[str, str], runner: Runner | None, counts: Counter | None = None
+) -> list[dict]:
     require_command("corepack")
     lock = source / "pnpm-lock.yaml"
     if not lock.is_file():
@@ -438,7 +481,7 @@ def run_pnpm_audit(source: Path, pins: dict[str, str], runner: Runner | None) ->
             "pnpm-audit",
             target="pnpm-lock.yaml",
             status="ran",
-            findings=count_npm_audit(payload),
+            findings=count_npm_audit(payload, counts),
             output={"exit_code": result.returncode},
         )
     ]
@@ -466,16 +509,13 @@ def run_dart_outdated(source: Path, runner: Runner | None) -> list[dict]:
     if not (result.stdout or "").strip():
         raise ScanError(f"{source}: dart pub outdated produced no JSON")
     payload = parse_json_output(result.stdout)
-    packages = payload.get("packages") if isinstance(payload, dict) else None
+    packages = _objects(payload.get("packages") if isinstance(payload, dict) else None)
     outdated = 0
-    if isinstance(packages, list):
-        for item in packages:
-            if not isinstance(item, dict):
-                continue
-            current = item.get("current")
-            latest = item.get("latest")
-            if current != latest:
-                outdated += 1
+    for item in packages:
+        if "current" not in item or "latest" not in item:
+            raise ScanError("Dart 依赖缺少版本字段")
+        if item["current"] != item["latest"]:
+            outdated += 1
     return [
         record(
             "dart-outdated",
@@ -503,9 +543,16 @@ def run_syft(source: Path, destination: Path, runner: Runner | None) -> dict:
     )
     if result.returncode != 0 or not destination.is_file() or destination.stat().st_size < 2:
         raise ScanError(f"{source}: syft did not write an SBOM")
-    payload = json.loads(destination.read_text(encoding="utf-8"))
-    components = payload.get("components") if isinstance(payload, dict) else None
-    count = len(components) if isinstance(components, list) else 0
+    try:
+        payload = json.loads(destination.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError) as exc:
+        raise ScanError("无法解析 Syft 软件物料清单") from exc
+    if not isinstance(payload, dict) or payload.get("bomFormat") != "CycloneDX":
+        raise ScanError("Syft 软件物料清单格式无效")
+    components = _objects(payload.get("components"))
+    if any(not isinstance(c.get("name"), str) or not c["name"].strip() for c in components):
+        raise ScanError("软件物料清单缺少组件名称")
+    count = len(components)
     return record(
         "syft",
         target=".",
@@ -516,11 +563,11 @@ def run_syft(source: Path, destination: Path, runner: Runner | None) -> dict:
 
 
 SCANNERS = {
-    "govulncheck": lambda source, pins, runner: run_govulncheck(source, runner),
-    "pip-audit": lambda source, pins, runner: run_pip_audit(source, runner),
-    "npm-audit": lambda source, pins, runner: run_npm_audit(source, runner),
+    "govulncheck": lambda source, pins, runner, counts: run_govulncheck(source, runner, counts),
+    "pip-audit": lambda source, pins, runner, counts: run_pip_audit(source, runner, counts),
+    "npm-audit": lambda source, pins, runner, counts: run_npm_audit(source, runner, counts),
     "pnpm-audit": run_pnpm_audit,
-    "dart-outdated": lambda source, pins, runner: run_dart_outdated(source, runner),
+    "dart-outdated": lambda source, pins, runner, counts: run_dart_outdated(source, runner),
 }
 
 
@@ -530,6 +577,7 @@ def scan_repository(
     output: Path,
     pins: dict[str, str],
     runner: Runner | None,
+    counts: Counter | None = None,
 ) -> dict:
     if not source.is_dir():
         raise ScanError(f"{entry['name']}: source checkout is missing")
@@ -537,7 +585,7 @@ def scan_repository(
     rows: list[dict] = []
     kinds = [kind for kind in entry["scanners"] if kind != "syft"]
     for kind in kinds:
-        rows.extend(SCANNERS[kind](source, pins, runner))
+        rows.extend(SCANNERS[kind](source, pins, runner, counts))
     if "syft" in entry["scanners"]:
         sbom = output / "sbom" / f"{entry['name']}.cdx.json"
         rows.append(run_syft(source, sbom, runner))
@@ -619,7 +667,12 @@ def cmd_catalog(args: argparse.Namespace) -> int:
     if os.environ.get("GITHUB_OUTPUT"):
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
             handle.write(f"matrix={json.dumps({'include': payload['repositories']})}\n")
-    print(text)
+    if getattr(args, "json", False):
+        print(json.dumps({"ok": True, "repositories": len(payload["repositories"]),
+                          "required_kinds": catalog["required_kinds"],
+                          "minimum_scanner_runs": catalog["minimum_scanner_runs"]}))
+    else:
+        print(text)
     return 0
 
 
@@ -632,17 +685,31 @@ def cmd_scan(args: argparse.Namespace, runner: Runner | None = None) -> int:
     output.mkdir(parents=True, exist_ok=True)
     (output / "sbom").mkdir(parents=True, exist_ok=True)
     reports = []
+    counts = Counter(dict.fromkeys(SEVERITIES, 0)) if getattr(args, "json", False) else None
     for entry in catalog["repositories"]:
         reports.append(
-            scan_repository(entry, sources / entry["name"], output, pins, runner)
+            scan_repository(entry, sources / entry["name"], output, pins, runner, counts)
         )
     enforce_floor(catalog, reports)
-    write_report(output, catalog, reports)
+    summary = write_report(output, catalog, reports)
+    if counts is not None:
+        print(json.dumps({
+            "ok": True, "repositories": summary["repositories"], "scanner_runs": summary["scanner_runs"],
+            "findings_count": summary["findings_count"], "vulnerability_count": sum(counts.values()),
+            "severity_counts": counts,
+        }, sort_keys=True))
     return 0
 
 
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description=__doc__)
+def build_parser(json_output: bool = False) -> argparse.ArgumentParser:
+    class Parser(argparse.ArgumentParser):
+        def error(self, message):
+            if json_output:
+                print(json.dumps({"ok": False, "error": "命令行参数无效"}, ensure_ascii=False))
+                self.exit(2)
+            super().error(message)
+
+    parser = Parser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
     catalog = sub.add_parser("catalog", help="validate the catalog and print the repo list")
     catalog.add_argument("--catalog", default=str(DEFAULT_CATALOG))
@@ -655,16 +722,24 @@ def build_parser() -> argparse.ArgumentParser:
     scan.add_argument("--sources", required=True)
     scan.add_argument("--output", required=True)
     scan.set_defaults(func=cmd_scan)
+    for command in (parser, catalog, scan):
+        command.add_argument("--json", action="store_true", default=argparse.SUPPRESS,
+                             help="以 JSON 输出诊断摘要")
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = build_parser()
+    parser = build_parser("--json" in (sys.argv[1:] if argv is None else argv))
     args = parser.parse_args(argv)
     try:
         return args.func(args)
-    except ScanError as exc:
-        print(f"weekly-vuln-scan: {exc}", file=sys.stderr)
+    except (ScanError, OSError, ValueError, RecursionError, subprocess.SubprocessError) as exc:
+        if getattr(args, "json", False):
+            error = "扫描目录无效" if args.command == "catalog" else "扫描失败，请检查输入和扫描工具"
+            print(json.dumps({"ok": False, "error": error}, ensure_ascii=False))
+        else:
+            error = str(exc) if isinstance(exc, ScanError) else "无法读取扫描输入或执行扫描"
+            print(f"weekly-vuln-scan: {error}", file=sys.stderr)
         return 2
 
 
