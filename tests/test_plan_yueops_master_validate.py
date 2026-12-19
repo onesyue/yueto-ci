@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import importlib.util
+import json
+import os
+import subprocess
 import sys
+import tempfile
 import unittest
 from unittest import mock
 from pathlib import Path
@@ -117,6 +121,47 @@ class PlanYueopsMasterValidateTest(unittest.TestCase):
         after = before + [{"databaseId": 2, "displayTitle": title}]
         self.assertEqual(self.find_run.find_run(title, before, after), 2)
         self.assertIsNone(self.find_run.find_run(title, before, before))
+        self.assertIsNone(self.find_run.find_run(title, before, after + [
+            {"databaseId": 3, "displayTitle": title},
+        ]))
+
+    def test_dispatch_run_lookup_requires_runner_temp(self) -> None:
+        title = "Build & publish images yueops " + "c" * 40
+        env = os.environ | {"TITLE": title}
+        env.pop("RUNNER_TEMP", None)
+        with tempfile.TemporaryDirectory() as directory:
+            temp = Path(directory)
+            (temp / "before-runs.json").write_text("[]")
+            (temp / "after-runs.json").write_text(json.dumps([
+                {"databaseId": 2, "displayTitle": title},
+            ]))
+            result = subprocess.run(
+                [sys.executable, str(SCRIPTS / "find-dispatched-workflow-run.py")],
+                cwd=temp, env=env, capture_output=True, text=True,
+            )
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("RUNNER_TEMP are required", result.stderr)
+        self.assertEqual(result.stdout, "")
+
+    def test_dispatch_run_lookup_fails_on_malformed_list(self) -> None:
+        title = "Build & publish images yueops " + "c" * 40
+        with tempfile.TemporaryDirectory() as directory:
+            temp = Path(directory)
+            env = os.environ | {"TITLE": title, "RUNNER_TEMP": directory}
+            (temp / "before-runs.json").write_text("[]")
+            after = temp / "after-runs.json"
+            for payload in ("{", '[null]', json.dumps([
+                {"databaseId": True, "displayTitle": title},
+            ]), json.dumps([{"displayTitle": title}])):
+                with self.subTest(payload=payload):
+                    after.write_text(payload)
+                    result = subprocess.run(
+                        [sys.executable, str(SCRIPTS / "find-dispatched-workflow-run.py")],
+                        env=env, capture_output=True, text=True,
+                    )
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertIn("malformed run list", result.stderr)
+                    self.assertEqual(result.stdout, "")
 
     def test_select_existing_prefers_a_successful_run_for_the_same_sha(self) -> None:
         source = "c" * 40
@@ -217,4 +262,27 @@ class PlanYueopsMasterValidateTest(unittest.TestCase):
         branch = workflow.split("failed\\ [1-9]*)", 1)[1].split(";;", 1)[0]
         self.assertIn("exit 1", branch)
         self.assertNotIn("gh workflow run", branch)
+
+    def test_select_existing_attaches_to_a_requested_run(self) -> None:
+        source = "c" * 40
+        row = {"databaseId": 42, "displayTitle": f"Build & publish images yueops {source}",
+               "status": "requested", "conclusion": ""}
+        self.assertEqual(self.select_existing.select(source, [row]), ("pending", 42))
+
+    def test_select_existing_fails_on_incomplete_run_records(self) -> None:
+        source = "c" * 40
+        row = {"databaseId": 42, "displayTitle": f"Build & publish images yueops {source}",
+               "status": "completed", "conclusion": "success"}
+        for bad_row in (None, row | {"databaseId": True}, row | {"displayTitle": None},
+                        row | {"status": ""}, row | {"conclusion": ""},
+                        row | {"conclusion": []}):
+            with self.subTest(record=bad_row):
+                result = subprocess.run(
+                    [sys.executable, str(SCRIPTS / "select-existing-yueops-validate-run.py"),
+                     "--source", source],
+                    input=json.dumps([bad_row]), capture_output=True, text=True,
+                )
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("malformed run list", result.stderr)
+                self.assertEqual(result.stdout, "")
 
