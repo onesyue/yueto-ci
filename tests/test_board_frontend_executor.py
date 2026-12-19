@@ -346,6 +346,36 @@ if os.getenv('FORGE_OUTPUT'): print('layout=evil\\nvisual=bootstrapped')
             self.assertIn('invalid phase result', result.stderr)
         self.assertEqual(list(self.temp.iterdir()), [])
 
+    def test_offline_phase_summary_never_runs_source_or_writes_workflow_output(self):
+        marker = self.temp / 'result'
+        for value, status, expected, result in (
+                ('layout=workspace\n', 0, 0, 'layout=workspace'),
+                ('layout=workspace\n', 19, 19, 'layout=workspace'),
+                ('layout=workspace', 0, 2, None), ('layout=', 19, 19, None),
+                ('', -15, 143, None), (None, 0, 2, None), (None, 23, 23, None)):
+            with self.subTest(value=value, status=status):
+                marker.unlink(missing_ok=True)
+                if value is not None:
+                    marker.write_text(value)
+                command = [sys.executable, str(ADAPTER), 'frontends', '--frontend-phase', 'prepare',
+                           '--summary-json', str(marker), '--exit-code', str(status)]
+                process = subprocess.run(command, capture_output=True, check=False,
+                                         env={'PATH': '', 'GITHUB_OUTPUT': str(self.output)})
+                self.assertEqual(process.returncode, expected, process.stderr)
+                summary = {'role': 'frontends', 'phase': 'prepare', 'result': result, 'exit_code': expected}
+                self.assertEqual(process.stdout, (json.dumps(summary, sort_keys=True) + '\n').encode())
+                self.assertFalse(self.output.exists())
+                self.assertFalse(self.log.exists())
+
+    def test_signal_with_partial_result_preserves_shell_status(self):
+        script = self.policy / 'scripts/board-validation.sh'
+        script.write_text('while [ "$1" != --result ]; do shift; done\n'
+                          'printf "layout=work" > "$2"\nkill -TERM "$$"\n')
+        result, _, output = self.run_phase()
+        self.assertEqual(result.returncode, 143)
+        self.assertEqual(output, '')
+        self.assertIn('invalid phase result', result.stderr)
+
     def test_existing_or_foreign_result_is_refused_before_source_execution(self):
         directory = Path(tempfile.mkdtemp(prefix='board-frontend.', dir=self.temp))
         result = directory / 'result'

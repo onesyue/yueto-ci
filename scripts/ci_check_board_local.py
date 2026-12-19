@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import shutil
 import shlex
+import stat
 import subprocess
 import sys
 
@@ -24,6 +25,7 @@ from ci_constants import (
     POSTGRES_PORT,
 )
 
+BOARD_ROLES = {'quality', 'race', 'postgres', 'migration', 'frontends', 'components', 'e2e'}
 STEPS = {
     'postgres': 'Validate YueBoard PostgreSQL integration',
     'migration': 'Validate YueBoard PostgreSQL module and migration integration',
@@ -128,15 +130,77 @@ def plan(policy: Path, source_sha: str, output: Path) -> list[str]:
     value = json.loads(authorized)
     rows = value['validation_matrix']
     roles = [row['board_role'] for row in rows]
-    if len(roles) != 7 or len(set(roles)) != 7 or any(
+    if len(roles) != len(BOARD_ROLES) or set(roles) != BOARD_ROLES or any(
             row['repo'] != 'onesyue/yueboard' or row['validation'] != 'yueboard' or row['ref'] != source_sha
-            or not re.fullmatch(r'[a-z0-9]+', row['board_role']) for row in rows):
+            for row in rows):
         raise ValueError('native Board role matrix identity differs')
     # Local Board validation only executes the role matrix.
     value['matrix'] = []
     value['has_builds'] = False
     (output / 'targets.json').write_text(json.dumps(value, indent=2) + '\n')
     return roles
+
+
+def read_artifact(path: Path) -> bytes:
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(descriptor, 'rb') as handle:
+        info = os.fstat(handle.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(f'expected regular file: {path.name}')
+        data = handle.read()
+        if len(data) != info.st_size:
+            raise ValueError(f'artifact changed during read: {path.name}')
+        return data
+
+
+def role_evidence(job: Path, code: int, source: str, policy: str) -> tuple[dict, list[str]]:
+    if job.is_symlink():
+        raise ValueError('unexpected symlink for role: ' + job.name)
+    log = read_artifact(job / 'role.log')
+    # Docker start alone writes a container ID, even if the role log was lost.
+    if not log.endswith(b'\n') or not log.strip() or re.fullmatch(rb'[0-9a-f]{64}\n', log):
+        raise ValueError('role log empty or truncated: ' + job.name)
+    result = json.loads(read_artifact(job / 'role-result.json'))
+    expected = {'role': job.name, 'source': source, 'policy': policy}
+    if (not isinstance(result, dict) or any(result.get(k) != v for k, v in expected.items())
+            or type(code) is not int or not 0 <= code <= 255
+            or type(result.get('exit_code')) is not int or result['exit_code'] != code
+            or type(result.get('complete')) is not bool):
+        raise ValueError('role lifecycle receipt differs: ' + job.name)
+    if result['complete']:
+        validation = result.get('validation_exit_code', code)
+        if code == 2 or result.get('infrastructure_errors') or type(validation) is not int or validation != code:
+            raise ValueError('inconsistent validation status: ' + job.name)
+    return result, failure_ids(log.decode('utf-8', errors='replace'), 'yueboard')
+
+
+def summary_json(output: Path) -> dict:
+    """Reconcile the saved run with its role receipts and logs without executing a plan."""
+    state = json.loads(read_artifact(output / 'execution.json'))
+    if not isinstance(state, dict) or not isinstance(state.get('roles'), list) or (
+            sorted(state['roles']) != sorted(BOARD_ROLES)):
+        raise ValueError('invalid Board roles')
+    codes, outcomes = state['exit_codes'], state['outcomes']
+    if any(not isinstance(rows, dict) or set(rows) != BOARD_ROLES for rows in (codes, outcomes)):
+        raise ValueError('incomplete Board receipts')
+    source, policy = outcomes['quality']['source'], outcomes['quality']['policy']
+    if not all(re.fullmatch(r'[a-f0-9]{40}', sha) for sha in (source, policy)):
+        raise ValueError('invalid Board revision')
+    failures = []
+    for role in state['roles']:
+        result, diagnostics = role_evidence(output / role, codes[role], source, policy)
+        # A plain dict comparison treats JSON booleans as integer exit codes.
+        if json.dumps(result, sort_keys=True) != json.dumps(outcomes[role], sort_keys=True):
+            raise ValueError('inconsistent Board outcome: ' + role)
+        failures.extend(diagnostics)
+    unique_failures = list(dict.fromkeys(failures))
+    complete = all(row['complete'] for row in outcomes.values())
+    expected = ''.join(item + '\n' for item in unique_failures).encode()
+    if state['complete'] is not complete or read_artifact(output / 'failures.txt') != expected:
+        raise ValueError('inconsistent Board summary')
+    code = 2 if not complete else int(any(codes.values()) or bool(failures))
+    return {'repo': 'yueboard', 'source': source, 'policy': policy, 'complete': complete,
+            'exit_code': code, 'exit_codes': codes, 'failure_count': len(unique_failures)}
 
 
 def run(source: Path, policy: Path, source_sha: str, policy_sha: str, output: Path) -> int:
@@ -181,14 +245,8 @@ def run(source: Path, policy: Path, source_sha: str, policy_sha: str, output: Pa
         command += [image, 'bash', str(policy / 'scripts/ci-check-board-container.sh')]
         log = job / 'role.log'
         statuses[role] = execute_container(command, log, job / 'container.json')
-        if not log.is_file() or not log.stat().st_size:
-            raise ValueError('role log missing or empty: ' + role)
-        result = json.loads((job / 'role-result.json').read_text())
-        expected = {'role': role, 'source': source_sha, 'policy': policy_sha}
-        if any(result.get(k) != v for k, v in expected.items()) or result.get('exit_code') != statuses[role] or type(result.get('complete')) is not bool:
-            raise ValueError('role lifecycle receipt differs')
-        outcomes[role] = result
-        failures.extend(failure_ids(log.read_text(errors='replace'), 'yueboard'))
+        outcomes[role], diagnostics = role_evidence(job, statuses[role], source_sha, policy_sha)
+        failures.extend(diagnostics)
         summary.write_text(json.dumps({'complete': False, 'roles': roles, 'exit_codes': statuses}) + '\n')
     complete = len(outcomes) == len(roles) and all(row['complete'] for row in outcomes.values())
     summary.write_text(json.dumps({'complete': complete, 'roles': roles, 'exit_codes': statuses, 'outcomes': outcomes}) + '\n')
@@ -201,15 +259,28 @@ def run(source: Path, policy: Path, source_sha: str, policy_sha: str, output: Pa
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--summary-json', type=Path, metavar='DIR',
+                        help='summarize a saved Board output directory offline and exit')
     for name in ('source', 'policy', 'output'):
-        parser.add_argument('--' + name, type=Path, required=True)
+        parser.add_argument('--' + name, type=Path)
     for name in ('source-sha', 'policy-sha'):
-        parser.add_argument('--' + name, required=True)
+        parser.add_argument('--' + name)
     args = parser.parse_args()
+    inputs = (args.source, args.policy, args.output, args.source_sha, args.policy_sha)
+    if args.summary_json is not None and any(value is not None for value in inputs):
+        parser.error('--summary-json takes only the saved output directory')
+    if args.summary_json is None and None in inputs:
+        parser.error('execution requires --source, --policy, --output, --source-sha and --policy-sha')
     try:
+        if args.summary_json is not None:
+            summary = summary_json(args.summary_json)
+            print(json.dumps(summary, sort_keys=True))
+            return summary['exit_code']
         return run(args.source.resolve(), args.policy.resolve(), args.source_sha, args.policy_sha, args.output.resolve())
-    except (OSError, ValueError, KeyError, ImportError, subprocess.SubprocessError) as error:
+    except (OSError, ValueError, TypeError, KeyError, ImportError, subprocess.SubprocessError) as error:
         print(f'ci-check: Board infrastructure failure: {error}', file=sys.stderr)
+        if args.summary_json is not None:
+            print(json.dumps({'complete': False, 'exit_code': 2, 'repo': 'yueboard'}))
         return 2
 
 

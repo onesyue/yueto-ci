@@ -1,5 +1,7 @@
 """Real Git histories exercise the same selector used by public validation."""
 from workflow_source import workflow_text
+import importlib.util
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -10,6 +12,10 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 SELECTOR = ROOT / "scripts/changed-migrations.py"
 SQL = "telegram-bot/yue/migrations/223_fixture.sql"
+SPEC = importlib.util.spec_from_file_location("changed_migrations", SELECTOR)
+assert SPEC and SPEC.loader
+MIGRATIONS = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(MIGRATIONS)
 
 
 class ChangedMigrationsTest(unittest.TestCase):
@@ -37,10 +43,50 @@ class ChangedMigrationsTest(unittest.TestCase):
         self.git("commit", "-qm", "fixture", "--no-verify")
         return self.git("rev-parse", "HEAD")
 
-    def select(self, base=None):
+    def select(self, base=None, *options):
         return subprocess.run([sys.executable, str(SELECTOR), "--repo", str(self.repo),
-                               "--base", self.base if base is None else base],
+                               "--base", self.base if base is None else base, *options],
                               capture_output=True, timeout=10)
+
+    def test_summary_classifies_changes_without_altering_nul_paths(self):
+        self.write(SQL, "SELECT 1;\n")
+        base = self.commit()
+        added = SQL.replace("223_fixture", "222_two words\nhere")
+        self.write(added, "SELECT 2;\n")
+        self.write(SQL, "SELECT 3;\n")
+        head = self.commit()
+        result = self.select(base, "--summary-json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, self.select(base, "--summary-json").stdout)
+        self.assertEqual(json.loads(result.stdout), {
+            "base": base, "head": head, "risk": "high",
+            "changes": [{"path": added, "status": "A", "risk": "low"},
+                        {"path": SQL, "status": "M", "risk": "high"}],
+        })
+        self.assertEqual(self.select(base).stdout, (added + "\0" + SQL + "\0").encode())
+        self.assertEqual(json.loads(self.select(head, "--summary-json").stdout)["risk"], "none")
+
+    def test_diff_rejects_malformed_records_before_checking_files(self):
+        valid = b"A\0" + SQL.encode() + b"\0"
+        for tail in (b"M\0", b"M\0name", b"\0", b"M\0\0", b"M\0\xff\0", valid,
+                     b"X\0" + SQL.encode() + b"\0", b"R100\0old\0new\0",
+                     b"M\0/tmp/x.sql\0", b"A\0elsewhere.sql\0",
+                     b"M\0telegram-bot/yue/migrations/../x.sql\0",
+                     b"M\0telegram-bot/yue/migrations/x.txt\0"):
+            with self.subTest(tail=tail), self.assertRaises(ValueError):
+                MIGRATIONS.parse_diff(valid + tail)
+        self.assertEqual(MIGRATIONS.parse_diff(b""), [])
+
+    def test_review_only_changes_never_emit_partial_summary(self):
+        self.write(SQL, "SELECT 1;\n")
+        base = self.commit()
+        (self.repo / SQL).unlink()
+        self.write(SQL.replace("223", "222"), "SELECT 2;\n")
+        self.commit()
+        result = self.select(base, "--summary-json")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(b"deletion", result.stderr)
+        self.assertEqual(result.stdout, b"")
 
     def test_whole_batch_with_final_non_sql_commit(self):
         self.write(SQL, "SELECT 1;\n")

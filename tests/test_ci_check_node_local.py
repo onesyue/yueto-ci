@@ -131,12 +131,16 @@ class NodeLocal(unittest.TestCase):
             path.mkdir()
         self.env = {'PATH': os.environ['PATH'], 'HOME': str(self.home)}
 
-    def execute(self, system='Linux', failures=None, missing=None):
+    def execute(self, system='Linux', failures=None, missing=None, damage=None):
         calls = []
         def record(command, *, cwd, env, stdout, stderr):
             self.assertEqual(cwd, self.source)
             name = Path(stdout.name).stem
             calls.append((name, list(map(str, command)), env.copy()))
+            if damage:
+                stdout.write('started\n')
+                stdout.flush()
+                damage(Path(stdout.name))
             return subprocess.CompletedProcess(command, (failures or {}).get(name, 0))
 
         # Keep the real workflow planner and JSON decoding. Stub only role
@@ -221,6 +225,51 @@ class NodeLocal(unittest.TestCase):
         rc, calls, _ = self.execute(failures={'dependencies': 1})
         self.assertEqual(rc, 2)
         self.assertEqual([name for name, _, _ in calls], ['dependencies'])
+
+    def test_role_log_removed_or_truncated_during_execution(self):
+        for damage in (Path.unlink, lambda path: path.write_bytes(b'')):
+            with self.subTest(damage=damage), self.assertRaises((OSError, ValueError)):
+                self.execute(damage=damage)
+
+    def test_offline_summary_matches_live_exit_codes(self):
+        log = self.root / 'node.log'
+        for system, failures, expected in (
+                ('Linux', {}, 0), ('Darwin', {}, 3), ('Linux', {'contract': 1}, 1),
+                ('Linux', {'dependencies': 1}, 2), ('Linux', {'contract': 2}, 2),
+                ('Linux', {'verify-fork-tags': 2}, 1), ('Linux', {'verify-fork-tags': -15}, 2),
+                ('Linux', {'hy2': 17}, 1), ('Linux', {'hy2': 2, 'vless': 1}, 2),
+                ('Linux', {'hy2': 1, 'vless': -9}, 2)):
+            with self.subTest(system=system, failures=failures):
+                code, calls, transcript = self.execute(system, failures)
+                self.assertEqual(code, expected)
+                if 'hy2' in failures:
+                    self.assertEqual(calls[-1][0], 'vless')
+                log.write_text(transcript)
+                result = self.summarize(log, expected)
+                self.assertEqual(result['exit_codes'], {name: failures.get(name, 0) for name, *_ in calls})
+                self.assertEqual(result['skipped'], ['dependencies', 'hy2', 'vless'] if system == 'Darwin' else [])
+
+    def summarize(self, log, expected):
+        result = subprocess.run([sys.executable, str(ROOT / 'scripts/ci_check_node_local.py'),
+                                 '--summary-json', str(log)], capture_output=True, env={'PATH': ''}, check=False)
+        self.assertEqual(result.returncode, expected, result.stderr)
+        self.assertNotIn(str(self.root).encode(), result.stdout)
+        summary = json.loads(result.stdout)
+        self.assertEqual(summary['exit_code'], expected)
+        self.assertEqual(summary['complete'], expected in (0, 1))
+        self.assertEqual(result.stdout, (json.dumps(summary, sort_keys=True) + '\n').encode())
+        return summary
+
+    def test_missing_truncated_or_contradictory_transcript_is_incomplete(self):
+        log = self.root / 'node.log'
+        self.summarize(log, 2)
+        _, _, good = self.execute()
+        for bad in ('', good[:-1], good[:good.index('PASS vless')], good + 'PASS hy2 rc=0\n',
+                    good.replace('PASS hy2', 'FAIL hy2'), good.replace('rc=0', 'rc=17'),
+                    good.replace('vless', 'unknown'), good.replace('PASS contract', 'SKIP-PLATFORM contract')):
+            with self.subTest(bad=bad):
+                log.write_text(bad)
+                self.summarize(log, 2)
 
 
 if __name__ == '__main__':

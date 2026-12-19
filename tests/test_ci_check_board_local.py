@@ -103,7 +103,9 @@ class BoardLocal(unittest.TestCase):
                 with self.assertRaises(ValueError): LOCAL.plan(ROOT, 'a'*40, Path(directory))
 
     def test_outer_records_all_roles_but_infrastructure_is_incomplete(self):
-        for mode in ('pass', 'source-fail', 'infra', 'missing-log', 'missing-result', 'wrong-result'):
+        invalid = ('missing-log', 'empty-log', 'truncated-log', 'missing-result', 'wrong-result',
+                   'truncated-result', 'boolean-code', 'reserved-code', 'non-object', 'wrong-validation-code')
+        for mode in ('pass', 'source-fail', 'infra', *invalid):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 source, policy, output = root/'source', root/'policy', root/'output'
@@ -112,17 +114,25 @@ class BoardLocal(unittest.TestCase):
                 commands = []
                 stdout = io.StringIO()
                 diagnostic = 'internal/platform/entrysalt/delivery.go:168:3: redundant nil check (S1009)'
-                def execute(command, log, receipt):
+                def execute(command, log, receipt, mode=mode, commands=commands, diagnostic=diagnostic):
                     commands.append(command)
                     role = log.parent.name
-                    if mode != 'missing-log': log.write_text(diagnostic + '\n' + diagnostic + '\n' if mode == 'source-fail' and role == 'quality' else 'role executed\n')
-                    code = 17 if mode == 'source-fail' and role == 'quality' else 2 if mode == 'infra' else 0
+                    failed = mode == 'source-fail' and role == 'quality'
+                    if mode != 'missing-log':
+                        text = (diagnostic + '\n') * 2 if failed else 'role executed\n'
+                        log.write_text({'empty-log': ' \n', 'truncated-log': 'started\npartial'}.get(mode, text))
+                    code = 17 if failed else 2 if mode in ('infra', 'reserved-code') else 0
                     if mode != 'missing-result':
-                        (log.parent/'role-result.json').write_text(json.dumps({'role': 'other' if mode == 'wrong-result' else role,
-                            'source': 'a'*40, 'policy': 'b'*40, 'complete': mode != 'infra', 'exit_code': code}))
+                        row = {'role': 'other' if mode == 'wrong-result' else role,
+                               'source': 'a'*40, 'policy': 'b'*40, 'complete': mode != 'infra',
+                               'exit_code': False if mode == 'boolean-code' else code}
+                        if mode == 'wrong-validation-code':
+                            row['validation_exit_code'] = 17
+                        invalid_json = {'truncated-result': '{"role":', 'non-object': 'null'}
+                        (log.parent / 'role-result.json').write_text(invalid_json.get(mode, json.dumps(row)))
                     return code
                 with contextlib.redirect_stdout(stdout), patch.object(LOCAL, 'checkout'), patch.object(LOCAL, 'plan', return_value=roles), patch.object(LOCAL, 'workflow_contract', return_value={}), patch.object(LOCAL.subprocess, 'check_output', return_value='c'*40 + '\n') as resolution, patch.object(LOCAL, 'execute_container', side_effect=execute), patch.object(LOCAL.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0)):
-                    if mode.startswith('missing') or mode == 'wrong-result':
+                    if mode in invalid:
                         with self.assertRaises((OSError, ValueError)): LOCAL.run(source, policy, 'a'*40, 'b'*40, output)
                     else:
                         code = LOCAL.run(source, policy, 'a'*40, 'b'*40, output)
@@ -133,6 +143,10 @@ class BoardLocal(unittest.TestCase):
                         expected_failures = diagnostic + '\n' if mode == 'source-fail' else ''
                         self.assertEqual(stdout.getvalue(), expected_failures)
                         self.assertEqual((output/'failures.txt').read_text(), expected_failures)
+                        offline = LOCAL.summary_json(output)
+                        self.assertEqual(offline['exit_code'], code)
+                        self.assertEqual(offline['exit_codes'], state['exit_codes'])
+                        self.assertEqual(offline['failure_count'], int(bool(expected_failures)))
                 self.assertEqual(resolution.call_count, 1)
                 self.assertEqual(resolution.call_args.args[0][-1], 'resolve-yueboard-ref')
                 for command in commands:
@@ -143,6 +157,51 @@ class BoardLocal(unittest.TestCase):
                     self.assertEqual(len(mounts), 3)
                     self.assertTrue(mounts[0].endswith(':ro') and mounts[1].endswith(':ro'))
                     self.assertNotIn(f'{output}:{output}:rw', mounts)
+
+    def test_offline_summary_does_not_execute_or_trust_truncated_evidence(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            roles = ['quality', 'race', 'postgres', 'migration', 'frontends', 'components', 'e2e']
+            outcomes = {}
+            for role in roles:
+                job = output / role
+                job.mkdir()
+                outcomes[role] = {'role': role, 'source': 'a'*40, 'policy': 'b'*40, 'exit_code': 0, 'complete': True}
+                (job / 'role-result.json').write_text(json.dumps(outcomes[role]))
+                (job / 'role.log').write_text('role executed\n')
+            receipt = output / 'execution.json'
+            state = {'complete': True, 'roles': roles, 'exit_codes': dict.fromkeys(roles, 0), 'outcomes': outcomes}
+            receipt.write_text(json.dumps(state))
+            (output / 'failures.txt').write_text('')
+
+            def summary(code):
+                result = subprocess.run([sys.executable, str(ROOT / 'scripts/ci_check_board_local.py'),
+                                         '--summary-json', directory], env={'PATH': ''}, capture_output=True, check=False)
+                self.assertEqual(result.returncode, code, result.stderr)
+                self.assertEqual(json.loads(result.stdout)['exit_code'], code)
+                return result.stdout
+
+            first = summary(0)
+            roles.reverse()
+            receipt.write_text(json.dumps(state, sort_keys=True))
+            self.assertEqual(first, summary(0))
+            self.assertNotIn(directory.encode(), first)
+            for name in ('quality/role.log', 'quality/role-result.json', 'failures.txt', 'execution.json'):
+                with self.subTest(name=name):
+                    path = output / name
+                    saved = path.read_bytes()
+                    path.unlink()
+                    summary(2)
+                    path.write_bytes(b'partial')
+                    summary(2)
+                    path.write_bytes(saved)
+            outcomes['quality']['complete'] = 1
+            receipt.write_text(json.dumps(state))
+            summary(2)
+            outcomes['quality']['complete'] = True
+            state['exit_codes']['quality'] = False
+            receipt.write_text(json.dumps(state))
+            summary(2)
 
 
 class BoardRole(unittest.TestCase):
