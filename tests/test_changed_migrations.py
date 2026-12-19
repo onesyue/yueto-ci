@@ -1,11 +1,12 @@
 """Real Git histories exercise the same selector used by public validation."""
-from workflow_source import workflow_text
-import os
-from pathlib import Path
+import json
 import subprocess
 import sys
 import tempfile
 import unittest
+from pathlib import Path
+
+from workflow_source import workflow_text
 
 ROOT = Path(__file__).resolve().parents[1]
 SELECTOR = ROOT / "scripts/changed-migrations.py"
@@ -37,10 +38,12 @@ class ChangedMigrationsTest(unittest.TestCase):
         self.git("commit", "-qm", "fixture", "--no-verify")
         return self.git("rev-parse", "HEAD")
 
-    def select(self, base=None):
-        return subprocess.run([sys.executable, str(SELECTOR), "--repo", str(self.repo),
-                               "--base", self.base if base is None else base],
-                              capture_output=True, timeout=10)
+    def select(self, base=None, *, repo=None, as_json=False):
+        args = [sys.executable, str(SELECTOR), "--repo", str(repo or self.repo),
+                "--base", self.base if base is None else base]
+        if as_json:
+            args.append("--json")
+        return subprocess.run(args, cwd=self.repo, check=False, capture_output=True, timeout=10)
 
     def test_whole_batch_with_final_non_sql_commit(self):
         self.write(SQL, "SELECT 1;\n")
@@ -50,7 +53,30 @@ class ChangedMigrationsTest(unittest.TestCase):
         result = self.select()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, SQL.encode() + b"\0")
-        self.assertEqual(self.select(self.git("rev-parse", "HEAD^")).stdout, b"")
+        empty = self.select(self.git("rev-parse", "HEAD^"))
+        self.assertEqual(empty.returncode, 0, empty.stderr)
+        self.assertEqual(empty.stdout, b"")
+
+    def test_relative_root_selects_sql_and_subdirectory_cannot_hide_it(self):
+        self.write(SQL, "SELECT 1;\n")
+        self.commit()
+        result = self.select(repo=".", as_json=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), {"base": self.base, "count": 1, "paths": [SQL]})
+        below_root = self.select(repo="telegram-bot", as_json=True)
+        self.assertEqual(below_root.returncode, 1)
+        self.assertEqual(below_root.stdout, b"")
+
+    def test_symlinked_migration_directory_cannot_substitute_identical_bytes(self):
+        self.write(SQL, "SELECT 1;\n")
+        self.commit()
+        migrations = (self.repo / SQL).parent
+        moved = migrations.rename(self.repo / "moved")
+        migrations.symlink_to(moved, target_is_directory=True)
+        result = self.select()
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, b"")
+        self.assertIn(b"regular file", result.stderr)
 
     def test_invalid_missing_or_non_ancestor_base_fails_without_paths(self):
         self.git("checkout", "-qb", "side")
@@ -81,7 +107,11 @@ class ChangedMigrationsTest(unittest.TestCase):
     def test_zero_changes_is_only_green_with_verified_base(self):
         result = self.select()
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, b"")
         self.assertIn(b"0 changed", result.stderr)
+        summary = self.select(as_json=True)
+        self.assertEqual(summary.returncode, 0, summary.stderr)
+        self.assertEqual(json.loads(summary.stdout), {"base": self.base, "count": 0, "paths": []})
 
     def test_workflow_invokes_selector_before_reading_output(self):
         workflow = workflow_text()

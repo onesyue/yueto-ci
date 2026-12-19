@@ -1,21 +1,20 @@
 """Exercise the actual W12 immutable handoff and its workflow consumers."""
 
 import copy
-import importlib.util
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
-
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 from pytest_shards.support import workflow_identity
 
 RECEIPT = ROOT / "scripts/candidate-receipt.py"
+ARTIFACT = ROOT / "scripts/candidate-artifact.py"
 WORKFLOW = ROOT / ".github/workflows/build.yml"
 
 
@@ -30,12 +29,22 @@ class CandidateReceiptTest(unittest.TestCase):
                         GITHUB_RUN_ID="123", GITHUB_RUN_ATTEMPT="2",
                         CANDIDATE_DIGEST="sha256:" + "c" * 64)
 
-    def cli(self, operation, env=None):
-        return subprocess.run([sys.executable, str(RECEIPT), operation, str(self.path)],
-                              env=env or self.env, text=True, capture_output=True, timeout=10)
+    def cli(self, operation, *args, env=None, path="candidate.json"):
+        return subprocess.run([sys.executable, str(RECEIPT), operation, path, *args],
+                              cwd=self.path.parent, env=env or self.env, text=True, check=False,
+                              capture_output=True, timeout=10)
+
+    def offline(self, *args):
+        return subprocess.run(
+            [sys.executable, str(ARTIFACT), "select", "--family", "candidate",
+             "--run-id", "123", "--run-attempt", "4", "--service", "yue-node",
+             "--receipt", "./candidate.json", "--json", *args],
+            cwd=self.path.parent, env={"PATH": ""}, check=False, text=True, capture_output=True, timeout=10)
 
     def test_actual_producer_consumer_round_trip_and_no_overwrite(self):
-        self.assertEqual(self.cli("write").returncode, 0)
+        written = self.cli("write")
+        self.assertEqual(written.returncode, 0, written.stderr)
+        self.assertEqual(written.stdout, "")
         original = self.path.read_bytes()
         self.assertNotEqual(self.cli("write").returncode, 0)
         self.assertEqual(self.path.read_bytes(), original)
@@ -62,8 +71,89 @@ class CandidateReceiptTest(unittest.TestCase):
                 result = self.cli("read")
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(result.stdout, "")
-        self.path.write_text("{")
-        self.assertNotEqual(self.cli("read").returncode, 0)
+
+    def test_corrupt_or_ambiguous_receipt_never_emits_a_summary(self):
+        self.assertEqual(self.cli("write").returncode, 0)
+        valid = json.loads(self.path.read_text())
+        invalid = [b"{", b"\xff", b"[" * 2000, b'{"digest":"bad",' + self.path.read_bytes()[1:]]
+        for field in ("source_sha", "workflow_sha"):
+            invalid.append(json.dumps({k: v for k, v in valid.items() if k != field}).encode())
+        for change in ({"schema": True}, {"schema": 1.0}, {"run_attempt": 2}):
+            invalid.append(json.dumps({**valid, **change}).encode())
+        for index, raw in enumerate(invalid):
+            with self.subTest(index=index):
+                self.path.write_bytes(raw)
+                result = self.cli("read", "--json", env={**self.env, "CANDIDATE_BUILT_ATTEMPT": "2"})
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stdout, "")
+                self.assertIn("candidate receipt refused", result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+
+    def test_offline_check_binds_receipt_to_the_selected_build_attempt(self):
+        written = self.cli("write", "--json")
+        self.assertEqual(written.returncode, 0, written.stderr)
+        record = json.loads(self.path.read_text())
+        self.assertEqual(json.loads(written.stdout), record)
+        later = {**self.env, "GITHUB_RUN_ATTEMPT": "4", "CANDIDATE_BUILT_ATTEMPT": "2"}
+        self.assertEqual(json.loads(self.cli("read", "--json", env=later).stdout), record)
+        item = {"name": "candidate-123-2-yue-node", "expired": False,
+                "workflow_run": {"id": 123, "head_sha": self.env["GITHUB_SHA"]},
+                "digest": "sha256:" + "d" * 64}  # Archive, not image.
+        listing = self.path.with_name("artifacts.json")
+        listing.write_text(json.dumps({"artifacts": [item, {"name": "candidate-123-5-yue-node"}]}))
+        result = self.offline("--artifacts", listing.name)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), {**record, "built_attempt": "2", "name": item["name"]})
+
+        for change in ({"run_id": "124"}, {"run_attempt": "1"}, {"digest": "bad"},
+                       {"repository": "onesyue/.."}, {"repository": "onesyue/."},
+                       {"service": "other", "image": "ghcr.io/onesyue/other"}):
+            with self.subTest(change=change):
+                self.path.write_text(json.dumps({**record, **change}))
+                refused = self.offline("--artifacts", listing.name)
+                self.assertEqual(refused.returncode, 1)
+                self.assertEqual(refused.stdout, "")
+        self.path.write_text(json.dumps(record))
+        for items in ([item, {"name": "candidate-123-3-yue-node"}], [{**item, "expired": True}],
+                      [{**item, "expired": "true"}], [{**item, "expired": 1}],
+                      [{**item, "workflow_run": {"id": 123}}],
+                      [{**item, "workflow_run": {"id": 124, "head_sha": self.env["GITHUB_SHA"]}}],
+                      [{**item, "workflow_run": {"id": 123, "head_sha": "f" * 40}}]):
+            with self.subTest(items=items):
+                listing.write_text(json.dumps(items))
+                refused = self.offline("--artifacts", listing.name)
+                self.assertEqual(refused.returncode, 1)
+                self.assertEqual(refused.stdout, "")
+        missing = self.offline()
+        self.assertEqual(missing.returncode, 2)
+        self.assertIn("--artifacts", missing.stderr)
+
+    def test_relative_handoff_paths_cannot_traverse_or_follow_links_outside(self):
+        directory = self.path.parent
+        (directory / "sub").mkdir()
+        traversal = "sub/../candidate.json"
+        self.assertEqual(self.cli("write", path=traversal).returncode, 1)
+        self.assertFalse(self.path.exists())
+        self.assertEqual(self.cli("write").returncode, 0)
+        (directory / "alias").symlink_to(self.path)
+        target = directory / "sub"
+        (target / self.path.name).write_bytes(self.path.read_bytes())
+        (directory / "link").symlink_to(target, target_is_directory=True)
+        with tempfile.TemporaryDirectory() as other:
+            (Path(other) / "nested").mkdir()
+            (Path(other) / "nested/candidate.json").write_bytes(self.path.read_bytes())
+            (directory / "outside").symlink_to(other, target_is_directory=True)
+            self.assertEqual(self.cli("read", path="outside/nested/candidate.json").returncode, 1)
+        for path in (traversal, "alias", "link/candidate.json", str(directory / "link/candidate.json")):
+            with self.subTest(path=path):
+                refused = self.cli("read", path=path)
+                self.assertEqual(refused.returncode, 1)
+                self.assertEqual(refused.stdout, "")
+        listing = directory / "artifacts.json"
+        listing.write_text('[{"name":"candidate-123-2-yue-node"}]')
+        refused = self.offline("--artifacts", "sub/../artifacts.json")
+        self.assertEqual(refused.returncode, 1)
+        self.assertEqual(refused.stdout, "")
 
     def test_missing_identity_and_invalid_digest_cannot_create_receipt(self):
         for key in self.env.keys() & {
@@ -72,7 +162,7 @@ class CandidateReceiptTest(unittest.TestCase):
         }:
             with self.subTest(key=key):
                 env = {**self.env, key: ""}
-                self.assertNotEqual(self.cli("write", env).returncode, 0)
+                self.assertNotEqual(self.cli("write", env=env).returncode, 0)
                 self.assertFalse(self.path.exists())
 
 
@@ -255,9 +345,9 @@ class CandidateArtifactTest(unittest.TestCase):
         path = Path(self.temporary.name) / "artifacts.json"
         path.write_text(json.dumps(payload))
         return subprocess.run(
-            [sys.executable, str(ROOT / "scripts/candidate-artifact.py"), "select",
+            [sys.executable, str(ARTIFACT), "select",
              "--artifacts", str(path), *args],
-            text=True, capture_output=True, timeout=10)
+            check=False, text=True, capture_output=True, timeout=10)
 
     def test_resume_reads_the_attempt_that_stored_the_artifact(self):
         artifacts = [
@@ -282,6 +372,9 @@ class CandidateArtifactTest(unittest.TestCase):
             "--family", "admission", "--run-id", "9", "--run-attempt", "2")
         self.assertEqual(admission.returncode, 0, admission.stderr)
         self.assertEqual(admission.stdout, "built_attempt=1\nname=ops-admission-9-1\n")
+        summary = self.cli(artifacts, "--family", "candidate", "--run-id", "9", "--run-attempt", "2",
+                           "--service", "yueops-web", "--json")
+        self.assertEqual(json.loads(summary.stdout), {"built_attempt": "2", "name": "candidate-9-2-yueops-web"})
 
     def test_missing_expired_foreign_and_duplicate_artifacts_emit_no_name(self):
         cases = {
