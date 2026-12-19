@@ -24,6 +24,7 @@ BASELINE = "ci/evidence/pytest-skip-baseline.json"
 INPUTS = "ci/evidence/shared-inputs.json"
 EVIDENCE_PATHS = frozenset((BASELINE, INPUTS))
 HEX40 = re.compile(r"[0-9a-f]{40}\Z")
+HEX64 = re.compile(r"[0-9a-f]{64}\Z")
 
 
 class Rejected(ValueError):
@@ -44,17 +45,40 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def _json(data):
+def evidence_decoder():
+    """Use the same unambiguous JSON rules for records and cosign streams."""
     def unique(pairs):
         result = {}
         for key, value in pairs:
             require(key not in result, "duplicate JSON key")
             result[key] = value
         return result
+
+    def invalid_number(_):
+        raise Rejected("JSON 数值无效")
+
+    return json.JSONDecoder(object_pairs_hook=unique, parse_constant=invalid_number)
+
+
+def decode_json(data):
     try:
-        return json.loads(data, object_pairs_hook=unique)
-    except (ValueError, UnicodeError) as exc:
-        raise Rejected("invalid evidence JSON") from exc
+        text = data.decode("utf-8") if isinstance(data, bytes) else data
+        return evidence_decoder().decode(text)
+    except (ValueError, TypeError, RecursionError):
+        raise Rejected("invalid evidence JSON") from None
+
+
+def _json(data):
+    record = decode_json(data)
+    require(isinstance(record, dict), "invalid evidence JSON")
+    return record
+
+
+def _directory(value):
+    require(isinstance(value, (str, Path)), "证据目录无效")
+    path = str(value)
+    require(path.strip() and "\0" not in path, "证据目录无效")
+    return Path(path)
 
 
 def _environment(home):
@@ -65,6 +89,7 @@ def _environment(home):
 
 
 def _git(repo, *args, input_data=None):
+    repo = _directory(repo)
     executable = shutil.which("git", path=os.defpath)
     if executable is None:
         raise Rejected("git unavailable")
@@ -98,9 +123,13 @@ def _signature(commit):
 
 
 def _verify(commit, policy_dir):
-    policy = _json((policy_dir / "yueops-owner-signers.json").read_bytes())
-    keyring = (policy_dir / "yueops-owner.gpg").read_bytes()
-    require(policy.get("schema") == 1 and digest(keyring) == policy.get("keyring_sha256"),
+    try:
+        policy = _json((policy_dir / "yueops-owner-signers.json").read_bytes())
+        keyring = (policy_dir / "yueops-owner.gpg").read_bytes()
+    except OSError:
+        raise Rejected("invalid trusted keyring") from None
+    require(type(policy.get("schema")) is int and policy["schema"] == 1
+            and keyring and digest(keyring) == policy.get("keyring_sha256"),
             "invalid trusted keyring")
     signature, payload = _signature(commit)
     # Resolve from the validator's environment, not candidate configuration.
@@ -213,7 +242,7 @@ def verify_commit(commit, policy_dir=None):
     ``commit`` is the raw commit object. The keyring is the validator's,
     never a file from the candidate tree.
     """
-    _verify(commit, Path(policy_dir) if policy_dir is not None else ROOT / "policy")
+    _verify(commit, _directory(policy_dir) if policy_dir is not None else ROOT / "policy")
 
 def optional(repo, revision):
     """Legacy trees remain on historical policy; partial enrollment is an error."""
@@ -258,7 +287,7 @@ def verify_signed_tree(repo, revision, policy_dir=None):
     fixture bytes; it does not admit a product tip for ship.
     """
     require(isinstance(revision, str) and HEX40.fullmatch(revision), "exact source SHA required")
-    policy = Path(policy_dir) if policy_dir is not None else ROOT / "policy"
+    policy = _directory(policy_dir) if policy_dir is not None else ROOT / "policy"
     commit = _object(repo, "commit", revision)
     try:
         _verify(commit, policy)
@@ -277,36 +306,46 @@ def verify_signed_tree(repo, revision, policy_dir=None):
 
 
 def validate_baseline(bound, module_blobs):
+    require(isinstance(bound, dict) and isinstance(bound.get("baseline"), dict)
+            and isinstance(module_blobs, dict), "invalid source skip baseline")
     baseline = bound["baseline"]
     require(set(baseline) == {"schema", "status", "inputs_sha256", "context", "cases",
                               "collection_skips"}, "unexpected source baseline fields")
+    require(type(baseline["schema"]) is int and baseline["schema"] == 1
+            and baseline["status"] == "HISTORICAL_SKIPS_NOT_PASSES"
+            and isinstance(baseline["inputs_sha256"], str) and HEX64.fullmatch(baseline["inputs_sha256"])
+            and baseline["inputs_sha256"] == bound.get("inputs_sha256", baseline["inputs_sha256"])
+            and isinstance(baseline["cases"], dict) and isinstance(baseline["collection_skips"], dict),
+            "invalid source skip baseline")
     context = baseline["context"]
     require(isinstance(context, dict) and set(context) == {"platform", "uid"}
             and context["platform"] == "linux" and type(context["uid"]) is int
             and context["uid"] >= 0, "invalid skip platform")
     for nodeid, records in baseline["cases"].items():
+        require(isinstance(nodeid, str) and "::" in nodeid
+                and all(part.strip() for part in nodeid.split("::", 1)), "invalid skip case")
         variants = records if isinstance(records, list) else [records]
         require(variants and len({canonical(item) for item in variants}) == len(variants),
                 "empty or duplicate skip variants")
         for case in variants:
-            require(isinstance(nodeid, str) and "::" in nodeid and isinstance(case, dict),
-                    "invalid skip case")
+            require(isinstance(case, dict), "invalid skip case")
             fields = {"outcome", "reason", "when", "module_blob", "disposition"}
             native = case.get("disposition") == "SAME_RUN_NATIVE_REQUIRED"
             require(set(case) == fields | ({"native_target"} if native else set())
                     and case["outcome"] in ("skipped", "xfail")
-                    and isinstance(case["reason"], str) and bool(case["reason"])
+                    and isinstance(case["reason"], str) and case["reason"].strip()
                     and case["when"] in ("setup", "call", "teardown")
                     and case["disposition"] in ("HISTORICAL_UNEXECUTED", "OWNER_CANCELED",
                                                  "SAME_RUN_NATIVE_REQUIRED")
                     and case["module_blob"] == module_blobs.get(nodeid.split("::", 1)[0])
                     and isinstance(case["module_blob"], str)
-                    and HEX40.fullmatch(case["module_blob"]), "invalid or stale skip case: " + nodeid)
+                    and HEX40.fullmatch(case["module_blob"]), "invalid or stale skip case")
             if native:
                 require(case["native_target"] == nodeid.split("::", 1)[0], "native target differs")
     for module, case in baseline["collection_skips"].items():
-        require(isinstance(case, dict) and set(case) == {"reason", "module_blob"}
-                and isinstance(case["reason"], str) and bool(case["reason"])
+        require(isinstance(module, str) and module.strip()
+                and isinstance(case, dict) and set(case) == {"reason", "module_blob"}
+                and isinstance(case["reason"], str) and case["reason"].strip()
                 and case["module_blob"] == module_blobs.get(module)
                 and isinstance(case["module_blob"], str)
                 and HEX40.fullmatch(case["module_blob"]), "invalid collection skip")
@@ -316,28 +355,51 @@ def validate_baseline(bound, module_blobs):
 def admit_skips(bound, module_blobs, result, native, mandatory_modules, mandatory_nodes=()):
     """Check observed facts; this does not replace the caller's native/role join."""
     baseline = validate_baseline(bound, module_blobs)
+    evidence = bound.get("evidence")
+    record = evidence.get(BASELINE) if isinstance(evidence, dict) else None
+    if (not isinstance(record, dict) or not isinstance(record.get("sha256"), str)
+            or not HEX64.fullmatch(record["sha256"]) or not isinstance(bound.get("source_revision"), str)
+            or not HEX40.fullmatch(bound["source_revision"])):
+        raise Rejected("来源证据绑定无效")
+    require(isinstance(result, dict) and isinstance(result.get("reference"), dict)
+            and result["reference"].get("assignment_id") == "reference"
+            and isinstance(result.get("shards"), list), "测试分片证据无效")
     counts = {"HISTORICAL_UNEXECUTED": 0, "OWNER_CANCELED": 0, "SAME_RUN_NATIVE_REQUIRED": 0}
     collection = {}
+    assignments = set()
     for session in [result["reference"], *result["shards"]]:
-        require(session["execution_context"] == baseline["context"], "skip platform differs")
-        require(session.get("junit_sha256"), "missing JUnit evidence")
+        require(isinstance(session, dict) and isinstance(session.get("assignment_id"), str)
+                and session["assignment_id"].strip()
+                and isinstance(session.get("nonpassing_outcomes"), list)
+                and isinstance(session.get("collection_skips"), dict), "测试会话证据无效")
+        require(session["assignment_id"] not in assignments, "测试分片标识重复")
+        assignments.add(session["assignment_id"])
+        require(session.get("execution_context") == baseline["context"]
+                and type(session["execution_context"]["uid"]) is int, "skip platform differs")
+        require(isinstance(session.get("junit_sha256"), str)
+                and HEX64.fullmatch(session["junit_sha256"]), "missing JUnit evidence")
         for row in session["nonpassing_outcomes"]:
+            require(isinstance(row, dict) and isinstance(row.get("nodeid"), str)
+                    and row["nodeid"].strip(), "invalid skip case")
             nodeid = row["nodeid"]
             records = baseline["cases"].get(nodeid, [])
             variants = records if isinstance(records, list) else [records]
             matching = [case for case in variants if all(row.get(key) == case[key]
                         for key in ("outcome", "reason", "when"))]
-            require(len(matching) == 1, "unregistered or ambiguous skip/xfail: " + nodeid)
+            require(len(matching) == 1, "unregistered or ambiguous skip/xfail")
             case = matching[0]
             module = nodeid.split("::", 1)[0]
             if module in mandatory_modules or nodeid in mandatory_nodes:
                 require(case["disposition"] == "SAME_RUN_NATIVE_REQUIRED",
-                        "cannot waive native obligation: " + nodeid)
+                        "cannot waive native obligation")
             if case["disposition"] == "SAME_RUN_NATIVE_REQUIRED":
-                require(nodeid in native["obligations"].get(case["native_target"], {}).get("passed", []),
-                        "missing same-run native evidence: " + nodeid)
+                obligations = native.get("obligations") if isinstance(native, dict) else None
+                target = obligations.get(case["native_target"]) if isinstance(obligations, dict) else None
+                require(isinstance(target, dict) and isinstance(target.get("passed"), list)
+                        and nodeid in target["passed"], "missing same-run native evidence")
             counts[case["disposition"]] += 1
         for module, reason in session["collection_skips"].items():
+            require(isinstance(module, str) and module.strip(), "invalid collection skip")
             require(module not in mandatory_modules
                     and not any(nodeid.startswith(module + "::") for nodeid in mandatory_nodes),
                     "cannot collection-skip native module")
@@ -347,7 +409,7 @@ def admit_skips(bound, module_blobs, result, native, mandatory_modules, mandator
                 require(module not in collection, "duplicate collection skip")
                 collection[module] = reason
     require(collection == result["reference"]["collection_skips"], "collection evidence differs")
-    return {"status": "NO_NEW_SKIPS", "baseline_sha256": bound["evidence"][BASELINE]["sha256"],
+    return {"status": "NO_NEW_SKIPS", "baseline_sha256": record["sha256"],
             "baseline_source_revision": bound["source_revision"], "skips_are_passes": False,
             "disposition_counts": counts, "host_native_acceptance": "INDEPENDENT"}
 
@@ -370,11 +432,11 @@ def _load(repo, revision, policy_dir):
     require(actual, "empty source inputs")
     manifest = records[INPUTS]
     require(isinstance(manifest, dict) and set(manifest) == {"schema", "inputs", "inputs_sha256"}
-            and manifest["schema"] == 1 and manifest["inputs"] == actual
+            and type(manifest["schema"]) is int and manifest["schema"] == 1 and manifest["inputs"] == actual
             and manifest["inputs_sha256"] == digest(canonical(actual)),
             "source input manifest mismatch")
     baseline = records[BASELINE]
-    require(isinstance(baseline, dict) and baseline.get("schema") == 1
+    require(type(baseline.get("schema")) is int and baseline["schema"] == 1
             and baseline.get("inputs_sha256") == manifest["inputs_sha256"]
             and baseline.get("status") == "HISTORICAL_SKIPS_NOT_PASSES"
             and isinstance(baseline.get("cases"), dict)

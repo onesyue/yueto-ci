@@ -7,7 +7,13 @@ import argparse
 import json
 import re
 import sys
+from datetime import datetime
 from pathlib import Path
+
+_SCRIPTS = str(Path(__file__).resolve().parent)
+if _SCRIPTS not in sys.path:
+    sys.path.insert(0, _SCRIPTS)
+from source_evidence import decode_json
 
 _CI_LIB = str(Path(__file__).resolve().parent / "lib")
 if _CI_LIB not in sys.path:
@@ -31,11 +37,15 @@ ARCHITECTURES = frozenset({"amd64", "arm64"})
 
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
-TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$", re.ASCII)
 RUN_RE = re.compile(r"^[1-9][0-9]{0,19}$")
 SERVICE_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 INVOCATION_RE = re.compile(
-    rf"^{GITHUB_HTTPS_ORIGIN}/{re.escape(CI_REPO)}/actions/runs/([1-9][0-9]*)/attempts/([1-9][0-9]*)$"
+    rf"^{re.escape(GITHUB_HTTPS_ORIGIN)}/{re.escape(CI_REPO)}/actions/runs/([1-9][0-9]*)/attempts/([1-9][0-9]*)$"
+)
+RECEIPT_FIELDS = (
+    "service", "revision", "digest", "image", "architectures",
+    "run_id", "run_attempt", "workflow_sha", "promoted_at",
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -46,23 +56,39 @@ class ReleasePrError(ValueError):
     """The promotion receipt or its provenance is invalid."""
 
 
-def load_catalog() -> dict[str, dict]:
+def _file_path(value: str | Path) -> Path:
+    if not isinstance(value, (str, Path)) or not str(value).strip() or "\0" in str(value):
+        raise ReleasePrError("文件路径无效")
+    return Path(value)
+
+
+def _read_json(path: str | Path, error: str):
+    source = _file_path(path)
     try:
-        payload = json.loads(CATALOG_PATH.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise ReleasePrError("services catalog is unreadable") from exc
+        if not source.is_file():
+            raise ReleasePrError(error)
+        return decode_json(source.read_bytes())
+    except (OSError, ValueError):
+        raise ReleasePrError(error) from None
+
+
+def load_catalog() -> dict[str, dict]:
+    payload = _read_json(CATALOG_PATH, "services catalog is unreadable")
     if not isinstance(payload, list):
         raise ReleasePrError("services catalog is not a list")
     catalog: dict[str, dict] = {}
     for item in payload:
-        if not isinstance(item, dict) or not isinstance(item.get("service"), str):
+        if (not isinstance(item, dict) or not isinstance(item.get("service"), str)
+                or not SERVICE_RE.fullmatch(item["service"])):
             raise ReleasePrError("services catalog entry is missing a service name")
+        if item["service"] in catalog:
+            raise ReleasePrError("服务目录中存在重复服务")
         catalog[item["service"]] = item
     return catalog
 
 
 def require_service(service: str) -> dict:
-    if not SERVICE_RE.fullmatch(service):
+    if not isinstance(service, str) or not SERVICE_RE.fullmatch(service):
         raise ReleasePrError("service name is not a path token")
     catalog = load_catalog()
     item = catalog.get(service)
@@ -79,9 +105,9 @@ def cosign_identity_args() -> list[str]:
 
 
 def attestation_argv(image: str, digest: str) -> list[str]:
-    if not DIGEST_RE.fullmatch(digest):
+    if not isinstance(digest, str) or not DIGEST_RE.fullmatch(digest):
         raise ReleasePrError("digest is not sha256:<64-hex>")
-    if not image.startswith(REGISTRY + "/") or "@" in image or ":" in image.split("/", 1)[-1]:
+    if not isinstance(image, str) or not re.fullmatch(rf"{re.escape(REGISTRY)}(?:/[a-z0-9][a-z0-9._-]*)+", image):
         raise ReleasePrError("image is not a registry repository name")
     return [
         "gh", "attestation", "verify", f"oci://{image}@{digest}",
@@ -104,6 +130,10 @@ def _architectures(value: str) -> str:
 
 
 def build_receipt(fields: dict[str, str]) -> dict[str, str]:
+    if not isinstance(fields, dict) or set(fields) != set(RECEIPT_FIELDS):
+        raise ReleasePrError("promoted receipt fields differ")
+    if any(not isinstance(value, str) or not value.strip() for value in fields.values()):
+        raise ReleasePrError("发布回执字段必须是非空字符串")
     service = fields["service"]
     require_service(service)
     revision = fields["revision"]
@@ -121,6 +151,10 @@ def build_receipt(fields: dict[str, str]) -> dict[str, str]:
         raise ReleasePrError("image does not match the service repository")
     if not TS_RE.fullmatch(promoted_at):
         raise ReleasePrError("promoted_at is not UTC second-resolution")
+    try:
+        datetime.strptime(promoted_at, "%Y-%m-%dT%H:%M:%S%z")
+    except ValueError:
+        raise ReleasePrError("发布时间无效") from None
     if not RUN_RE.fullmatch(run_id) or not RUN_RE.fullmatch(run_attempt):
         raise ReleasePrError("run id or attempt is not a positive integer")
     return {
@@ -136,26 +170,14 @@ def build_receipt(fields: dict[str, str]) -> dict[str, str]:
     }
 
 
-def load_receipt(path: Path) -> dict[str, str]:
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise ReleasePrError("promoted receipt is unreadable") from exc
-    if not isinstance(payload, dict) or any(not isinstance(value, str) for value in payload.values()):
-        raise ReleasePrError("promoted receipt is not a string map")
-    expected = {
-        "architectures", "digest", "image", "promoted_at", "revision",
-        "run_attempt", "run_id", "service", "workflow_sha",
-    }
-    if set(payload) != expected:
-        raise ReleasePrError("promoted receipt fields differ")
-    return build_receipt(payload)
+def load_receipt(path: str | Path) -> dict[str, str]:
+    return build_receipt(_read_json(path, "promoted receipt is unreadable"))
 
 
-def check_provenance(results, receipt: dict[str, str]) -> None:
+def check_provenance(results, receipt: dict[str, str], *, strict_subject: bool = False) -> None:
     if not isinstance(results, list) or not results:
         raise ReleasePrError("provenance results are missing")
-    identities = set()
+    receipt = build_receipt(receipt)
     digest_hex = receipt["digest"][7:]
     for item in results:
         if not isinstance(item, dict):
@@ -182,13 +204,18 @@ def check_provenance(results, receipt: dict[str, str]) -> None:
             for subject in subjects
         ):
             raise ReleasePrError("provenance subject digest differs")
-        invocation = INVOCATION_RE.fullmatch(str(certificate.get("runInvocationURI", "")))
+        if strict_subject and (
+            statement.get("predicateType") != PROVENANCE_PREDICATE
+            or subjects != [{"name": receipt["image"], "digest": {"sha256": digest_hex}}]
+        ):
+            raise ReleasePrError("构建来源的类型或镜像主体不匹配")
+        uri = certificate.get("runInvocationURI")
+        invocation = INVOCATION_RE.fullmatch(uri) if isinstance(uri, str) else None
         if invocation is None:
             raise ReleasePrError("provenance certificate has no run identity")
-        identities.add((invocation.group(1), invocation.group(2), certificate.get("buildSignerDigest")))
-    expected = {(receipt["run_id"], receipt["run_attempt"], receipt["workflow_sha"])}
-    if identities != expected:
-        raise ReleasePrError("provenance does not name this build")
+        if (invocation.groups() != (receipt["run_id"], receipt["run_attempt"])
+                or certificate.get("buildSignerDigest") != receipt["workflow_sha"]):
+            raise ReleasePrError("provenance does not name this build")
 
 
 def cmd_record(args: argparse.Namespace) -> int:
@@ -203,13 +230,16 @@ def cmd_record(args: argparse.Namespace) -> int:
         "workflow_sha": args.workflow_sha,
         "promoted_at": args.promoted_at,
     })
-    destination = Path(args.output)
-    destination.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    destination = _file_path(args.output)
+    try:
+        destination.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    except (OSError, ValueError):
+        raise ReleasePrError("无法写入发布回执") from None
     return 0
 
 
 def cmd_field(args: argparse.Namespace) -> int:
-    receipt = load_receipt(Path(args.receipt))
+    receipt = load_receipt(args.receipt)
     if args.key not in receipt:
         raise ReleasePrError("unknown receipt field")
     print(receipt[args.key])
@@ -239,11 +269,8 @@ def cmd_attestation(args: argparse.Namespace) -> int:
 
 
 def cmd_check_provenance(args: argparse.Namespace) -> int:
-    receipt = load_receipt(Path(args.receipt))
-    try:
-        results = json.loads(Path(args.attestation).read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise ReleasePrError("attestation file is unreadable") from exc
+    receipt = load_receipt(args.receipt)
+    results = _read_json(args.attestation, "attestation file is unreadable")
     check_provenance(results, receipt)
     return 0
 
@@ -253,10 +280,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     record = sub.add_parser("record-promoted")
-    for name in (
-        "service", "revision", "digest", "image", "architectures",
-        "run_id", "run_attempt", "workflow_sha", "promoted_at",
-    ):
+    for name in RECEIPT_FIELDS:
         record.add_argument("--" + name.replace("_", "-"), dest=name, required=True)
     record.add_argument("--output", required=True)
     record.set_defaults(func=cmd_record)
