@@ -91,17 +91,42 @@ def shell_defaults(text):
             yield from SHELL_DEFAULT.findall(re.split(r"\s+#", line, maxsplit=1)[0])
 
 
+class ManifestError(ValueError):
+    """Only fixed field names and row numbers may appear in diagnostic output."""
+
+
+def manifest_rows(root):
+    payload = json.loads((root / "policy/flags.json").read_text())
+    rows = payload.get("flags") if isinstance(payload, dict) else None
+    if not isinstance(rows, list) or not rows:
+        raise ManifestError("清单中的 flags 必须是非空数组")
+    for index, row in enumerate(rows, 1):
+        if not isinstance(row, dict):
+            raise ManifestError(f"清单第 {index} 项必须是对象")
+        for field in ("name", "kind", "default"):
+            if not isinstance(row.get(field), str) or (field != "default" and not row[field].strip()):
+                raise ManifestError(f"清单第 {index} 项缺少有效的 {field} 字段")
+        if row["kind"] not in {"switch", "value"}:
+            raise ManifestError(f"清单第 {index} 项的 kind 无效")
+        if "input" in row and (not isinstance(row["input"], str) or not row["input"].strip()):
+            raise ManifestError(f"清单第 {index} 项的 input 无效")
+        for field in ("workflows", "scripts"):
+            sources = row.get(field, [])
+            if not isinstance(sources, list) or any(
+                not isinstance(s, str) or not s.strip() for s in sources
+            ):
+                raise ManifestError(f"清单第 {index} 项的 {field} 无效")
+        if not (row.get("workflows") or row.get("scripts")):
+            raise ManifestError(f"清单第 {index} 项缺少来源")
+        yield row
+
+
 def check(root):
-    rows = json.loads((root / "policy/flags.json").read_text())["flags"]
     expected = {}
     inputs = {}
     names = set()
-    for row in rows:
+    for row in manifest_rows(root):
         name, default = row["name"], row["default"]
-        if row["kind"] not in {"switch", "value"} or not isinstance(default, str):
-            raise ValueError(f"invalid row for {name}")
-        if not (row.get("workflows") or row.get("scripts")):
-            raise ValueError(f"{name} has no source")
         names.add(name)
         for folder, sources in [(".github/workflows", row.get("workflows", [])),
                                 ("scripts", row.get("scripts", []))]:
@@ -113,8 +138,6 @@ def check(root):
                 if "input" in row:
                     inputs[path, name] = row["input"]
                     expected[path, "inputs." + row["input"]] = default
-    if not expected:
-        raise ValueError("empty flag manifest")
 
     seen = set()
     errors = set()
@@ -176,11 +199,24 @@ def check(root):
     return sorted(errors)
 
 
-def main():
+def main(argv=None):
+    as_json = "--json" in (sys.argv[1:] if argv is None else argv)
     try:
         errors = check(ROOT)
-    except (OSError, ValueError, KeyError, TypeError) as exc:
+    except ManifestError as exc:
         errors = [str(exc)]
+        diagnostic = str(exc)
+    except (OSError, ValueError, KeyError, TypeError, RecursionError) as exc:
+        errors = [str(exc)]
+        diagnostic = "无法读取清单或检查来源"
+    else:
+        diagnostic = "清单与来源不一致"
+    if as_json:
+        result = {"ok": not errors, "error_count": len(errors)}
+        if errors:
+            result["error"] = diagnostic
+        print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+        return int(bool(errors))
     for error in errors:
         print(error, file=sys.stderr)
     if errors:

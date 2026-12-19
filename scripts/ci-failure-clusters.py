@@ -3,17 +3,19 @@
 
 Read-only. The gh CLI supplies job logs. This tool does not rerun workflows,
 download unrelated artifacts, or print log bodies.
+With --json, identify clusters by digest because pytest parameters can contain secrets.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
 import subprocess
-import time
 import sys
+import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -56,12 +58,33 @@ def reason_for(log_text: str, nodeid: str) -> str:
     return ""
 
 
-def failed_pytest_jobs(jobs: list[dict]) -> list[dict]:
+def _objects(value: object) -> list[dict]:
+    if not isinstance(value, list) or not all(isinstance(row, dict) for row in value):
+        raise ValueError("预期为对象数组")
+    return value
+
+
+def _positive_id(value: object) -> int:
+    if type(value) is not int or value < 1:
+        raise ValueError("运行或任务编号无效")
+    return value
+
+
+def _failed(row: dict) -> bool:
+    if "conclusion" not in row or not isinstance(row["conclusion"], (str, type(None))):
+        raise ValueError("任务或步骤结论无效")
+    return row["conclusion"] == "failure"
+
+
+def failed_pytest_jobs(jobs: object) -> list[dict]:
     selected = []
-    for job in jobs:
-        if job.get("conclusion") != "failure":
+    for job in _objects(jobs):
+        if not _failed(job):
             continue
-        names = [step.get("name") for step in job.get("steps") or [] if step.get("conclusion") == "failure"]
+        steps = _objects(job.get("steps"))
+        if any(not isinstance(step.get("name"), str) for step in steps):
+            raise ValueError("任务步骤无效")
+        names = [step["name"] for step in steps if _failed(step)]
         if any(name in PYTEST_STEPS for name in names):
             selected.append(job)
     return selected
@@ -136,11 +159,20 @@ def gh_exec(args: list[str]) -> str:
 
 
 def _json_loads(text: str):
+    if not isinstance(text, str):
+        raise TypeError("响应必须是 JSON 文本")
     return json.loads(strip_ansi(text))
 
 
+def _run_list(text: str) -> list[dict]:
+    runs = _objects(_json_loads(text))
+    if any(not isinstance(run.get("displayTitle"), str) for run in runs):
+        raise ValueError("运行标题无效")
+    return runs
+
+
 def collect(gh, repo: str, workflow: str, limit: int, workers: int = CI_FAILURE_CLUSTER_WORKERS) -> tuple[list[dict], dict]:
-    runs = _json_loads(gh([
+    runs = _run_list(gh([
         "run", "list", "--repo", repo, "--workflow", workflow, "--status", "failure",
         "--limit", str(limit),
         "--json", "databaseId,url,displayTitle,createdAt,headSha",
@@ -149,15 +181,19 @@ def collect(gh, repo: str, workflow: str, limit: int, workers: int = CI_FAILURE_
     stats = {"runs": len(runs), "pytest_jobs": 0, "jobs_without_node_ids": 0, "log_errors": 0}
 
     def one(run: dict) -> list[dict]:
+        run_id = _positive_id(run.get("databaseId"))
         payload = _json_loads(gh([
-            "api", f"repos/{repo}/actions/runs/{run['databaseId']}/jobs?per_page=100",
+            "api", f"repos/{repo}/actions/runs/{run_id}/jobs?per_page=100",
         ]))
-        jobs = payload["jobs"] if isinstance(payload, dict) else payload
+        jobs = payload.get("jobs") if isinstance(payload, dict) else payload
         found = []
         for job in failed_pytest_jobs(jobs):
+            job_id = _positive_id(job.get("id"))
             try:
-                log_text = gh(["run", "view", "--repo", repo, "--job", str(job["id"]), "--log-failed"])
-            except RuntimeError:
+                log_text = gh(["run", "view", "--repo", repo, "--job", str(job_id), "--log-failed"])
+                if not isinstance(log_text, str):
+                    raise TypeError("任务日志格式无效")
+            except (RuntimeError, TypeError):
                 found.append({
                     "run_id": run["databaseId"],
                     "url": run.get("url") or "",
@@ -195,7 +231,7 @@ def collect(gh, repo: str, workflow: str, limit: int, workers: int = CI_FAILURE_
 
 
 def success_shas(gh, repo: str, workflow: str, limit: int) -> set[str]:
-    runs = _json_loads(gh([
+    runs = _run_list(gh([
         "run", "list", "--repo", repo, "--workflow", workflow, "--status", "success",
         "--limit", str(limit),
         "--json", "displayTitle",
@@ -216,17 +252,53 @@ def render(rows: list[dict], stats: dict, success: set[str]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def diagnostics(rows: list[dict], stats: dict, success: set[str]) -> dict:
+    # Neither assertion text nor node ids (including parameters) are safe to echo.
+    clusters = [
+        {
+            "node_hash": hashlib.sha256(row["id"].encode()).hexdigest(),
+            "count": row["count"],
+            "classification": classify(row, success),
+            "runs": sorted(row["runs"]),
+        }
+        for row in rows
+    ]
+    return {"ok": True, "stats": stats, "clusters": clusters}
+
+
 def main(argv: list[str] | None = None, gh=gh_exec) -> int:
-    parser = argparse.ArgumentParser(description="Count failing pytest ids from recent failed image builds")
+    argv = sys.argv[1:] if argv is None else argv
+    as_json = "--json" in argv
+    parser = argparse.ArgumentParser(
+        description="Count failing pytest ids from recent failed image builds",
+        add_help=not as_json,
+        exit_on_error=not as_json,
+        allow_abbrev=not as_json,
+    )
+    parser.add_argument("--json", action="store_true", help="只输出脱敏的 JSON 诊断结果")
     parser.add_argument("--repo", default="onesyue/yueto-ci")
     parser.add_argument("--workflow", default=WORKFLOW)
     parser.add_argument("--limit", type=int, default=20)
     parser.add_argument("--success-limit", type=int, default=40)
-    args = parser.parse_args(argv)
+
+    def fail(code: int, message: str) -> int:
+        if as_json:
+            print(json.dumps({"ok": False, "error": message}, ensure_ascii=False, sort_keys=True))
+        else:
+            print(message, file=sys.stderr)
+        return code
+
+    try:
+        args = parser.parse_args(argv)
+    except argparse.ArgumentError:
+        return fail(2, "命令行参数无效")
     if args.limit < 1 or args.limit > 50:
-        print("limit must be 1..50", file=sys.stderr)
-        return 2
-    records, stats = collect(gh, args.repo, args.workflow, args.limit)
+        return fail(2, "查询数量必须在 1 到 50 之间" if as_json else "limit must be 1..50")
+    try:
+        records, stats = collect(gh, args.repo, args.workflow, args.limit)
+        success = success_shas(gh, args.repo, args.workflow, args.success_limit)
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return fail(1, "无法读取工作流数据或响应格式错误")
     # One record per job. Counts in cluster() are per job, which matches shard fan-out.
     # Collapse to one hit per run so a 16-shard fan-out does not multiply one test.
     per_run: dict[int, dict] = {}
@@ -244,7 +316,10 @@ def main(argv: list[str] | None = None, gh=gh_exec) -> int:
             if nodeid not in bucket["reasons"] and record["reasons"].get(nodeid):
                 bucket["reasons"][nodeid] = record["reasons"][nodeid]
     rows = cluster(list(per_run.values()))
-    print(render(rows, stats, success_shas(gh, args.repo, args.workflow, args.success_limit)), end="")
+    if as_json:
+        print(json.dumps(diagnostics(rows, stats, success), sort_keys=True))
+    else:
+        print(render(rows, stats, success), end="")
     return 0
 
 
