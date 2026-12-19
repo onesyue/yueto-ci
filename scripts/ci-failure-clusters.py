@@ -59,10 +59,13 @@ def reason_for(log_text: str, nodeid: str) -> str:
 def failed_pytest_jobs(jobs: list[dict]) -> list[dict]:
     selected = []
     for job in jobs:
-        if job.get("conclusion") != "failure":
+        if not isinstance(job, dict) or job.get("conclusion") != "failure":
             continue
-        names = [step.get("name") for step in job.get("steps") or [] if step.get("conclusion") == "failure"]
-        if any(name in PYTEST_STEPS for name in names):
+        steps = job.get("steps")
+        if isinstance(steps, list) and any(
+            isinstance(step, dict) and step.get("conclusion") == "failure" and step.get("name") in PYTEST_STEPS
+            for step in steps
+        ):
             selected.append(job)
     return selected
 
@@ -124,7 +127,8 @@ def gh_exec(args: list[str]) -> str:
     env["NO_COLOR"] = "1"
     last = "gh failed"
     for attempt in range(4):
-        result = subprocess.run(["gh", *args], capture_output=True, text=True, env=env, check=False)
+        result = subprocess.run(["gh", *args], capture_output=True, encoding="utf-8",
+                                errors="replace", env=env, check=False)
         if result.returncode == 0:
             return strip_ansi(result.stdout)
         detail = strip_ansi(result.stderr).strip().splitlines()

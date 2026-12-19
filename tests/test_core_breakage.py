@@ -27,11 +27,24 @@ def _load(path: Path, name: str):
 
 
 class CoreBreakageTest(unittest.TestCase):
+    def test_unreadable_and_recursive_documents_fail_cleanly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "配置.yml"
+            for data in (b"\xff", b"key: [", b"k: &alias [*alias]", b"d: 2026-02-31", b"x: !!timestamp bad"):
+                with self.subTest(data=data):
+                    path.write_bytes(data)
+                    result = subprocess.run([sys.executable, str(SCRIPT), tmp],
+                                            capture_output=True, text=True, timeout=10, check=False)
+                    self.assertEqual(result.returncode, 1)
+                    self.assertEqual(result.stdout, "")
+                    self.assertIn(path.name, result.stderr)
+                    self.assertNotIn("Traceback", result.stderr)
+
     def test_carried_documents_exclude_removed_core_keys(self):
         checker = _load(SCRIPT, "check_core_breakage")
         runner = _load(RUNNER, "run_policy_tests")
         self.assertIn("test_core_breakage", runner.discovered_modules(ROOT / "tests"))
-        self.assertIn("R2-05 #483", checker.__doc__)
+        self.assertIn("R2-05 #483", checker.__doc__ or "")
         self.assertEqual(len(checker.UNAMBIGUOUS), len(set(checker.UNAMBIGUOUS)))
 
         source = Path(__file__).read_text(encoding="utf-8")

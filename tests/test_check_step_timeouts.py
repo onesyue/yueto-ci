@@ -20,14 +20,58 @@ class StepTimeoutTests(unittest.TestCase):
     def setUpClass(cls):
         cls.workflow = yaml.safe_load(BUILD.read_text())
 
-    def run_guard(self, steps, minutes="2"):
-        workflow = {"env": {"BOARD_TEST_STEP_TIMEOUT_MINUTES": minutes},
-                    "jobs": {"validate": {"steps": steps}}}
+    def run_workflow(self, content: bytes, *args):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "build.yml"
-            path.write_text(yaml.safe_dump(workflow))
-            return subprocess.run([sys.executable, str(CHECKER), str(path)],
+            path.write_bytes(content)
+            return subprocess.run([sys.executable, str(CHECKER), *args, str(path)],
                                   text=True, capture_output=True, timeout=10, check=False)
+
+    def run_guard(self, steps, minutes: str | None = "2"):
+        workflow = {"env": {"BOARD_TEST_STEP_TIMEOUT_MINUTES": minutes},
+                    "jobs": {"validate": {"steps": steps}}}
+        return self.run_workflow(yaml.safe_dump(workflow).encode())
+
+    def test_malformed_input_is_diagnosed_without_a_traceback(self):
+        for content in (b"", b"\xff", b"jobs: [", b"jobs: []", b"env: []\njobs: {x: {}}",
+                        b"jobs: !!map bad", b"jobs: !!bool bad",
+                        b"jobs: {x: null}", b"jobs: {x: {steps: [null]}}",
+                        b"jobs: {x: {steps: [{run: []}]}}",
+                        b"jobs: {x: {steps: [{<<: {run: pytest, run: echo}}]}}",
+                        b"jobs: {x: {steps: [{run: pytest, run: echo}]}}"):
+            with self.subTest(content=content):
+                result = self.run_workflow(content)
+                self.assertEqual(result.returncode, 2)
+                self.assertEqual(result.stdout, "")
+                self.assertIn("workflow", result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+
+    def test_only_reusable_jobs_can_omit_steps(self):
+        workflow = {"env": {"BOARD_TEST_STEP_TIMEOUT_MINUTES": 2},
+                    "jobs": {"validate": {"steps": [{"run": "pytest", "timeout-minutes": REFERENCE}]},
+                             "other": {"uses": "./.github/workflows/shared.yml"}}}
+        valid = self.run_workflow(yaml.safe_dump(workflow).encode())
+        self.assertEqual((valid.returncode, valid.stdout, valid.stderr), (0, "", ""))
+        for job in ({}, {"steps": None}, {"steps": []}, {"steps": {}}, {"uses": ""}):
+            with self.subTest(job=job):
+                workflow["jobs"]["other"] = job
+                result = self.run_workflow(yaml.safe_dump(workflow).encode())
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("other", result.stderr)
+                self.assertIn("steps", result.stderr)
+
+    def test_yaml_boolean_like_job_names_do_not_hide_missing_steps(self):
+        result = self.run_workflow(f"""env:
+  BOARD_TEST_STEP_TIMEOUT_MINUTES: 2
+jobs:
+  on: {{}}
+  yes:
+    steps:
+      - run: pytest
+        timeout-minutes: {REFERENCE}
+""".encode())
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("on: expected a nonempty steps list", result.stderr)
 
     def test_removed_board_budget_names_the_step(self):
         race = next(deepcopy(step) for step in self.workflow["jobs"]["validate"]["steps"]

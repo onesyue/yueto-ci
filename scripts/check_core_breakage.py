@@ -120,6 +120,10 @@ UNAMBIGUOUS.update({key: CATALOG_XRAY for key in XRAY_26_REMOVED_KEYS})
 class ScanError(Exception):
     """A carried document could not be parsed, so the check cannot pass."""
 
+    def __init__(self, path: Path, error: Exception):
+        self.path = path
+        super().__init__(f"{path}: {error}")
+
 
 @dataclass(frozen=True)
 class Finding:
@@ -247,23 +251,25 @@ def findings_in(node: object, pointer: str, relpath: str) -> list[Finding]:
 
 
 def iter_documents(path: Path) -> Iterator[object]:
-    text = path.read_text(encoding="utf-8")
-    if not text.strip():
-        return
-    suffix = path.suffix.lower()
     try:
-        if suffix == ".json":
+        text = path.read_text(encoding="utf-8-sig")
+        if not text.strip():
+            return
+        if path.suffix.lower() == ".json":
             yield json.loads(text)
             return
         yield from yaml.safe_load_all(text)
-    except (json.JSONDecodeError, yaml.YAMLError, UnicodeError) as error:
-        raise ScanError(f"{path}: {error}") from error
+    except (OSError, ValueError, yaml.YAMLError, LookupError, AttributeError, OverflowError, RecursionError) as error:
+        raise ScanError(path, error) from error
 
 
 def scan_root(root: Path) -> tuple[list[Finding], int]:
+    def walk_error(error: OSError):
+        raise ScanError(Path(error.filename or root), error) from error
+
     findings: list[Finding] = []
     documents = 0
-    for dirpath, dirnames, filenames in os.walk(root):
+    for dirpath, dirnames, filenames in os.walk(root, onerror=walk_error):
         dirnames[:] = [name for name in dirnames if name not in SKIP_DIRECTORIES]
         for name in sorted(filenames):
             path = Path(dirpath) / name
@@ -274,7 +280,10 @@ def scan_root(root: Path) -> tuple[list[Finding], int]:
                 if document is None:
                     continue
                 documents += 1
-                findings.extend(findings_in(document, "", relpath))
+                try:
+                    findings.extend(findings_in(document, "", relpath))
+                except RecursionError as error:
+                    raise ScanError(path, error) from error
     return findings, documents
 
 
