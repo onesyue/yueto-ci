@@ -30,6 +30,11 @@ REPOS = ("yueops", "yueboard", "yueto", "yueto-ci", "yuelink", "yuelink-ci", "yu
 ROOT = Path(__file__).resolve().parents[1]
 # Bump when the interpretation of cached remote evidence changes.
 CACHE_VERSION = 3
+_CREDENTIAL = re.compile(
+    r"gh[pousr]_|github_pat_|sk-[A-Za-z0-9_-]{16,}|\bbasic\s+\S+|://[^/\s]+@|[\x00-\x1f\x7f\ud800-\udfff]|"
+    r"(?:token|password|passwd|secret|authorization|bearer|api[-_ ]?key|credential|cookie)['\"]?\s*[:= ]",
+    re.IGNORECASE,
+)
 
 
 class RateFloorError(ValueError):
@@ -84,6 +89,8 @@ def retry_delay(headers, attempt):
 
 
 def timestamp(value):
+    if not isinstance(value, str):
+        raise TypeError("时间戳无效")
     result = datetime.fromisoformat(value.replace("Z", "+00:00"))
     if result.tzinfo is None:
         raise ValueError("timestamp must include timezone")
@@ -105,7 +112,7 @@ def api(endpoint):
         command += ["-H", "If-None-Match: " + cached["etag"]]
     for attempt in range(3):
         # Never echo headers, bodies or gh stderr: they may contain secrets.
-        result = subprocess.run(command, capture_output=True, text=True)
+        result = subprocess.run(command, capture_output=True, encoding="utf-8", check=False)
         try:
             status, headers, body = response_parts(result.stdout)
         except ValueError:
@@ -148,7 +155,7 @@ def pages(endpoint, key=None):
     while True:
         data = api(f"{endpoint}{'&' if '?' in endpoint else '?'}per_page=100&page={page}")
         rows = data[key] if key else data
-        if not isinstance(rows, list):
+        if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
             raise ValueError("unexpected GitHub API response")
         yield rows
         if len(rows) < 100:
@@ -170,7 +177,10 @@ def findings(pr, checks, statuses):
     latest_checks = {}
     observed_checks = {}
     for check in checks:
-        suite = (check.get("check_suite") or {}).get("id")
+        check_suite = check.get("check_suite")
+        if check_suite is not None and not isinstance(check_suite, dict):
+            raise ValueError("检查套件无效")
+        suite = (check_suite or {}).get("id")
         identity = ("suite", suite) if suite is not None else ("run", check["id"])
         key = (check["app"]["id"], identity, check["name"])
         observed_checks[key] = check["name"]
@@ -261,7 +271,10 @@ def merge_commit_evidence(prefix, merge_sha):
                    or not re.fullmatch(r"[0-9a-f]{40}", p["sha"]) for p in parents)
             or len({p["sha"] for p in parents}) != len(parents)):
         raise ValueError("invalid merge parent evidence")
-    return parents, commit["verification"]["verified"] is True
+    verified = commit["verification"]["verified"]
+    if not isinstance(verified, bool):
+        raise TypeError("合并提交签名状态无效")
+    return parents, verified
 
 
 def merged_findings(owner, repo, pr):
@@ -344,7 +357,7 @@ def indirect_merge(owner, repo, pr):
             "direct_merged_at": direct["merged_at"], "indirect_merged_at": pr["merged_at"]}
 
 
-def audit(owner, repos, cutoff, now):
+def audit(owner, repos, cutoff, now, *, include_clean=False):
     # The caller explicitly selects the historical observation window.
     results = []
     for repo in repos:
@@ -353,7 +366,7 @@ def audit(owner, repos, cutoff, now):
         rows = []
         for batch in pages(prefix + "/pulls?state=closed&sort=updated&direction=desc"):
             for pr in batch:
-                if not pr.get("merged_at") or not cutoff <= timestamp(pr["merged_at"]) <= now:
+                if pr["merged_at"] is None or not cutoff <= timestamp(pr["merged_at"]) <= now:
                     continue
                 sha = pr["head"]["sha"]
                 if not re.fullmatch(r"[0-9a-f]{40}", sha):
@@ -372,7 +385,7 @@ def audit(owner, repos, cutoff, now):
                 if binding:
                     row["indirect_merge"] = binding | {"historical_findings": list(row["findings"])}
                     row["findings"] = []
-            if row["findings"] or row.get("indirect_merge"):
+            if include_clean or row["findings"] or row.get("indirect_merge"):
                 results.append(row)
     return results
 
@@ -397,6 +410,35 @@ def premerge(owner, repo, number):
             "merged_at": None, "findings": findings(candidate, checks, statuses)}
 
 
+def summary_report(result):
+    """按拉取请求计数，历史豁免和间接合并均单列，不能作为检查通过的证据。"""
+    if not result["complete"]:
+        error = "接口配额不足" if result["error"] == "incomplete: rate-floor" else "无法获取审计证据或输入无效"
+        return {"schema": 1, "complete": False, "error": error}
+    rows = result["findings"]
+    failed = result["unregistered"]
+    accepted = result["accepted_history"]
+    indirect = sum(bool(row.get("indirect_merge")) for row in rows)
+    return {"schema": 1, "complete": True, "summary": {
+        "total": len(rows), "passed": len(rows) - failed - accepted - indirect,
+        "failed": failed, "accepted_history": accepted, "indirect_merge": indirect,
+    }}
+
+
+def public_evidence(data: dict) -> dict:
+    """只在输出时隐藏远端名称、链接或基线备注中的凭据，匹配历史记录仍使用原值。"""
+    def redact(value):
+        if isinstance(value, dict):
+            return public_evidence(value)
+        if isinstance(value, list):
+            return [redact(item) for item in value]
+        if isinstance(value, str) and _CREDENTIAL.search(value):
+            return "[已隐藏]"
+        return value
+
+    return {key: redact(value) for key, value in data.items()}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--owner", default="onesyue")
@@ -404,6 +446,7 @@ def main():
     parser.add_argument("--hours", type=int, default=24)
     parser.add_argument("--baseline", type=Path, default=None)
     parser.add_argument("--format", choices=("json", "text"), default="text")
+    parser.add_argument("--json", action="store_true", help="以 JSON 汇总通过、失败、已登记历史问题和间接合并的数量")
     parser.add_argument("--premerge", nargs=2, metavar=("REPO", "PR"),
                         help="also require passing current checks for an open PR")
     args = parser.parse_args()
@@ -419,9 +462,11 @@ def main():
             accepted = {}
         else:
             frozen_at, accepted = baseline(args.baseline)
-        rows = audit(args.owner, args.repos, now - timedelta(hours=args.hours), now)
+        rows = audit(args.owner, args.repos, now - timedelta(hours=args.hours), now, include_clean=args.json)
         # Apply only to merged history, before the open premerge candidate exists.
         for row in rows:
+            if args.json and not row["findings"]:
+                continue
             entry = accepted.get((row["repo"], row["pr"], row["head"]))
             if (row["merged_at"] and entry and timestamp(row["merged_at"]) <= frozen_at
                     and set(row["findings"]) <= set(entry["findings"])):
@@ -434,16 +479,18 @@ def main():
                                       for r in rows)}
     except RateFloorError:
         result = {"schema": 2, "complete": False, "error": "incomplete: rate-floor"}
-    except (ValueError, OSError, KeyError, TypeError, OverflowError):
+    except (ValueError, OSError, KeyError, TypeError, OverflowError, RecursionError):
         # Never turn inaccessible private repositories or malformed evidence into green.
         result = {"schema": 2, "complete": False,
                   "error": "API/evidence/baseline input unavailable or invalid; audit incomplete"}
-    if args.format == "json":
-        print(json.dumps(result, indent=2))
+    if args.json:
+        print(json.dumps(summary_report(result), ensure_ascii=False))
+    elif args.format == "json":
+        print(json.dumps(public_evidence(result), indent=2))
     elif not result["complete"]:
         print(result["error"])
     else:
-        for row in result["findings"]:
+        for row in map(public_evidence, result["findings"]):
             if row.get("indirect_merge"):
                 binding = row["indirect_merge"]
                 print(f'INDIRECT {row["url"]}: actual-source PR{binding["direct_pr"]} '

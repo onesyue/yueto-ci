@@ -34,7 +34,15 @@ PYTEST_STEPS = (
 )
 _ANSI = re.compile(r"\x1b\[[0-9;]*m")
 _YUEOPS_SHA = re.compile(r"\byueops ([0-9a-f]{40})\b")
-_SECRET = re.compile(r"(token|password|secret|authorization|bearer)", re.IGNORECASE)
+_SECRET = re.compile(
+    r"token|password|passwd|secret|authorization|bearer|api[-_ ]?key|credential|cookie", re.IGNORECASE,
+)
+_CREDENTIAL = re.compile(
+    r"gh[pousr]_|github_pat_|sk-[A-Za-z0-9_-]{16,}|\bbasic\s+\S+|://|[\x00-\x1f\x7f\ud800-\udfff]|"
+    rf"(?:{_SECRET.pattern})['\"]?\s*[:= ]",
+    re.IGNORECASE,
+)
+_NODE_ID = re.compile(r"tests/[^:\[\]]+\.[\w-]+(?:::[^:\[\]]+)*(?:\[.*\])?")
 
 
 def yueops_sha(title: str) -> str:
@@ -50,53 +58,53 @@ def reason_for(log_text: str, nodeid: str) -> str:
         if needle not in payload:
             continue
         reason = payload.split(needle, 1)[1].strip()
-        if _SECRET.search(reason) or "://" in reason:
+        if _SECRET.search(reason) or _CREDENTIAL.search(reason):
             return "redacted"
         return reason[:160]
     return ""
 
 
+def _objects(value) -> list[dict]:
+    if not isinstance(value, list) or not all(isinstance(item, dict) for item in value):
+        raise ValueError("GitHub 返回的记录无效")
+    return value
+
+
 def failed_pytest_jobs(jobs: list[dict]) -> list[dict]:
     selected = []
-    for job in jobs:
-        if job.get("conclusion") != "failure":
+    for job in _objects(jobs):
+        if job["conclusion"] != "failure":
             continue
-        names = [step.get("name") for step in job.get("steps") or [] if step.get("conclusion") == "failure"]
+        steps = _objects(job.get("steps", []))
+        names = [step["name"] for step in steps if step["conclusion"] == "failure"]
         if any(name in PYTEST_STEPS for name in names):
             selected.append(job)
     return selected
 
 
 def cluster(records: list[dict]) -> list[dict]:
-    """Aggregate parsed run records into node-id counts."""
-    grouped: dict[str, dict] = {}
+    """每次运行只计一次。同一分片组内的非空原因按字典序择一。"""
+    grouped: dict[str, dict[int, str]] = {}
+    shas: dict[str, set[str]] = {}
     for record in records:
+        run_id = record["run_id"]
         for nodeid in record["nodeids"]:
-            row = grouped.setdefault(nodeid, {
-                "id": nodeid,
-                "count": 0,
-                "runs": [],
-                "yueops_shas": [],
-                "reasons": Counter(),
-            })
-            row["count"] += 1
-            if record["run_id"] not in row["runs"]:
-                row["runs"].append(record["run_id"])
-            sha = record.get("yueops_sha") or ""
-            if sha and sha not in row["yueops_shas"]:
-                row["yueops_shas"].append(sha)
-            reason = record.get("reasons", {}).get(nodeid)
-            if reason:
-                row["reasons"][reason] += 1
+            runs = grouped.setdefault(nodeid, {})
+            reason = record.get("reasons", {}).get(nodeid) or ""
+            previous = runs.setdefault(run_id, reason)
+            if reason and (not previous or reason < previous):
+                runs[run_id] = reason
+            if sha := record.get("yueops_sha"):
+                shas.setdefault(nodeid, set()).add(sha)
     rows = []
-    for row in grouped.values():
-        reason = row["reasons"].most_common(1)[0][0] if row["reasons"] else ""
+    for nodeid, runs in grouped.items():
+        reasons = Counter(filter(None, runs.values()))
         rows.append({
-            "id": row["id"],
-            "count": row["count"],
-            "runs": row["runs"],
-            "yueops_shas": row["yueops_shas"],
-            "reason": reason,
+            "id": nodeid,
+            "count": len(runs),
+            "runs": sorted(runs),
+            "yueops_shas": sorted(shas.get(nodeid, set())),
+            "reason": min(reasons, key=lambda reason: (-reasons[reason], reason), default=""),
         })
     rows.sort(key=lambda item: (-item["count"], item["id"]))
     return rows
@@ -118,13 +126,14 @@ def gh_exec(args: list[str]) -> str:
     allowed = {"run", "api"}
     if not args or args[0] not in allowed:
         raise ValueError("refusing gh command")
-    if args[0] == "run" and args[1] not in {"list", "view"}:
+    if args[0] == "run" and (len(args) < 2 or args[1] not in {"list", "view"}):
         raise ValueError("refusing gh command")
     env = os.environ.copy()
     env["NO_COLOR"] = "1"
-    last = "gh failed"
     for attempt in range(4):
-        result = subprocess.run(["gh", *args], capture_output=True, text=True, env=env, check=False)
+        result = subprocess.run(
+            ["gh", *args], capture_output=True, encoding="utf-8", errors="replace", env=env, check=False,
+        )
         if result.returncode == 0:
             return strip_ansi(result.stdout)
         detail = strip_ansi(result.stderr).strip().splitlines()
@@ -132,15 +141,24 @@ def gh_exec(args: list[str]) -> str:
         if not any(token in last.lower() for token in ("stream", "eof", "timeout", "reset", "temporarily")):
             break
         time.sleep(attempt + 1)
-    raise RuntimeError(last)
+    raise RuntimeError("读取 GitHub 数据失败")
 
 
-def _json_loads(text: str):
-    return json.loads(strip_ansi(text))
+def _runs(text: str) -> list[dict]:
+    runs = _objects(json.loads(strip_ansi(text)))
+    if any(not isinstance(run.get("displayTitle", ""), str) for run in runs):
+        raise ValueError("运行标题无效")
+    return runs
+
+
+def _positive_id(value) -> int:
+    if type(value) is not int or value < 1:
+        raise ValueError("运行或任务编号无效")
+    return value
 
 
 def collect(gh, repo: str, workflow: str, limit: int, workers: int = CI_FAILURE_CLUSTER_WORKERS) -> tuple[list[dict], dict]:
-    runs = _json_loads(gh([
+    runs = _runs(gh([
         "run", "list", "--repo", repo, "--workflow", workflow, "--status", "failure",
         "--limit", str(limit),
         "--json", "databaseId,url,displayTitle,createdAt,headSha",
@@ -148,42 +166,45 @@ def collect(gh, repo: str, workflow: str, limit: int, workers: int = CI_FAILURE_
     records = []
     stats = {"runs": len(runs), "pytest_jobs": 0, "jobs_without_node_ids": 0, "log_errors": 0}
 
-    def one(run: dict) -> list[dict]:
-        payload = _json_loads(gh([
-            "api", f"repos/{repo}/actions/runs/{run['databaseId']}/jobs?per_page=100",
-        ]))
+    def one(run: dict) -> tuple[list[dict], bool]:
+        run_id = _positive_id(run["databaseId"])
+        payload = json.loads(strip_ansi(gh([
+            "api", f"repos/{repo}/actions/runs/{run_id}/jobs?per_page=100",
+        ])))
         jobs = payload["jobs"] if isinstance(payload, dict) else payload
+        selected = failed_pytest_jobs(jobs)
+        total = payload.get("total_count", len(jobs)) if isinstance(payload, dict) else len(jobs)
+        if type(total) is not int or total < len(jobs):
+            raise ValueError("任务总数无效")
         found = []
-        for job in failed_pytest_jobs(jobs):
-            try:
-                log_text = gh(["run", "view", "--repo", repo, "--job", str(job["id"]), "--log-failed"])
-            except RuntimeError:
-                found.append({
-                    "run_id": run["databaseId"],
-                    "url": run.get("url") or "",
-                    "yueops_sha": yueops_sha(run.get("displayTitle") or ""),
-                    "job_id": job["id"],
-                    "job_name": job.get("name") or "",
-                    "nodeids": [],
-                    "reasons": {},
-                    "log_error": True,
-                })
-                continue
-            nodeids = ci_check_failures.node_ids(log_text)
-            reasons = {nodeid: reason_for(log_text, nodeid) for nodeid in nodeids}
-            found.append({
-                "run_id": run["databaseId"],
+        for job in selected:
+            job_id = _positive_id(job["id"])
+            record = {
+                "run_id": run_id,
                 "url": run.get("url") or "",
                 "yueops_sha": yueops_sha(run.get("displayTitle") or ""),
-                "job_id": job["id"],
+                "job_id": job_id,
                 "job_name": job.get("name") or "",
-                "nodeids": nodeids,
-                "reasons": reasons,
-            })
-        return found
+                "nodeids": [],
+                "reasons": {},
+            }
+            found.append(record)
+            try:
+                log_text = gh(["run", "view", "--repo", repo, "--job", str(job_id), "--log-failed"])
+            except RuntimeError:
+                record["log_error"] = True
+                continue
+            log_text = strip_ansi(log_text)
+            nodeids = [node for node in ci_check_failures.node_ids(log_text)
+                       if _NODE_ID.fullmatch(node) and "\ufffd" not in node]
+            record["nodeids"] = nodeids
+            record["reasons"] = {node: reason_for(log_text, node) for node in nodeids}
+        return found, total > len(jobs)
 
     with ThreadPoolExecutor(max_workers=max(1, min(workers, 2))) as pool:
-        for found in pool.map(one, runs):
+        for found, truncated in pool.map(one, runs):
+            if truncated:
+                stats["truncated_runs"] = stats.get("truncated_runs", 0) + 1
             for record in found:
                 stats["pytest_jobs"] += 1
                 if record.get("log_error"):
@@ -195,12 +216,22 @@ def collect(gh, repo: str, workflow: str, limit: int, workers: int = CI_FAILURE_
 
 
 def success_shas(gh, repo: str, workflow: str, limit: int) -> set[str]:
-    runs = _json_loads(gh([
+    runs = _runs(gh([
         "run", "list", "--repo", repo, "--workflow", workflow, "--status", "success",
         "--limit", str(limit),
         "--json", "displayTitle",
     ]))
     return {yueops_sha(run.get("displayTitle") or "") for run in runs} - {""}
+
+
+def display_id(nodeid: str) -> str:
+    # 参数化测试的标识可能直接包含凭据，保留原始标识仅用于内部计数。
+    name, _, params = nodeid.partition("[")
+    if _CREDENTIAL.search(name):
+        return "[已隐藏]"
+    if _SECRET.search(params) or _CREDENTIAL.search(params):
+        return name + "[已隐藏]"
+    return nodeid
 
 
 def render(rows: list[dict], stats: dict, success: set[str]) -> str:
@@ -212,8 +243,20 @@ def render(rows: list[dict], stats: dict, success: set[str]) -> str:
     ]
     for row in rows:
         kind = classify(row, success)
-        lines.append(f"{row['count']}\t{kind}\t{row['id']}\t{row['reason']}")
+        lines.append(f"{row['count']}\t{kind}\t{display_id(row['id'])}\t{row['reason']}")
     return "\n".join(lines) + "\n"
+
+
+def report(rows: list[dict], stats: dict, success: set[str]) -> dict:
+    counts = {"total": len(rows), "real": 0, "flake": 0}
+    top = []
+    for row in rows:
+        kind = classify(row, success)
+        counts[kind] += 1
+        if len(top) < 10:
+            top.append({"id": display_id(row["id"]), "count": row["count"], "kind": kind})
+    return {"schema": 1, "complete": not (stats["log_errors"] or stats.get("truncated_runs")), "stats": stats,
+            "cluster_counts": counts, "top_signatures": top}
 
 
 def main(argv: list[str] | None = None, gh=gh_exec) -> int:
@@ -222,29 +265,29 @@ def main(argv: list[str] | None = None, gh=gh_exec) -> int:
     parser.add_argument("--workflow", default=WORKFLOW)
     parser.add_argument("--limit", type=int, default=20)
     parser.add_argument("--success-limit", type=int, default=40)
+    parser.add_argument("--json", action="store_true", help="以 JSON 输出聚类统计和前十个失败签名")
     args = parser.parse_args(argv)
     if args.limit < 1 or args.limit > 50:
-        print("limit must be 1..50", file=sys.stderr)
+        if args.json:
+            print(json.dumps({"schema": 1, "complete": False, "error": "运行数量必须为 1 至 50"}, ensure_ascii=False))
+        else:
+            print("limit must be 1..50", file=sys.stderr)
         return 2
-    records, stats = collect(gh, args.repo, args.workflow, args.limit)
-    # One record per job. Counts in cluster() are per job, which matches shard fan-out.
-    # Collapse to one hit per run so a 16-shard fan-out does not multiply one test.
-    per_run: dict[int, dict] = {}
-    for record in records:
-        bucket = per_run.setdefault(record["run_id"], {
-            "run_id": record["run_id"],
-            "url": record["url"],
-            "yueops_sha": record["yueops_sha"],
-            "nodeids": [],
-            "reasons": {},
-        })
-        for nodeid in record["nodeids"]:
-            if nodeid not in bucket["nodeids"]:
-                bucket["nodeids"].append(nodeid)
-            if nodeid not in bucket["reasons"] and record["reasons"].get(nodeid):
-                bucket["reasons"][nodeid] = record["reasons"][nodeid]
-    rows = cluster(list(per_run.values()))
-    print(render(rows, stats, success_shas(gh, args.repo, args.workflow, args.success_limit)), end="")
+    try:
+        records, stats = collect(gh, args.repo, args.workflow, args.limit)
+        success = success_shas(gh, args.repo, args.workflow, args.success_limit)
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError):
+        error = "无法读取运行记录或任务数据无效"
+        if args.json:
+            print(json.dumps({"schema": 1, "complete": False, "error": error}, ensure_ascii=False))
+        else:
+            print(error, file=sys.stderr)
+        return 1
+    rows = cluster(records)
+    if args.json:
+        print(json.dumps(report(rows, stats, success), ensure_ascii=False))
+    else:
+        print(render(rows, stats, success), end="")
     return 0
 
 
