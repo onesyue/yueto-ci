@@ -14,6 +14,11 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+_SCRIPTS = str(Path(__file__).resolve().parent)
+if _SCRIPTS not in sys.path:
+    sys.path.insert(0, _SCRIPTS)
+from source_evidence import HEX64, decode_json
+
 _CI_LIB = str(Path(__file__).resolve().parent / "lib")
 if _CI_LIB not in sys.path:
     sys.path.insert(0, _CI_LIB)
@@ -99,7 +104,8 @@ REUSE_WINDOW = dt.timedelta(hours=24)
 
 
 def is_post_validation_path(path: str | None) -> bool:
-    if not isinstance(path, str) or not path:
+    if (not isinstance(path, str) or "\\" in path or "\0" in path
+            or any(part.strip() in {"", ".", ".."} for part in path.split("/"))):
         return False
     if path in POST_VALIDATION_PATHS:
         return True
@@ -197,13 +203,21 @@ def inputs_digest(admission, selection, service, migration_base):
 
 
 def eligible_run(current, run, now):
-    return (run["id"] != current["run_id"]
-            and (run.get("head_repository") or {}).get("full_name") == current["repository"]
+    if not isinstance(run, dict) or not isinstance(run.get("created_at"), str):
+        return False
+    try:
+        age = now - _ts(run["created_at"])
+    except (TypeError, ValueError, OverflowError):
+        return False
+    return (type(run.get("id")) is int and run["id"] > 0 and run["id"] != current["run_id"]
+            and type(run.get("run_attempt")) is int and run["run_attempt"] > 0
+            and isinstance(run.get("head_repository"), dict)
+            and run["head_repository"].get("full_name") == current["repository"]
             and run.get("path") == WORKFLOW_PATH and run.get("event") == "workflow_dispatch"
             and run.get("head_branch") == current["default_branch"]
-            and SHA40.fullmatch(run.get("head_sha") or "") is not None
+            and isinstance(run.get("head_sha"), str) and SHA40.fullmatch(run["head_sha"]) is not None
             and run.get("status") == "completed" and run.get("conclusion") == "success"
-            and dt.timedelta() <= now - _ts(run["created_at"]) <= REUSE_WINDOW)
+            and dt.timedelta() <= age <= REUSE_WINDOW)
 
 
 def same_validation_policy(current, run, api):
@@ -217,13 +231,23 @@ def same_validation_policy(current, run, api):
     if prior == head:
         return True
     diff = api.get(f"compare/{prior}...{head}")
+    if not isinstance(diff, dict):
+        return False
     files = diff.get("files")
     if (diff.get("status") != "ahead" or diff.get("behind_by") != 0
+            or type(diff["behind_by"]) is not int or type(diff.get("total_commits")) is not int
             or not isinstance(files, list) or not files or len(files) >= EVIDENCE_COMPARE_FILE_LIMIT
-            or diff.get("total_commits") != len(diff.get("commits") or [])):
+            or not isinstance(diff.get("commits"), list) or not diff["commits"]
+            or diff["total_commits"] != len(diff["commits"])):
         return False
-    touched = {f.get("filename") for f in files} | {f["previous_filename"] for f in files if f.get("previous_filename")}
-    return bool(touched) and all(is_post_validation_path(p) for p in touched)
+    for entry in files:
+        if (not isinstance(entry, dict) or not isinstance(entry.get("status"), str)
+                or not entry["status"].strip() or not is_post_validation_path(entry.get("filename"))):
+            return False
+        if ((entry.get("status") == "renamed" or "previous_filename" in entry)
+                and not is_post_validation_path(entry.get("previous_filename"))):
+            return False
+    return True
 
 
 def hosted_success(job):
@@ -248,14 +272,19 @@ def matching_candidate(current, run, api):
         return False
     attempt = run["run_attempt"]
     jobs = api.get(f"actions/runs/{run['id']}/attempts/{attempt}/jobs?per_page=100")
+    if not isinstance(jobs, dict) or not isinstance(jobs.get("jobs"), list):
+        return False
     rows = jobs["jobs"]
-    if jobs["total_count"] != len(rows):
+    if (type(jobs.get("total_count")) is not int or jobs["total_count"] != len(rows)
+            or any(not isinstance(job, dict) or not isinstance(job.get("name"), str) for job in rows)):
         return False
     names = ["plan", "validation-evidence", *current["validation_jobs"]]
     required = [job for job in rows if job["name"] in names]
     if (not current["validation_jobs"] or sorted(job["name"] for job in required) != sorted(set(names))
             or len(names) != len(set(names))
-            or not all(hosted_success(job) and job.get("run_attempt") == attempt for job in required)):
+            or not all(hosted_success(job) and type(job.get("run_attempt")) is int
+                       and job["run_attempt"] == attempt and type(job.get("id")) is int
+                       and job["id"] >= 0 for job in required)):
         return False
     plan = next(job for job in required if job["name"] == "plan")
     log = api.get(f"actions/jobs/{plan['id']}/logs", raw=True)
@@ -282,9 +311,14 @@ def reusable_run(current, api, now):
             or not re.fullmatch(r"[0-9a-f]{64}:[0-9a-f]{64}", current["binding"])):
         return None
     since = (now - REUSE_WINDOW).strftime("%Y-%m-%dT%H:%M:%SZ")
-    runs = api.get(f"actions/workflows/build.yml/runs?branch={current['default_branch']}"
-                   f"&event=workflow_dispatch&status=success&created=%3E%3D{since}"
-                   "&per_page=100")["workflow_runs"]
+    response = api.get(f"actions/workflows/build.yml/runs?branch={current['default_branch']}"
+                       f"&event=workflow_dispatch&status=success&created=%3E%3D{since}"
+                       "&per_page=100")
+    if not isinstance(response, dict) or not isinstance(response.get("workflow_runs"), list):
+        return None
+    runs = response["workflow_runs"]
+    if any(not isinstance(run, dict) or not isinstance(run.get("display_title"), str) for run in runs):
+        return None
     allowed_services = _allowed_services(current["service"])
     titles = [f"Build & publish images {svc} {current['ref']}" for svc in allowed_services]
     named = [
@@ -335,26 +369,65 @@ class Api:
         req.add_unredirected_header("Authorization", f"Bearer {self.token}")
         with urllib.request.urlopen(req, timeout=GITHUB_HTTP_TIMEOUT_SECONDS) as response:
             data = response.read(limit) if limit else response.read()
-        return data.decode("utf-8", "replace") if raw else json.loads(data)
+        return data.decode("utf-8", "replace") if raw else decode_json(data)
 
 
-def main():
+def _required(env, key):
+    value = env.get(key)
+    if not value or not value.strip() or "\0" in value:
+        raise ValueError("缺少必要的证据参数")
+    return value
+
+
+def _rows(value, *fields):
+    if not isinstance(value, list) or not all(
+        isinstance(row, dict) and all(isinstance(row.get(k), str) and row[k].strip() for k in fields)
+        for row in value
+    ):
+        raise ValueError("证据矩阵字段无效")
+    return value
+
+
+def _check_identity(context, digest):
+    # Check the join fields before inputs_digest removes run-specific bookkeeping.
+    if (not isinstance(digest, str) or not HEX64.fullmatch(digest)
+            or not isinstance(context, dict)
+            or not isinstance(context.get("policy_revision"), str)
+            or not SHA40.fullmatch(context["policy_revision"])
+            or any(not isinstance(context.get(k), str) or not re.fullmatch(r"[1-9][0-9]*", context[k])
+                   for k in ("run_id", "run_attempt"))):
+        raise ValueError("验证身份字段无效")
+
+
+def _run(command):
     env = os.environ
-    admission = json.loads((Path(env["RUNNER_TEMP"]) / "ops-admission.json").read_bytes())
-    selection = json.loads(env["EVIDENCE_SELECTION"])
-    if sys.argv[1] == "identity":
-        inputs = inputs_digest(admission, selection, env["EVIDENCE_SERVICE"], env["EVIDENCE_BASE"])
+    admission_path = Path(_required(env, "RUNNER_TEMP")) / "ops-admission.json"
+    if not admission_path.is_file():
+        raise ValueError("缺少准入证据")
+    admission = decode_json(admission_path.read_bytes())
+    matrix = _rows(admission["validation_matrix"], "validation", "ref")
+    selection = _rows(decode_json(env["EVIDENCE_SELECTION"]), "service", "validation", "ref")
+    service = _required(env, "EVIDENCE_SERVICE")
+    if command == "identity":
+        _check_identity(admission["identity"], admission["admission_sha256"])
+        plan = admission["ops_plan"]
+        if plan is not None:
+            _check_identity(plan["context"], plan["plan_sha256"])
+        inputs = inputs_digest(admission, selection, service, env["EVIDENCE_BASE"])
         workflow = hashlib.sha256(Path(WORKFLOW_PATH).read_bytes()).hexdigest()
         print(f"binding={workflow}:{inputs}")
         return
-    if sys.argv[1] != "decide":
-        raise ValueError("unknown command")
-    matrix = admission["validation_matrix"]
+    builds = _rows(decode_json(env["EVIDENCE_BUILDS"]), "service", "validation", "ref")
+    # Candidate builds may omit the ref override. Only an exact SHA can be reused.
+    if not SHA40.fullmatch(env["EVIDENCE_REF"]):
+        print("Full validation required")
+        return
+    for key in ("GITHUB_REPOSITORY", "DEFAULT_BRANCH", "GITHUB_RUN_ID"):
+        _required(env, key)
     group = {row["validation"] for row in matrix}
     flags = {"yue-node": "REUSE_YUE_NODE", "yueops": "REUSE_YUEOPS", "yueboard": "REUSE_YUEBOARD"}
     flag = flags.get(next(iter(group)), "") if len(group) == 1 else ""
     enabled = bool(flag) and env.get(flag, "").strip().lower() != "false"
-    builds = json.loads(env["EVIDENCE_BUILDS"])
     validation_only = env.get("VALIDATION_ONLY", "").strip().lower() == "true"
     promote = env.get("EVIDENCE_PROMOTE") == "true"
     if validation_only:
@@ -371,7 +444,7 @@ def main():
     current = {
         "repository": env["GITHUB_REPOSITORY"], "run_id": int(env["GITHUB_RUN_ID"]),
         "head_sha": env["GITHUB_SHA"], "default_branch": env["DEFAULT_BRANCH"],
-        "service": env["EVIDENCE_SERVICE"], "ref": env["EVIDENCE_REF"],
+        "service": service, "ref": env["EVIDENCE_REF"],
         "binding": env["VALIDATION_IDENTITY"], "image_version": env.get("ImageVersion", ""),
         "image_os": env.get("ImageOS", ""), "runner_os": env.get("RUNNER_OS", ""),
         "runner_arch": env.get("RUNNER_ARCH", ""),
@@ -387,17 +460,31 @@ def main():
         print(f"Evidence lookup unavailable ({type(exc).__name__}). Full validation required.")
         return
     if run:
+        summary = _required(env, "GITHUB_STEP_SUMMARY")
+        output = _required(env, "GITHUB_OUTPUT")
         message = f"REPRODUCED_BY_IDENTITY from run {run['id']} attempt {run['run_attempt']}"
-        print(message)
-        with open(env["GITHUB_STEP_SUMMARY"], "a") as out:
+        with open(summary, "a") as out:
             print(message, file=out)
             for residual in NOT_REPRODUCED_BY_IDENTITY:
                 print(f"- Original run observed {residual}", file=out)
-        with open(env["GITHUB_OUTPUT"], "a") as out:
+        with open(output, "a") as out:
             print(f"attempt={int(run['run_attempt'])}\nrun={int(run['id'])}", file=out)
+        print(message)
     else:
         print("Full validation required")
 
 
+def main() -> int:
+    if len(sys.argv) != 2 or sys.argv[1] not in ("identity", "decide"):
+        print("请选择 identity 或 decide", file=sys.stderr)
+        return 1
+    try:
+        _run(sys.argv[1])
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        print("验证证据缺失、格式错误或无法读写", file=sys.stderr)
+        return 1
+    return 0
+
+
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
