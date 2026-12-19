@@ -5,7 +5,6 @@ import argparse
 import hashlib
 import json
 import os
-from pathlib import Path
 import re
 import shutil
 import signal
@@ -13,6 +12,7 @@ import subprocess
 import sys
 import time
 import uuid
+from pathlib import Path
 
 _CI_LIB = str(Path(__file__).resolve().parent / "lib")
 if _CI_LIB not in sys.path:
@@ -28,6 +28,11 @@ from ci_constants import (
 )
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT / 'scripts') not in sys.path:
+    sys.path.insert(0, str(ROOT / 'scripts'))
+import ci_check_local
+import ci_check_prepared
+
 SECRET_ENV = ('GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN')
 EXECUTION_SECONDS = 330 * 60
 INITIAL_FREE = 8 * 1024**3
@@ -54,10 +59,10 @@ def cleanup_containers(output: Path) -> None:
         if receipt.name not in ('container.json', 'container.cid'):
             continue
         try:
-            if receipt.is_symlink():
+            if receipt.is_symlink() or not receipt.is_file():
                 raise ValueError('container receipt is not an owned regular file')
             container = (receipt.read_text().strip() if receipt.name == 'container.cid'
-                         else json.loads(receipt.read_text())['container_id'])
+                         else ci_check_local.read_receipt(receipt).get('container_id'))
             if not isinstance(container, str) or not re.fullmatch(r'[a-f0-9]{64}', container):
                 raise ValueError('invalid recorded container identity')
             if container in seen:
@@ -133,12 +138,12 @@ def recover_session(output: Path) -> None:
     path = output / 'controller-session.json'
     if not path.exists():
         return
-    if path.is_symlink():
-        raise ValueError('controller session receipt must be a regular file')
-    record = json.loads(path.read_text())
-    pid = record['pid']
-    if (type(pid) is not int or pid <= 1 or record['output'] != str(output.resolve())
-            or record['identity']['group'] != pid or record['identity']['session'] != pid):
+    record = ci_check_local.read_receipt(path)
+    pid = record.get('pid')
+    identity = record.get('identity')
+    if (type(pid) is not int or not 1 < pid <= 2**31 - 1 or record.get('output') != str(output.resolve())
+            or not isinstance(identity, dict) or identity.get('group') != pid or identity.get('session') != pid
+            or not isinstance(record.get('owner'), str) or not record['owner'] or '\0' in record['owner']):
         raise ValueError('controller session ownership differs')
     try:
         current = process_identity(pid)
@@ -175,14 +180,51 @@ def sample_resources(output: Path) -> int:
 
 
 def completed(output: Path) -> bool:
-    summary = json.loads((output / 'local/execution.json').read_text())
-    admission = json.loads((output / 'admission.json').read_text())
-    expected = [row['ops_role'] for row in admission['validation_matrix'] if row['validation'] == 'yueops'] + ['join']
-    return (admission.get('validation_only') is True and admission.get('mode') == 'sharded'
-            and 'native' in expected and len(expected) == len(set(expected))
-            and summary.get('complete') is True and summary.get('roles') == expected
-            and set(summary.get('exit_codes', {})) == set(expected)
-            and all(type(code) is int for code in summary['exit_codes'].values()))
+    try:
+        return ci_check_local.execution_status(output)[2]
+    except (OSError, ValueError):
+        return False
+
+
+def read_result(output: Path) -> dict:
+    value = ci_check_local.read_receipt(output / 'hosted-result.json')
+    code = value.get('exit_code')
+    statuses = ('VALIDATION_PASSED', 'VALIDATION_FAILED', 'INFRASTRUCTURE_FAILED')
+    if (type(value.get('schema')) is not int or value['schema'] != 1
+            or type(code) is not int or code not in range(len(statuses)) or value.get('status') != statuses[code]
+            or type(value.get('complete')) is not bool
+            or not isinstance(value.get('cleanup_problems', []), list)):
+        raise ValueError('invalid hosted result receipt')
+    # Cleanup can turn a successful CLI into an infrastructure failure.
+    if code != 2:
+        cli_code = value.get('cli_exit_code', code)
+        if (not value['complete'] or type(cli_code) is not int or cli_code != code
+                or any(key in value for key in ('problem', 'cleanup_problem', 'session_cleanup_problem'))
+                or value.get('cleanup_problems')):
+            raise ValueError('hosted result contradicts controller evidence')
+    return value
+
+
+def diagnostic_summary(output: Path) -> dict:
+    """Cross-check the hosted verdict with the retained local evidence, offline."""
+    local = ci_check_local.diagnostic_summary(output)
+    hints = local['hints']
+    counts = local['counts']
+    counts['cleanup_problems'] = 0
+    try:
+        result = read_result(output)
+    except (OSError, ValueError):
+        hints.append('Check hosted-result.json or retrieve the complete replay artifact.')
+    else:
+        counts['cleanup_problems'] = (len(result.get('cleanup_problems', []))
+                                      + int('cleanup_problem' in result) + int('session_cleanup_problem' in result))
+        if counts['cleanup_problems']:
+            hints.append('Check controller and container cleanup before retrying.')
+        if result['exit_code'] == 1:
+            hints.append('Review the validation failures in hosted.log.')
+        elif result['exit_code'] == 2:
+            hints.append('Check hosted.log and host-resources.jsonl for disk or time budget exhaustion.')
+    return {'check': 'hosted', 'ok': not hints, 'counts': counts, 'hints': sorted(hints)}
 
 
 def policy_revision() -> str:
@@ -190,7 +232,7 @@ def policy_revision() -> str:
                                    text=True, timeout=GIT_REV_PARSE_SHORT_TIMEOUT_SECONDS).strip()
 
 
-def run(source: str, board: str, base: str, output: Path, *, timeout_seconds: int = EXECUTION_SECONDS) -> int:
+def run(source: str, board: str, base: str, output: Path, *, timeout_seconds: float = EXECUTION_SECONDS) -> int:
     output.mkdir(parents=True, exist_ok=True)
     # Exclusive ownership prevents a duplicate invocation cleaning a live replay.
     try:
@@ -209,7 +251,10 @@ def run(source: str, board: str, base: str, output: Path, *, timeout_seconds: in
     process = None
     session_id = None
     try:
-        if not all(re.fullmatch(r'[0-9a-f]{40}', value) for value in (source, board, base)):
+        if type(timeout_seconds) not in (int, float) or not 0 < timeout_seconds <= sys.float_info.max:
+            receipt['timeout_seconds'] = None
+            raise ValueError('execution time budget must be positive and finite')
+        if not all(isinstance(value, str) and re.fullmatch(r'[0-9a-f]{40}', value) for value in (source, board, base)):
             raise ValueError('hosted replay inputs must be exact commit SHAs')
         env = clean_environment(output, base)
         receipt['policy_revision'] = policy_revision()
@@ -252,11 +297,9 @@ def run(source: str, board: str, base: str, output: Path, *, timeout_seconds: in
                 except subprocess.TimeoutExpired:
                     continue
         receipt['cli_exit_code'] = result
-        receipt['complete'] = completed(output)
-        if result == 0 and receipt['complete']:
-            summary = json.loads((output / 'local/execution.json').read_text())
-            if any(summary['exit_codes'].values()):
-                raise ValueError('successful CLI contradicts failing role receipts')
+        _, codes, receipt['complete'] = ci_check_local.execution_status(output)
+        if result == 0 and receipt['complete'] and any(codes.values()):
+            raise ValueError('successful CLI contradicts failing role receipts')
         if receipt['complete'] and result in (0, 1):
             code = result
             receipt['status'] = 'VALIDATION_PASSED' if result == 0 else 'VALIDATION_FAILED'
@@ -288,15 +331,19 @@ def finalize(output: Path) -> int:
     """An independent always-step recovers evidence if the controller was killed."""
     output.mkdir(parents=True, exist_ok=True)
     path = output / 'hosted-result.json'
-    value = (json.loads(path.read_text()) if path.exists() else
-             {'schema': 1, 'status': 'INFRASTRUCTURE_FAILED', 'complete': False,
-              'exit_code': 2, 'problem': 'controller did not produce a terminal receipt'})
+    try:
+        value = read_result(output)
+    except (OSError, ValueError):
+        value = {'schema': 1, 'status': 'INFRASTRUCTURE_FAILED', 'complete': False,
+                 'exit_code': 2, 'problem': 'controller did not produce a terminal receipt'}
     for cleanup in (recover_session, cleanup_containers):
         try:
             cleanup(output)
         except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
             value.update(status='INFRASTRUCTURE_FAILED', exit_code=2)
             value.setdefault('cleanup_problems', []).append(str(error))
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        return 2
     path.write_text(json.dumps(value, indent=2) + '\n')
     return 2 if value['status'] == 'INFRASTRUCTURE_FAILED' else 0
 
@@ -306,8 +353,16 @@ def main() -> int:
     for name in ('source', 'board', 'base'):
         parser.add_argument('--' + name)
     parser.add_argument('--output', type=Path, required=True)
-    parser.add_argument('--cleanup-only', action='store_true')
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument('--cleanup-only', action='store_true')
+    checks = {'local': ci_check_local.diagnostic_summary, 'hosted': diagnostic_summary,
+              'prepared': ci_check_prepared.diagnostic_summary}
+    modes.add_argument('--diagnose', choices=checks, help='read only the selected replay receipts and print JSON')
     args = parser.parse_args()
+    if args.diagnose:
+        summary = checks[args.diagnose](args.output)
+        print(json.dumps(summary, sort_keys=True))
+        return 0 if summary['ok'] else 1
     if args.cleanup_only:
         return finalize(args.output.resolve())
     if not all((args.source, args.board, args.base)):
