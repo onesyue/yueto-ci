@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import re
 import sys
 
-# Node ids keep spaces inside parameter brackets. Pytest puts " - " before the message.
-_NODE = re.compile(r"(?:FAILED|ERROR) (tests/.+?)(?: - |$)")
+# GitHub log lines can include a job and an empty step before the timestamp.
+_PREFIX = re.compile(r"^(?:[^\t]*\t){0,2}\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z\s+")
+# A parameter may itself contain " - ". Do not accept an unfinished bracket.
+_NODE = re.compile(r"\b(?:FAILED|ERROR)\s+(tests/[^\s\[][^\[]*?(?:\[.*?\])?)(?: -(?: |$)|$)")
 
 
 def node_ids(text: str) -> list[str]:
@@ -14,12 +17,11 @@ def node_ids(text: str) -> list[str]:
     found: list[str] = []
     seen: set[str] = set()
     for line in text.splitlines():
-        payload = line.split("Z ", 1)[-1]
-        match = _NODE.search(payload)
+        match = _NODE.search(_PREFIX.sub("", line).rstrip())
         if match is None:
             continue
-        node = match.group(1).strip()
-        if node and node not in seen:
+        node = match.group(1)
+        if not node.endswith(("::", "/")) and node not in seen:
             seen.add(node)
             found.append(node)
     return found
@@ -30,7 +32,7 @@ def failure_ids(text: str, repo: str) -> list[str]:
     result = node_ids(text)
     if repo in {"yueboard", "yue-node"}:
         for line in text.splitlines():
-            payload = line.split("Z ", 1)[-1].strip()
+            payload = _PREFIX.sub("", line).strip()
             match = re.search(r"--- FAIL: (\S+)", payload)
             diagnostic = ""
             if match:
@@ -43,10 +45,28 @@ def failure_ids(text: str, repo: str) -> list[str]:
 
 
 def main() -> int:
-    items = node_ids(sys.stdin.read())
+    diagnostic = "--json" in sys.argv[1:]
+    if diagnostic and sys.argv[1:] != ["--json"]:
+        print(json.dumps({"error": "参数无效", "exit_code": 2}, sort_keys=True))
+        return 2
+    raw = sys.stdin.buffer.read()
+    try:
+        text = raw.decode("utf-8")
+        invalid_utf8 = False
+    except UnicodeDecodeError:
+        text = raw.decode("utf-8", errors="replace")
+        invalid_utf8 = True
+    items = node_ids(text)
+    code = 1 if items else 0
+    if diagnostic:
+        # Node IDs and exception text can both contain credentials.
+        print(json.dumps({"exit_code": code, "failure_count": len(items),
+                          "invalid_utf8": invalid_utf8, "line_count": len(text.splitlines())},
+                         sort_keys=True))
+        return code
     for item in items:
         print(item)
-    return 1 if items else 0
+    return code
 
 
 if __name__ == "__main__":
