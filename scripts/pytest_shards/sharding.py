@@ -108,22 +108,30 @@ def plan(source, context, count, serial, weights=None, timing=None):
 def validate_plan(value):
     required = {"schema", "kind", "source_revision", "context", "pytest_ini_sha256", "entry_sha256",
                 "recorder_sha256", "modules", "assignments", "plan_sha256"}
-    require(set(value) == required and value["schema"] == 1
+    require(isinstance(value, dict) and set(value) == required
+            and type(value["schema"]) is int and value["schema"] == 1
             and value["kind"] == "ops-pytest-module-plan", "invalid plan schema")
     expected = dict(value)
     digest = expected.pop("plan_sha256")
     require(sha(encoded(expected)) == digest, "plan digest mismatch")
-    require(SHA.fullmatch(value["source_revision"]), "invalid source revision")
+    require(isinstance(value["source_revision"], str) and SHA.fullmatch(value["source_revision"]),
+            "invalid source revision")
+    require(all(isinstance(value[key], str) and re.fullmatch(r"[0-9a-f]{64}", value[key])
+                for key in ("pytest_ini_sha256", "entry_sha256", "recorder_sha256")),
+            "invalid plan input digest")
     context_ok(value["context"])
     modules = value["modules"]
     require(isinstance(modules, dict) and modules
-            and all(safe_module(m) and re.fullmatch(r"[0-9a-f]{64}", h)
+            and all(safe_module(m) and isinstance(h, str) and re.fullmatch(r"[0-9a-f]{64}", h)
                     for m, h in modules.items()), "invalid module inventory")
+    require(isinstance(value["assignments"], list), "invalid assignments")
     seen, ids = [], []
     for item in value["assignments"]:
-        require(set(item) == {"id", "modules"} and item["modules"],
+        require(isinstance(item, dict) and set(item) == {"id", "modules"}
+                and isinstance(item["modules"], list) and item["modules"]
+                and all(isinstance(m, str) for m in item["modules"]),
                 "empty or malformed assignment")
-        require(re.fullmatch(r"ordinary-[0-9]{3,}|serial", item["id"]),
+        require(isinstance(item["id"], str) and re.fullmatch(r"ordinary-[0-9]{3,}|serial", item["id"]),
                 "invalid assignment id")
         ids.append(item["id"])
         seen.extend(item["modules"])

@@ -16,7 +16,13 @@ import tempfile
 import time
 from pathlib import Path, PurePosixPath
 
-from .collection import collect_reference_parts, inspect_session, join_reference_collections, shard_pythonpath
+from .collection import (
+    collect_reference_parts,
+    inspect_session,
+    join_reference_collections,
+    require_evidence_root,
+    shard_pythonpath,
+)
 from .config import NATIVE_TARGETS, SHA, SKIP_BASELINE
 from .reporting import aggregate, envelope
 from .sharding import plan, validate_plan
@@ -389,6 +395,9 @@ def materialize_split_reference(directories, assignments, dest, *, bindings=None
     payloads = []
     for assignment in assignments:
         src = directories["reference-" + assignment["id"]]
+        require_evidence_root(src)
+        part = src / "parts" / assignment["id"]
+        require(not part.parent.is_symlink() and not part.is_symlink(), "symlink reference part")
         payload = read_json(src / "joined.json")
         if bindings is not None:
             metadata = read_json(src / "parts" / assignment["id"] / "metadata.json")
@@ -400,7 +409,7 @@ def materialize_split_reference(directories, assignments, dest, *, bindings=None
                     "reference execution identity differs")
         require(payload.get("parts") == [assignment["id"]],
                 "reference part does not match its assignment")
-        shutil.copytree(src / "parts" / assignment["id"], dest / "parts" / assignment["id"])
+        shutil.copytree(part, dest / "parts" / assignment["id"], symlinks=True)
         payloads.append(payload)
     require(len({item["invocation_id"] for item in payloads}) == len(payloads),
             "reused reference invocation")
@@ -531,10 +540,13 @@ def main():
     create.add_argument("--context", type=Path, required=True)
     create.add_argument("--shards", type=int, required=True)
     create.add_argument("--serial-module", action="append", default=[])
-    verify = sub.add_parser("aggregate")
-    verify.add_argument("--plan", type=Path, required=True)
-    verify.add_argument("--reference", type=Path, required=True)
-    verify.add_argument("--shard", type=Path, action="append", required=True)
+    check = sub.add_parser(
+        "verify-plan", help="核对收集清单与每个分片的执行证据，输出覆盖统计。",
+        description="每个分片传一次 --shard。失衡比为最大用例数除以平均用例数，含串行和空分片。")
+    for verify in (sub.add_parser("aggregate"), check):
+        verify.add_argument("--plan", type=Path, required=True)
+        verify.add_argument("--reference", type=Path, required=True)
+        verify.add_argument("--shard", type=Path, action="append", required=True)
     expand_cli = sub.add_parser("expand")
     expand_cli.add_argument("--targets", type=Path, required=True)
     expand_cli.add_argument("--source", type=Path)
@@ -605,8 +617,10 @@ def main():
     try:
         if args.command == "plan":
             result = plan(args.source, read_json(args.context), args.shards, args.serial_module)
-        elif args.command == "aggregate":
+        elif args.command in ("aggregate", "verify-plan"):
             result = aggregate(read_json(args.plan), args.reference, args.shard)
+            if args.command == "verify-plan":
+                result = result["plan_summary"]
         elif args.command == "expand":
             result = expand(read_json(args.targets), args.source, args.board,
                             args.runner, args.capacity, args.shards,
@@ -643,8 +657,9 @@ def main():
             except (ValueError, OSError) as retained_error:
                 print(json.dumps({"diagnostic_retention": "FAILED",
                                   "error_class": type(retained_error).__name__}), file=sys.stderr)
+        problem = "分片计划或执行证据校验失败" if args.command == "verify-plan" else str(error)
         print(json.dumps({"status": "REJECTED", "release_acceptance": False,
-                          "problem": str(error)}), file=sys.stderr)
+                          "problem": problem}, ensure_ascii=False), file=sys.stderr)
         return 1
     print(json.dumps(result, indent=2, ensure_ascii=False))
     return 0

@@ -266,6 +266,31 @@ class ShardPrimitives(unittest.TestCase):
         self.assertEqual(self.serial["modules"], ["tests/test_c.py"])
         self.assertEqual(validate_plan(self.plan), self.plan)
 
+    def test_resealed_plan_rejects_ambiguous_inventory_and_malformed_assignments(self):
+        def rename(value):
+            old = value["assignments"][0]["modules"][0]
+            new = "tests/test_nested\\case.py"
+            value["modules"][new] = value["modules"].pop(old)
+            value["assignments"][0]["modules"][0] = new
+
+        for mutation in (
+            rename,
+            lambda p: p.update(schema=True),
+            lambda p: p.update(source_revision=None),
+            lambda p: p.update(recorder_sha256="short"),
+            lambda p: p.update(assignments={}),
+            lambda p: p["assignments"][0].update(id=None),
+            lambda p: p["assignments"][0].update(modules=dict.fromkeys(p["assignments"][0]["modules"])),
+            lambda p: p["assignments"][0]["modules"].pop(),
+            lambda p: p["assignments"][0]["modules"].append(p["assignments"][1]["modules"][0]),
+        ):
+            value = copy.deepcopy(self.plan)
+            mutation(value)
+            value.pop("plan_sha256")
+            value["plan_sha256"] = sha(encoded(value))
+            with self.subTest(mutation=mutation), self.assertRaises(ValueError):
+                validate_plan(value)
+
     def test_measured_weights_rebalance_without_entering_the_plan_digest(self):
         heavy = {
             "tests/test_a.py": 100000,
@@ -428,6 +453,107 @@ class ShardPrimitives(unittest.TestCase):
                  for d in [reference, *directories] for p in d.iterdir()}
         self.assertEqual(before, after)
 
+    def test_verify_plan_is_deterministic_and_rejects_incomplete_coverage(self):
+        reference, directories = self.bundle()
+        path = self.base / "plan.json"
+        path.write_text(json.dumps(self.plan))
+
+        def verify(shards):
+            return subprocess.run(
+                [sys.executable, str(ROOT / "scripts/pytest-shards.py"), "verify-plan",
+                 "--plan", str(path), "--reference", str(reference),
+                 *(arg for shard in shards for arg in ("--shard", str(shard)))],
+                capture_output=True, text=True, timeout=10, check=False)
+
+        result = verify(directories)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, verify(reversed(directories)).stdout)
+        self.assertEqual(json.loads(result.stdout), {
+            "schema": 1, "plan_sha256": self.plan["plan_sha256"], "release_acceptance": False,
+            "shard_counts": {"ordinary-000": 3, "ordinary-001": 2, "serial": 1},
+            "collected_count": 6, "union_count": 6, "coverage_complete": True,
+            "imbalance_ratio": 1.5,
+        })
+        for shards in (directories[:-1], [directories[0], directories[0], directories[-1]]):
+            failure = verify(shards)
+            self.assertEqual(failure.returncode, 1)
+            self.assertEqual(failure.stdout, "")
+            self.assertEqual(json.loads(failure.stderr)["status"], "REJECTED")
+        events = reference / "events.jsonl"
+        rows = [json.loads(line) for line in events.read_text().splitlines()]
+        corpus = next(row for row in rows if row.get("event") == "collection_corpus")
+        corpus["nodeids"].append("tests/test_a.py::test_missing")
+        corpus["count"] += 1
+        corpus["ordered_nodeids_sha256"] = sha(json.dumps(corpus["nodeids"], ensure_ascii=False).encode())
+        events.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        failure = verify(directories)
+        self.assertEqual(failure.returncode, 1)
+        self.assertEqual(failure.stdout, "")
+        self.assertNotIn("test_missing", failure.stderr)
+        (directories[0] / "selection.json").write_text("[]")
+        malformed = verify(directories)
+        self.assertEqual(malformed.returncode, 1)
+        self.assertEqual(json.loads(malformed.stderr)["status"], "REJECTED")
+
+    def test_join_rechecks_reference_parts_and_collection_skips(self):
+        reference = self.base / "split"
+        parts = []
+        ids = []
+        directories = []
+        for assignment in self.plan["assignments"]:
+            output, result = self.run_session(assignment, collect_only=True)
+            self.assertEqual(result.returncode, 0)
+            part = reference / "parts" / assignment["id"]
+            part.parent.mkdir(parents=True, exist_ok=True)
+            output.rename(part)
+            parts.append(inspect_session(part, self.plan, assignment | {"collect_only": True}))
+            ids.append(assignment["id"])
+            directory, result = self.run_session(assignment)
+            self.assertEqual(result.returncode, 0)
+            directories.append(directory)
+        joined = join_reference_collections(parts)
+        payload = {
+            **joined, "schema": 1, "assignment_id": "reference", "parts": ids,
+            "invocation_id": parts[0]["invocation_id"], "runner_context": parts[0]["runner_context"],
+            "execution_context": parts[0]["execution_context"],
+            "junit_sha256": sha(json.dumps(joined, sort_keys=True).encode()),
+        }
+        index = reference / "joined.json"
+        index.write_text(json.dumps(payload))
+        self.assertEqual(aggregate(self.plan, reference, directories)["case_count"], 6)
+        rejected = reference / "rejected.json"
+        rejected.write_text("{}")
+        self.reject(reference, directories, "rejected execution")
+        rejected.unlink()
+        for change, message in (
+            ({"parts": ids[:-1]}, "parts differ"),
+            ({"nodeids": joined["nodeids"] * 2}, "duplicate reference"),
+            ({"junit_sha256": "0" * 64}, "invalid reference join"),
+        ):
+            index.write_text(json.dumps(payload | change))
+            self.reject(reference, directories, message)
+        index.write_text(json.dumps(payload))
+        exit_file = reference / "parts" / ids[-1] / "pytest-exit-code.txt"
+        exit_file.write_text("1")
+        self.reject(reference, directories, "exits disagree")
+        exit_file.write_text("0")
+        events = exit_file.with_name("events.jsonl")
+        original = events.read_bytes()
+        lines = original.splitlines(keepends=True)
+        lines.insert(-1, b'{"outcome":"failed"}\n')
+        events.write_bytes(b"".join(lines))
+        self.reject(reference, directories, "failed outcome")
+        events.write_bytes(original)
+        metadata = exit_file.with_name("metadata.json")
+        original = metadata.read_bytes()
+        for bad in ([], json.loads(original) | {"identity": []}):
+            metadata.write_text(json.dumps(bad))
+            self.reject(reference, directories, "identity")
+        metadata.write_bytes(original)
+        xml = directories[0] / "pytest.xml"
+        xml.write_bytes(xml.read_bytes().replace(b"existing collection skip", b"different skip"))
+        self.reject(reference, directories, "different collection skips")
+
     def test_missing_duplicate_changed_plan_and_mismatched_identities_reject(self):
         reference, directories = self.bundle()
         self.reject(reference, directories[:-1], "missing")
@@ -563,6 +689,8 @@ class ShardPrimitives(unittest.TestCase):
         self.assertEqual(len(recorded), 1)
         self.assertEqual(recorded[0]["pytest_process_exit_code"], 5)
         self.assertEqual(recorded[0]["nodeids"], [])
+        self.assertEqual(result["plan_summary"]["shard_counts"][recorded[0]["assignment_id"]], 0)
+        self.assertEqual(result["plan_summary"]["imbalance_ratio"], 2.0)
         self.assertIsNotNone(empty)
 
     def test_cli_errors_fail_closed_and_workflow_requires_join(self):

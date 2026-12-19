@@ -15,10 +15,14 @@ from .support import read_json, require, runner_context, sha
 from .timing import load_timing
 
 
-def _require_evidence_directory(directory):
+def require_evidence_root(directory):
     require(directory.is_dir() and not directory.is_symlink(), "invalid evidence directory")
     require(not (directory / "rejected.json").exists()
             and not (directory / "rejected.json").is_symlink(), "rejected execution evidence")
+
+
+def _require_evidence_directory(directory):
+    require_evidence_root(directory)
     for name in FILES:
         require((directory / name).is_file() and not (directory / name).is_symlink(),
                 f"missing or symlink evidence: {name}")
@@ -29,7 +33,8 @@ def _selection_plan(selection, value, assignment):
     collect_only = reference or bool(isinstance(assignment, dict) and assignment.get("collect_only"))
     modules = ["tests"] if reference else assignment["modules"]
     role = "reference" if reference else assignment["id"]
-    require(set(selection) == {"plan_sha256", "assignment_id", "modules", "pytest_argv",
+    require(isinstance(selection, dict)
+            and set(selection) == {"plan_sha256", "assignment_id", "modules", "pytest_argv",
                                "pytest_addopts"}
             and selection["plan_sha256"] == value["plan_sha256"]
             and selection["assignment_id"] == role and selection["modules"] == modules
@@ -48,14 +53,14 @@ def _normalize_pytest_argv(argv, collect_only, reference, modules):
     has_xml = (isinstance(argv, list) and len(argv) == len(suffix) + 3
                and argv[-2] == "--junitxml" and isinstance(argv[-1], str)
                and Path(argv[-1]).is_absolute() and Path(argv[-1]).name == "pytest.xml")
-    require(isinstance(argv, list) and isinstance(argv[0], str) and argv[0]
+    require(isinstance(argv, list) and argv and isinstance(argv[0], str) and argv[0]
             and (argv[1:-2] == suffix if has_xml else argv[1:] == suffix),
             "unexpected pytest arguments or filtering")
     return argv, has_xml
 
 
 def _require_run_identity(metadata, value, argv, execution_attempt):
-    require(metadata.get("source_revision") == value["source_revision"]
+    require(isinstance(metadata, dict) and metadata.get("source_revision") == value["source_revision"]
             and metadata.get("policy_revision") == value["context"]["policy_revision"]
             and metadata.get("source_tracked_dirty") is False
             and metadata.get("recorder_sha256") == value["recorder_sha256"]
@@ -64,7 +69,7 @@ def _require_run_identity(metadata, value, argv, execution_attempt):
             and metadata.get("serial") is True, "source/policy/recorder identity mismatch")
     identity = metadata.get("identity", {})
     mapping = {"GITHUB_RUN_ID": "run_id", "GITHUB_SHA": "policy_revision"}
-    require(identity.get("GITHUB_REPOSITORY") == "onesyue/yueto-ci"
+    require(isinstance(identity, dict) and identity.get("GITHUB_REPOSITORY") == "onesyue/yueto-ci"
             and identity.get("GITHUB_RUN_ATTEMPT") == (execution_attempt or value["context"]["run_attempt"])
             and all(identity.get(k) == value["context"][v] for k, v in mapping.items()),
             "run/attempt/runner identity mismatch")
@@ -117,8 +122,9 @@ def _require_bound_session(metadata, session, timing, collection, corpus, rows):
 def _require_corpus(corpus):
     nodeids = corpus.get("nodeids")
     require(corpus.get("scope") == "controller_selected" and isinstance(nodeids, list)
-            and all(isinstance(n, str) for n in nodeids)
-            and len(nodeids) == len(set(nodeids)) and corpus.get("count") == len(nodeids)
+            and all(isinstance(n, str) and n for n in nodeids)
+            and len(nodeids) == len(set(nodeids))
+            and type(corpus.get("count")) is int and corpus["count"] == len(nodeids)
             and corpus.get("ordered_nodeids_sha256")
             == sha(json.dumps(nodeids, ensure_ascii=False).encode()),
             "invalid selected corpus")
@@ -135,15 +141,16 @@ def _require_process_result(directory, collect_only, nodeids, reference, rows, t
     begin = int((directory / "pytest-start-unix-ns.txt").read_text())
     end = int((directory / "pytest-finish-unix-ns.txt").read_text())
     require(0 < begin <= end, "invalid process window")
+    require(not any(r.get("outcome") == "failed" for r in rows),
+            "failed outcome contradicts successful exit")
     if collect_only:
-        require(nodeids and not any(r.get("event") == "phase_timing" for r in rows),
+        require((nodeids or expected_rc == 5)
+                and not any(r.get("event") == "phase_timing" for r in rows),
                 "reference must be full collection-only evidence")
     else:
         diagnostic = load_timing().inspect(directory)
         require(diagnostic["evidence_status"] == "COMPLETE",
                 "incomplete diagnostic evidence: " + "; ".join(diagnostic["problems"]))
-        require(not any(r.get("outcome") == "failed" for r in rows),
-                "failed outcome contradicts successful exit")
     return rc, expected_rc, begin, end
 
 
@@ -188,26 +195,30 @@ def join_reference_collections(parts):
         require(isinstance(part, dict) and isinstance(part.get("nodeids"), list)
                 and isinstance(part.get("collection_skips"), dict), "invalid reference part")
         for nodeid in part["nodeids"]:
-            require(isinstance(nodeid, str) and nodeid not in seen, "duplicate node id")
+            require(isinstance(nodeid, str) and nodeid and nodeid not in seen,
+                    "empty or duplicate node id")
             seen.add(nodeid)
             nodeids.append(nodeid)
         for module, reason in part["collection_skips"].items():
             require(isinstance(module, str) and isinstance(reason, str) and reason,
                     "invalid collection skip")
-            if module in skips and skips[module] != reason:
-                require(False, "collection skip mismatch: " + module)
+            require(module not in skips, "duplicate collection skip or collection skip mismatch")
             skips[module] = reason
     return {"nodeids": nodeids, "collection_skips": skips}
 
 
 def require_reference_join(parts, expected_nodeids, expected_skips):
     joined = join_reference_collections(parts)
+    require(isinstance(expected_nodeids, list)
+            and all(isinstance(n, str) and n for n in expected_nodeids),
+            "invalid reference node ids")
+    expected = set(expected_nodeids)
+    require(len(expected) == len(expected_nodeids), "duplicate reference node id")
     have = set(joined["nodeids"])
-    missing = [nodeid for nodeid in expected_nodeids if nodeid not in have]
-    require(not missing, "missing node id: " + ", ".join(missing))
-    extra = [nodeid for nodeid in joined["nodeids"] if nodeid not in set(expected_nodeids)]
-    require(not extra, "missing node id: " + ", ".join(extra))
-    require(joined["collection_skips"] == expected_skips, "collection skip mismatch")
+    require(not expected - have, "shard union differs from full collection: missing node id")
+    require(not have - expected, "shard union differs from full collection: extra node id")
+    require(joined["collection_skips"] == expected_skips,
+            "reference and shards have different collection skips (collection skip mismatch)")
     return joined
 
 

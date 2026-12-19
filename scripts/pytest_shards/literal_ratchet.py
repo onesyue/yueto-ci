@@ -9,7 +9,7 @@ AREA = Path(__file__).resolve().parent
 BASELINE_PATH = AREA / "literal-baseline.json"
 EXCLUDED = {"config.py", "literal_ratchet.py"}
 PIN_LENGTHS = (40, 64)
-HEX_DIGITS = frozenset("0123456789abcdef")
+HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
 
 
 def pin_literal_count(source):

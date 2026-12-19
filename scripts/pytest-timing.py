@@ -84,6 +84,46 @@ def install(output, site):
     print(identity["invocation_id"])
 
 
+def _inspect_phases(records, nodeids, session, problems):
+    """Attribute each collected case once and exclude subtests from totals."""
+    phases = [r for r in records if r.get("event") == "phase_timing"]
+    parents = [r for r in phases if r.get("report_kind") == "case"]
+    if any(r.get("report_kind") not in ("case", "subtest") for r in phases):
+        problems.append("unknown report type prevents complete attribution")
+    session["subtest_reports_excluded_from_totals"] = sum(
+        r.get("report_kind") == "subtest" for r in phases)
+    session["phase_seconds"] = dict.fromkeys(("setup", "call", "teardown"), 0.0)
+    grouped = {}
+    for phase in parents:
+        nodeid, when = phase.get("nodeid"), phase.get("when")
+        if (not isinstance(nodeid, str) or not nodeid
+                or when not in ("setup", "call", "teardown")):
+            problems.append("invalid case phase identity")
+            continue
+        grouped.setdefault(nodeid, []).append(phase)
+        duration = phase.get("duration_seconds")
+        if (phase.get("duration_status") != "measured" or
+                type(duration) not in (int, float) or not 0 <= duration <= sys.float_info.max):
+            problems.append("case duration unavailable")
+        else:
+            total = session["phase_seconds"][when] + duration
+            if math.isfinite(total):
+                session["phase_seconds"][when] = total
+            else:
+                problems.append("case duration overflow")
+    if set(grouped) != set(nodeids):
+        problems.append("selected corpus and reported cases differ")
+    for reports in grouped.values():
+        by_phase = Counter(r["when"] for r in reports)
+        setup = next((r for r in reports if r["when"] == "setup"), {})
+        expected = {"setup": 1, "teardown": 1}
+        if setup.get("outcome") == "passed":
+            expected["call"] = 1
+        if by_phase != expected:
+            problems.append("incomplete or duplicate case phases")
+    session["reported_cases"] = len(grouped)
+
+
 def inspect(output):
     """Read diagnostic evidence without changing the original artifacts."""
     result = {
@@ -96,7 +136,11 @@ def inspect(output):
         result["problems"].append("preparation metadata missing")
     else:
         try:
-            result["metadata"] = json.loads(metadata.read_text())
+            prepared = json.loads(metadata.read_text())
+            if isinstance(prepared, dict):
+                result["metadata"] = prepared
+            else:
+                result["problems"].append("preparation metadata invalid")
         except (ValueError, OSError):
             result["problems"].append("preparation metadata invalid")
     if not events.is_file():
@@ -106,6 +150,9 @@ def inspect(output):
         try:
             for line in events.read_text().splitlines():
                 row = json.loads(line)
+                if not isinstance(row, dict):
+                    result["problems"].append("invalid event")
+                    continue
                 event = row.get("event")
                 if event == "start":
                     if current is not None:
@@ -145,7 +192,7 @@ def inspect(output):
                 "duration_seconds": (finished - started) / 1_000_000_000,
                 "scope": "shell-observed command window including timestamp-process overhead",
             }
-        except (ValueError, OSError):
+        except (ValueError, OSError, OverflowError):
             result["problems"].append("pytest process wall-clock window unavailable")
         for session in result["sessions"]:
             records = session.pop("records")
@@ -160,8 +207,16 @@ def inspect(output):
             identity, timing, collection, corpus = identities[0], timings[0], collections[0], corpora[0]
             session.update(identity=identity, timing=timing, collection=collection,
                            corpus={k: v for k, v in corpus.items() if k != "nodeids"})
-            if identity.get("invocation_id") != result.get("metadata", {}).get("invocation_id"):
+            invocation = identity.get("invocation_id")
+            if (not isinstance(invocation, str) or not invocation
+                    or invocation != result.get("metadata", {}).get("invocation_id")):
                 result["problems"].append("session does not match prepared invocation")
+            session_id = identity.get("session_id")
+            if (not isinstance(session_id, str) or not session_id
+                    or any(r.get("session_id") != session_id for r in (timing, collection, corpus))):
+                result["problems"].append("missing or mixed session identity")
+            if type(timing.get("exitstatus")) is not int or timing["exitstatus"] != session["exitstatus"]:
+                result["problems"].append("session timing and terminal exits differ")
             if identity.get("executor") != "serial":
                 result["problems"].append("this summary requires the formal serial executor")
             if timing.get("lost_records") != 0 or timing.get("terminal") != "finished":
@@ -170,37 +225,16 @@ def inspect(output):
                 r.get("event") == "collect_error" for r in records
             ):
                 result["problems"].append("collection did not finish without errors")
-            nodeids = corpus.get("nodeids", [])
+            nodeids = corpus.get("nodeids")
+            if (not isinstance(nodeids, list) or not all(isinstance(n, str) and n for n in nodeids)
+                    or len(set(nodeids)) != len(nodeids)):
+                result["problems"].append("invalid or duplicate collected node ids")
+                continue
             expected_hash = hashlib.sha256(json.dumps(nodeids, ensure_ascii=False).encode()).hexdigest()
-            if corpus.get("count") != len(nodeids) or corpus.get("ordered_nodeids_sha256") != expected_hash:
+            if (type(corpus.get("count")) is not int or corpus["count"] != len(nodeids)
+                    or corpus.get("ordered_nodeids_sha256") != expected_hash):
                 result["problems"].append("collected corpus digest/count mismatch")
-            phases = [r for r in records if r.get("event") == "phase_timing"]
-            parents = [r for r in phases if r.get("report_kind") == "case"]
-            if any(r.get("report_kind") not in ("case", "subtest") for r in phases):
-                result["problems"].append("unknown report type prevents complete attribution")
-            session["subtest_reports_excluded_from_totals"] = sum(
-                r.get("report_kind") == "subtest" for r in phases)
-            session["phase_seconds"] = dict.fromkeys(("setup", "call", "teardown"), 0.0)
-            grouped = {}
-            for phase in parents:
-                grouped.setdefault(phase["nodeid"], []).append(phase)
-                duration = phase.get("duration_seconds")
-                if (phase.get("duration_status") != "measured" or
-                        type(duration) not in (int, float) or not math.isfinite(duration) or duration < 0):
-                    result["problems"].append("case duration unavailable")
-                elif phase.get("when") in session["phase_seconds"]:
-                    session["phase_seconds"][phase["when"]] += duration
-            if set(grouped) != set(nodeids):
-                result["problems"].append("selected corpus and reported cases differ")
-            for nodeid, reports in grouped.items():
-                by_phase = Counter(r["when"] for r in reports)
-                setup = next((r for r in reports if r["when"] == "setup"), {})
-                expected = {"setup": 1, "teardown": 1}
-                if setup.get("outcome") == "passed":
-                    expected["call"] = 1
-                if by_phase != expected:
-                    result["problems"].append(f"incomplete or duplicate case phases: {nodeid}")
-            session["reported_cases"] = len(grouped)
+            _inspect_phases(records, nodeids, session, result["problems"])
         result["evidence_status"] = "PARTIAL" if result["problems"] else "COMPLETE"
     return result
 
