@@ -3,11 +3,9 @@
 set -euo pipefail
 image=$(PYTHONPATH=scripts python3 -c 'from ci_check_local import image_from_workflow; print(image_from_workflow())')
 base=${BEFORE:-}
-if [[ "$base" =~ ^0{40}$ ]]; then
-  # A new lane push has a zero before SHA. Its first parent is the merge baseline.
-  base=$(git rev-parse --verify --quiet HEAD^ || true)
-elif [[ -z "$base" ]] || ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
-  # A shallow checkout can omit the start of a multi-commit push.
+if ! [[ "$base" =~ ^[0-9a-f]{40}$ ]] || [[ "$base" =~ ^0{40}$ ]] ||
+   ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
+  # A new branch or shallow checkout may lack a baseline for the whole push.
   base=''
 fi
 if [[ -n "$base" ]] && git diff --quiet "$base" HEAD -- \
