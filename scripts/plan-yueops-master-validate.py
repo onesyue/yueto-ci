@@ -18,6 +18,7 @@ must never look like "nothing to validate".
 
 from __future__ import annotations
 
+import argparse
 import base64
 import importlib.util
 import json
@@ -241,16 +242,28 @@ def plan(
     }
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="生成 YueOps 主分支验证计划", exit_on_error=False)
+    parser.add_argument("--json", action="store_true", help="输出结构化验证计划诊断")
+    try:
+        args = parser.parse_args(argv)
+    except argparse.ArgumentError:
+        print(json.dumps({"error": "命令参数无效"}, ensure_ascii=False), file=sys.stderr)
+        return 2
     token = os.environ.get("GH_API_TOKEN", "")
     source_token = os.environ.get("GH_SOURCE_TOKEN", "") or token
     ref = os.environ.get("YUEOPS_VALIDATE_REF", "master").strip() or "master"
     try:
         payload = plan(token=token, ref=ref, source_token=source_token)
-    except PlanError as exc:
-        print(f"::error::{exc}", file=sys.stderr)
+    except (PlanError, ValueError, OSError) as exc:
+        if args.json:
+            print(json.dumps({"error": "无法解析验证计划，请检查访问权限和版本信息"}, ensure_ascii=False), file=sys.stderr)
+        elif isinstance(exc, PlanError):
+            print(f"::error::{exc}", file=sys.stderr)
+        else:
+            raise
         return 2
-    print(json.dumps(payload, sort_keys=True))
+    print(json.dumps({"validation_plan": payload} if args.json else payload, sort_keys=True))
     return 0
 
 

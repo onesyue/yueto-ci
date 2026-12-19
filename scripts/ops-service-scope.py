@@ -275,6 +275,45 @@ def _stamp(row: dict, chosen: list[str]) -> None:
         row.pop("ops_service", None)
 
 
+def _check_dispatch(dispatch: str, services: list[str]) -> None:
+    if dispatch in ("all", OPS_VALIDATION) or dispatch in services:
+        return
+    # plan-build-targets.sh also accepts non-Ops services and validation groups.
+    catalog = services_catalog_path()
+    for path in (catalog, catalog.with_name("validation-targets.json")):
+        try:
+            targets = json.loads(path.read_bytes())
+        except (OSError, ValueError) as exc:
+            raise ScopeError("无法读取服务清单") from exc
+        if any(dispatch in (row["service"], row["group"]) for row in targets):
+            return
+    raise ScopeError("未知服务或验证目标")
+
+
+def _checked_plan(plan: dict) -> tuple[dict, list[dict], list[dict]]:
+    if not isinstance(plan, dict) or "matrix" not in plan or "validation_matrix" not in plan:
+        raise ScopeError("plan is missing matrix or validation_matrix")
+    if not isinstance(plan["matrix"], list) or not isinstance(plan["validation_matrix"], list):
+        raise ScopeError("plan matrix must be a list")
+    if any(not isinstance(row, dict) for key in ("matrix", "validation_matrix") for row in plan[key]):
+        raise ScopeError("计划矩阵行必须是对象")
+    copied = json.loads(json.dumps(plan))
+    builds = _ops_builds(copied)
+    validations = _ops_validations(copied)
+    if any("repo" not in row or "ref" not in row for row in builds or validations):
+        raise ScopeError("服务选择缺少仓库或版本")
+    build_names = [row.get("service") for row in builds]
+    if not all(isinstance(name, str) and name for name in build_names):
+        raise ScopeError("服务名称无效")
+    if len(build_names) != len(set(build_names)):
+        raise ScopeError("duplicate ops build rows")
+    if len(validations) > 1:
+        raise ScopeError("duplicate yueops validation rows")
+    if builds and len(validations) != 1:
+        raise ScopeError("ops builds require exactly one yueops validation row")
+    return copied, builds, validations
+
+
 def filter_plan(
     plan: dict,
     paths: list[str] | None,
@@ -289,23 +328,13 @@ def filter_plan(
     """Return (plan, selection, stamped). Unstamped plans must be byte-copied."""
     document = manifest if manifest is not None else load_manifest()
     services: list[str] = list(document["services"])
-    if not isinstance(plan, dict) or "matrix" not in plan or "validation_matrix" not in plan:
-        raise ScopeError("plan is missing matrix or validation_matrix")
-    if not isinstance(plan["matrix"], list) or not isinstance(plan["validation_matrix"], list):
-        raise ScopeError("plan matrix must be a list")
-    copied = json.loads(json.dumps(plan))
-    builds = _ops_builds(copied)
-    validations = _ops_validations(copied)
-    build_names = [row.get("service") for row in builds]
-    if len(build_names) != len(set(build_names)):
-        raise ScopeError("duplicate ops build rows")
-    if len(validations) > 1:
-        raise ScopeError("duplicate yueops validation rows")
-    if builds and len(validations) != 1:
-        raise ScopeError("ops builds require exactly one yueops validation row")
+    _check_dispatch(dispatch, services)
+    copied, builds, validations = _checked_plan(plan)
 
     explicit = dispatch in services
-    if explicit or keep_all or not paths_known:
+    # An unavailable diff leaves the plan untouched. A known empty diff still
+    # needs the full, stamped validation scope from _path_scope.
+    if explicit or keep_all or not paths_known or paths is None:
         if builds:
             selection = _selection_from(builds, services)
         elif validations:
@@ -327,7 +356,7 @@ def filter_plan(
     siblings = [name for name in services if name not in affected]
     affected.extend(required_image_consumers(siblings, source, base))
     if builds:
-        present = set(build_names)
+        present = {row["service"] for row in builds}
         chosen = [name for name in services if name in affected and name in present]
     else:
         chosen = [name for name in services if name in affected]
@@ -554,27 +583,31 @@ def _write_selection(path: str, selection: list[dict]) -> None:
 def command_filter_plan(args: argparse.Namespace) -> None:
     raw, parsed = _read_plan()
     if args.keep_all:
-        paths: list[str] = []
-        keep_all = True
+        paths = None
     else:
         if not args.paths:
             raise ScopeError("paths file is required")
         path = Path(args.paths)
         if not path.is_file():
             raise ScopeError("paths file is missing")
-        paths = path.read_text(encoding="utf-8").splitlines()
-        keep_all = False
+        content = path.read_text(encoding="utf-8")
+        paths = content.splitlines() if content.strip() else []
     updated, selection, stamped = filter_plan(
         parsed,
         paths,
         args.dispatch,
         source=Path(args.source) if args.source else None,
         base=args.base,
-        paths_known=True,
-        keep_all=keep_all,
+        keep_all=args.keep_all,
     )
     if args.selection_output:
         _write_selection(args.selection_output, selection)
+    if args.json:
+        print(json.dumps({
+            "empty_diff": None if paths is None else not paths,
+            "selected_services": [row["service"] for row in selection],
+        }, sort_keys=True))
+        return
     if stamped or updated != parsed:
         sys.stdout.write(json.dumps(updated, separators=(",", ":")) + "\n")
         return
@@ -582,26 +615,39 @@ def command_filter_plan(args: argparse.Namespace) -> None:
 
 
 def command_owned_modules(args: argparse.Namespace) -> None:
-    for module in owned_modules(args.service, source=Path(args.source)):
+    modules = owned_modules(args.service, source=Path(args.source))
+    if args.json:
+        print(json.dumps({"module_count": len(modules), "selected_services": [args.service]}, sort_keys=True))
+        return
+    for module in modules:
         print(module)
 
 
 def command_write_verdict(args: argparse.Namespace) -> None:
     write_verdict(args.service, args.outcome, Path(args.output))
+    if args.json:
+        print(json.dumps({"selected_services": [args.service]}, sort_keys=True))
 
 
 def command_assert_promotable(args: argparse.Namespace) -> None:
     loaded = load_verdicts(Path(args.verdicts))
     assert_promotable(args.service, {name: item["status"] for name, item in loaded.items()})
+    if args.json:
+        print(json.dumps({"selected_services": [args.service]}, sort_keys=True))
 
 
 def command_changed_paths(args: argparse.Namespace) -> None:
-    for path in changed_paths(Path(args.source), args.base):
+    paths = changed_paths(Path(args.source), args.base)
+    if args.json:
+        print(json.dumps({"changed_path_count": len(paths), "empty_diff": not paths}, sort_keys=True))
+        return
+    for path in paths:
         print(path)
 
 
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="YueOps per-service scope")
+def build_parser(*, exit_on_error: bool = True) -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="YueOps per-service scope", exit_on_error=exit_on_error)
+    parser.add_argument("--json", action="store_true", help="输出结构化诊断信息")
     commands = parser.add_subparsers(dest="command", required=True)
 
     filter_plan_command = commands.add_parser("filter-plan")
@@ -633,15 +679,26 @@ def build_parser() -> argparse.ArgumentParser:
     changed.add_argument("--source", required=True)
     changed.add_argument("--base", required=True)
     changed.set_defaults(func=command_changed_paths)
+    for command in commands.choices.values():
+        command.exit_on_error = exit_on_error
+        command.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="输出结构化诊断信息")
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    argv = sys.argv[1:] if argv is None else argv
+    try:
+        args = build_parser(exit_on_error="--json" not in argv).parse_args(argv)
+    except argparse.ArgumentError:
+        print(json.dumps({"error": "命令参数无效"}, ensure_ascii=False), file=sys.stderr)
+        return 2
     try:
         args.func(args)
-    except ScopeError as exc:
-        print(exc, file=sys.stderr)
+    except (ScopeError, OSError, ValueError) as exc:
+        if args.json:
+            print(json.dumps({"error": "无法确定服务范围，请检查服务名称和输入文件"}, ensure_ascii=False), file=sys.stderr)
+        else:
+            print(exc, file=sys.stderr)
         return 1
     return 0
 
