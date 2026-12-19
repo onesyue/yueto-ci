@@ -8,6 +8,7 @@ import unittest
 from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest.mock import patch
 from urllib.parse import parse_qs, urlparse
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -128,6 +129,46 @@ def deletes(fake):
 
 
 class GhcrRetention(unittest.TestCase):
+    def test_json_protects_manifest_children_offline(self):
+        fake = FakeGhcr()
+        harness = Harness(fake, GITHUB_TOKEN="")
+        versions = [version(4, 90), version(1, 90, ["release"]), version(2, 90),
+                    {**version(3, 90), "updated_at": "invalid"}, version(5, 7)]
+        package = {"versions": versions, "manifests": {digest(1): index(digest(2))}}
+        snapshot = {"now": ago(0), "packages": {TOOLCHAIN: package}}
+
+        def render():
+            with patch("sys.stdin", io.StringIO(json.dumps(snapshot))):
+                return harness.main("--json", "--package", TOOLCHAIN)
+
+        code, raw = render()
+        self.assertEqual(code, 0, raw)
+        versions.reverse()
+        self.assertEqual(render(), (code, raw))
+        plan = json.loads(raw)
+        self.assertTrue(plan["dry_run"])
+        result = plan["packages"][TOOLCHAIN]
+        self.assertEqual((result["kept"], result["would_delete"]), (4, 1))
+        self.assertEqual([d["reason"] for d in result["decisions"]],
+                         ["tagged", "child-of-kept-manifest", "no-timestamp", "expired", "young"])
+        package["manifests"].clear()
+        self.assertEqual(render(), (1, ""))
+        package["manifests"][digest(1)] = {"mediaType": INDEX_MEDIA}
+        self.assertEqual(render(), (1, ""))
+        self.assertFalse(fake.calls)
+
+    def test_json_empty_and_invalid_packages(self):
+        fake = FakeGhcr()
+        for raw in ("", '{"packages":{"other":{}}}', '{"packages":[]}', '{"now":"2024-01-01"}'):
+            with self.subTest(raw=raw), patch("sys.stdin", io.StringIO(raw)):
+                code, out = Harness(fake).main("--json")
+                if not raw:
+                    self.assertEqual(code, 0)
+                    self.assertEqual(json.loads(out)["packages"][TOOLCHAIN]["would_delete"], 0)
+                else:
+                    self.assertEqual((code, out), (2, ""))
+        self.assertFalse(fake.calls)
+
     def test_old_untagged_deleted_everything_else_kept(self):
         fake = FakeGhcr({TOOLCHAIN: [
             version(1, 30, tags=["abc123"]), version(2, 400, tags=["old-but-tagged"]), version(3, 30),

@@ -10,6 +10,7 @@ import unittest
 from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest.mock import patch
 from urllib.parse import parse_qs, urlparse
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -97,6 +98,54 @@ class Env:
 
 
 class ActionsRetention(unittest.TestCase):
+    def test_json_snapshot_is_offline_sorted_and_budgeted(self):
+        fake = FakeGitHub()
+        env = Env(fake, GITHUB_TOKEN="", KEEP_SHAS=SHA_A[:7])
+        snapshot = {"now": ago(0), "runs": [run_(9, 60), run_(3, 60), run_(4, 60, sha=SHA_A),
+                                           {**run_(1, 60), "updated_at": "bad"}],
+                    "artifacts": [artifact(7, 60, 1), artifact(6, 60, 3)],
+                    "caches": [cache(8, 7, "refs/heads/master"), cache(2, 30, "refs/heads/")]}
+
+        def render():
+            with patch("sys.stdin", io.StringIO(json.dumps(snapshot))):
+                code, out = env.main("--json", "--max-deletes", "1")
+            self.assertEqual(code, 0, out)
+            return out
+
+        raw = render()
+        snapshot["runs"].reverse()
+        self.assertEqual(render(), raw)
+        self.assertFalse(fake.calls)
+        plan = json.loads(raw)
+        self.assertTrue(plan["dry_run"])
+        self.assertEqual(plan["runs"]["would_delete"], 1)
+        self.assertEqual(plan["runs"]["deferred"], 1)
+        self.assertEqual([(d["id"], d["reason"]) for d in plan["runs"]["decisions"]],
+                         [(1, "no-timestamp"), (3, "expired"), (4, "KEEP_SHAS"), (9, "delete-budget")])
+        self.assertEqual([d["reason"] for d in plan["artifacts"]["decisions"]], ["expired", "run-protected"])
+        self.assertEqual([d["reason"] for d in plan["caches"]["decisions"]], ["invalid-ref", "master-fresh"])
+
+    def test_json_empty_and_malformed_input_never_falls_through_to_api(self):
+        fake = FakeGitHub()
+        for raw in ("", "{}", "{", "[]", '{"runs":null}', '{"now":"oops"}', '{"runs":[{},null]}',
+                    '{"runs":[{"id":1}]}', json.dumps({"now": ago(0), "runs": [run_(1, 45), run_(1, 1)]})):
+            with self.subTest(raw=raw), patch("sys.stdin", io.StringIO(raw)):
+                code, out = Env(fake).main("--json")
+                if raw in ("", "{}"):
+                    self.assertEqual(code, 0)
+                    self.assertEqual(json.loads(out)["runs"]["decisions"], [])
+                else:
+                    self.assertEqual((code, out), (2, ""))
+        self.assertFalse(fake.calls)
+
+    def test_malformed_timestamps_and_cache_refs_are_kept(self):
+        module = load()
+        for value in ("", "2020-04-31T10:00:00Z", "2020-01-01", "2020-01-01T00:00:00+01:75", 17):
+            self.assertIsNone(module.newest(ago(90), value))
+        self.assertEqual(module.newest(None, "2026-12-03T02:00:00+02:00"), NOW)
+        for ref in (None, "", "master", "refs/heads/foo..bar", "refs/heads/feature\n", "refs/pull/no/merge"):
+            self.assertEqual(module.cache_keep_reason({**cache(1, 80), "ref": ref}, NOW), "invalid-ref")
+
     def test_old_completed_runs_deleted_young_and_incomplete_kept(self):
         fake = FakeGitHub(runs=[run_(1, 45), run_(2, 31), run_(3, 29), run_(4, 90, status="in_progress"),
                                 run_(5, 60, status="queued"), run_(6, 40, updated=2)])

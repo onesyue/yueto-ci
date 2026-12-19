@@ -1,11 +1,14 @@
 """Real Git histories exercise the same selector used by public validation."""
-from workflow_source import workflow_text
-import os
-from pathlib import Path
+import json
+import runpy
 import subprocess
 import sys
 import tempfile
 import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from workflow_source import workflow_text
 
 ROOT = Path(__file__).resolve().parents[1]
 SELECTOR = ROOT / "scripts/changed-migrations.py"
@@ -37,10 +40,41 @@ class ChangedMigrationsTest(unittest.TestCase):
         self.git("commit", "-qm", "fixture", "--no-verify")
         return self.git("rev-parse", "HEAD")
 
-    def select(self, base=None):
+    def select(self, base=None, *args):
         return subprocess.run([sys.executable, str(SELECTOR), "--repo", str(self.repo),
-                               "--base", self.base if base is None else base],
-                              capture_output=True, timeout=10)
+                               "--base", self.base if base is None else base, *args],
+                              capture_output=True, timeout=10, check=False)
+
+    def test_json_sorted_verified_changes_and_empty_range(self):
+        self.write(SQL, "SELECT 1;")
+        base = self.commit()
+        self.assertEqual(json.loads(self.select(base, "--json").stdout)["migrations"], [])
+        earlier = SQL.replace("223", "100")
+        self.write(earlier, "SELECT 2;")
+        self.write(SQL, "SELECT 3;")
+        self.commit()
+        result = self.select(base, "--json")
+        self.assertEqual((result.returncode, result.stderr), (0, b""))
+        plan = json.loads(result.stdout)
+        self.assertTrue(plan["dry_run"])
+        self.assertEqual((plan["base"], plan["count"]), (base, 2))
+        self.assertEqual(plan["migrations"], [{"path": earlier, "reason": "added"},
+                                             {"path": SQL, "reason": "modified"}])
+        invalid = self.select("HEAD", "--json")
+        self.assertEqual((invalid.returncode, invalid.stdout), (1, b""))
+
+    def test_unexpected_diff_paths_rejected_before_reading_files(self):
+        changed = runpy.run_path(str(SELECTOR))["changed"]
+        for path in ("/" + SQL, "other/" + SQL, SQL.replace("223", "../223"),
+                     SQL.replace("migrations/", "migrations-other/"), SQL + ".txt"):
+            with self.subTest(path=path):
+                def fake_git(repo, command, *args, path=path, **kwargs):
+                    if command == "diff":
+                        return f"A\0{path}\0".encode()
+                    return b"commit" if command == "cat-file" else self.base.encode()
+
+                with patch.dict(changed.__globals__, git=fake_git), self.assertRaisesRegex(ValueError, "path"):
+                    changed(self.repo, self.base)
 
     def test_whole_batch_with_final_non_sql_commit(self):
         self.write(SQL, "SELECT 1;\n")
