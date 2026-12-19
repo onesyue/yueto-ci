@@ -48,7 +48,7 @@ import os
 import re
 import sys
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 
 _spec = importlib.util.spec_from_file_location("actions_retention_client",
@@ -69,10 +69,11 @@ AGE_DAYS = 7
 READBACK_EVERY = 20
 DELETE_CAP = 500
 REGISTRY_URL = GHCR_ORIGIN
-MANIFEST_ACCEPT = ", ".join((
-    "application/vnd.oci.image.index.v1+json", "application/vnd.oci.image.manifest.v1+json",
-    "application/vnd.docker.distribution.manifest.list.v2+json",
-    "application/vnd.docker.distribution.manifest.v2+json"))
+OCI_INDEX = "application/vnd.oci.image.index.v1+json"
+OCI_IMAGE = "application/vnd.oci.image.manifest.v1+json"
+DOCKER_INDEX = "application/vnd.docker.distribution.manifest.list.v2+json"
+DOCKER_IMAGE = "application/vnd.docker.distribution.manifest.v2+json"
+MANIFEST_ACCEPT = f"{OCI_INDEX}, {OCI_IMAGE}, {DOCKER_INDEX}, {DOCKER_IMAGE}"
 DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 INDEX_DEPTH = 3
 
@@ -96,7 +97,8 @@ def parse_keep_digests(text: str) -> frozenset:
 
 def version_tags(version):
     """None when the metadata is missing (fail closed: such a version is kept)."""
-    container = ((version.get("metadata") or {}).get("container"))
+    metadata = version.get("metadata")
+    container = metadata.get("container") if isinstance(metadata, dict) else None
     if not isinstance(container, dict) or not isinstance(container.get("tags"), list):
         return None
     return container["tags"]
@@ -110,6 +112,8 @@ def version_keep_reason(version, now, keep_digests, protected_digests) -> str:
     if tags:
         return "tagged"
     digest = str(version.get("name", "")).lower()
+    if not DIGEST_RE.fullmatch(digest):
+        return "no-digest"
     if digest in keep_digests:
         return "KEEP_DIGESTS"
     if digest in protected_digests:
@@ -117,7 +121,7 @@ def version_keep_reason(version, now, keep_digests, protected_digests) -> str:
     stamp = newest(version.get("created_at"), version.get("updated_at"))
     if stamp is None:
         return "no-timestamp"
-    if stamp >= now - timedelta(days=AGE_DAYS):
+    if stamp >= _shared.cutoff_utc(now, AGE_DAYS):
         return "young"
     return ""
 
@@ -142,17 +146,18 @@ class Registry:
         self._bearer[package] = {"Authorization": f"Bearer {token}", "Accept": MANIFEST_ACCEPT}
 
     def manifest(self, package, digest):
-        """Parsed manifest JSON, or None on 404."""
+        """A missing manifest cannot prove that a protected version has no children."""
         if package not in self._bearer:
             self._login(package)
         _, manifest = self._client.request("GET", f"/v2/{self._owner}/{package}/manifests/{digest}",
-                                           headers=self._bearer[package], allow=(404,))
+                                           headers=self._bearer[package])
         return manifest
 
 
 def protected_children(registry, package, roots):
     protected, queue = set(), [(root, 0) for root in sorted(roots)]
     seen = set(roots)
+    child_types = {}
     while queue:
         digest, depth = queue.pop()
         try:
@@ -162,16 +167,29 @@ def protected_children(registry, package, roots):
                 raise
             raise ProtectionError(f"manifest {digest} unreadable: {exc}") from exc
         if not isinstance(manifest, dict):
-            print(f"warning: {package} manifest {digest} not found (no children to protect)")
+            raise ProtectionError("受保护版本的清单无效")
+        if "manifests" not in manifest:
+            if (depth or manifest.get("mediaType") in (OCI_INDEX, DOCKER_INDEX)
+                    or not isinstance(manifest.get("config"), dict) or not isinstance(manifest.get("layers"), list)):
+                raise ProtectionError("受保护版本的清单不完整")
             continue
-        for child in manifest.get("manifests") or []:
-            child_digest = str(child.get("digest", "")).lower()
-            if not DIGEST_RE.match(child_digest) or child_digest in seen:
+        if not isinstance(manifest["manifests"], list):
+            raise ProtectionError("受保护版本的子清单列表无效")
+        for child in manifest["manifests"]:
+            child_digest = str(child.get("digest", "")).lower() if isinstance(child, dict) else ""
+            if not DIGEST_RE.fullmatch(child_digest):
+                raise ProtectionError("受保护版本的子清单摘要无效")
+            media_type = child.get("mediaType")
+            if (media_type not in (OCI_INDEX, DOCKER_INDEX, OCI_IMAGE, DOCKER_IMAGE)
+                    or child_types.setdefault(child_digest, media_type) != media_type):
+                raise ProtectionError("子清单类型无效或冲突")
+            if child_digest in seen:
                 continue
             seen.add(child_digest)
             protected.add(child_digest)
-            media_type = str(child.get("mediaType", ""))
-            if depth + 1 < INDEX_DEPTH and ("index" in media_type or "manifest.list" in media_type):
+            if media_type in (OCI_INDEX, DOCKER_INDEX):
+                if depth + 1 >= INDEX_DEPTH:
+                    raise ProtectionError("受保护版本的索引超出检查深度")
                 queue.append((child_digest, depth + 1))
     return protected
 
@@ -213,6 +231,9 @@ def prune_package(client, registry, base, package, repo, now, keep_digests, resu
                   and not version_keep_reason(v, now, keep_digests, frozenset())]
     protected = set()
     if candidates:
+        if any(version_tags(v) is None or not DIGEST_RE.fullmatch(str(v.get("name", "")).lower())
+               for v in versions):
+            raise ApiError(0, "版本元数据不完整，无法确认受保护的子清单")
         try:
             protected = protected_children(registry, package, tagged | set(keep_digests))
         except ProtectionError as exc:
@@ -259,14 +280,14 @@ def prune_package(client, registry, base, package, repo, now, keep_digests, resu
 
 
 def _versions(client, path):
-    versions = []
+    versions, seen = [], set()
     for page in range(1, _shared.PAGE_CAP + 1):
         _, data = client.request("GET", f"{path}/versions", {"state": "active", "per_page": 100, "page": page})
-        batch = data or []
-        versions.extend(batch)
-        if len(batch) < 100:
-            break
-    return versions
+        _shared.validate_page(data, seen)
+        versions.extend(data)
+        if len(data) < 100:
+            return versions
+    raise ApiError(0, "版本列表达到分页上限，无法确认全部受保护版本")
 
 
 def _gone(client, path) -> bool:
@@ -298,9 +319,26 @@ def run(client, registry, owner, repo, packages, now, keep_digests, **options) -
     return result
 
 
+def diagnostic_summary():
+    now = _shared.DIAGNOSTIC_NOW
+    edge = _shared.cutoff_utc(now, AGE_DAYS).isoformat()
+    old = _shared.cutoff_utc(now, AGE_DAYS + 1).isoformat()
+    versions = [{"name": f"sha256:{index:064x}", "created_at": old,
+                 "updated_at": edge if index == 2 else old,
+                 "metadata": {"container": {"tags": ["sample"] if index == 3 else []}}}
+                for index in range(1, 6)]
+    keep, children = {versions[3]["name"]}, {versions[4]["name"]}
+    reasons = (version_keep_reason(v, now, keep, children) for v in versions)
+    return {"dry_run": True, "versions": _shared.plan_counts(reasons)}
+
+
 def main(argv=None, env=None, transport=urllib_transport, sleep=time.sleep, now=None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    diagnostic = _shared.diagnostic_exit(argv, diagnostic_summary)
+    if diagnostic is not None:
+        return diagnostic
     env = os.environ if env is None else env
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser = argparse.ArgumentParser(description=(__doc__ or "").partition("\n")[0], epilog=_shared.DIAGNOSTIC_HELP)
     parser.add_argument("--repo", default=env.get("GITHUB_REPOSITORY", ""))
     parser.add_argument("--package", action="append", dest="packages",
                         help=f"repeatable; default both of {', '.join(PACKAGES)}")

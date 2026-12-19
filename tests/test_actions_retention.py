@@ -97,6 +97,60 @@ class Env:
 
 
 class ActionsRetention(unittest.TestCase):
+    def test_diagnostic_summary_is_offline_and_standalone(self):
+        fake = FakeGitHub()
+        env = Env(fake, GITHUB_TOKEN="", KEEP_RUN_IDS="invalid")
+        code, out = env.main("--diagnostic-summary")
+        self.assertEqual((code, out), env.main("--diagnostic-summary"))
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out), {
+            "dry_run": True,
+            "runs": {"would_delete": 1, "kept": 2, "reasons": {"incomplete": 1, "young": 1}},
+            "artifacts": {"would_delete": 1, "kept": 2, "reasons": {"run-protected": 2}},
+            "caches": {"would_delete": 1, "kept": 1, "reasons": {"master-fresh": 1}},
+        })
+        self.assertEqual(env.main("--diagnostic-summary", "--dry-run")[0], 2)
+        self.assertEqual((fake.calls, env.sleeps), ([], []))
+
+    def test_exact_window_in_utc_and_one_microsecond_older(self):
+        module = load()
+        east = timezone(timedelta(hours=8))
+        now = NOW.astimezone(east)
+        for delta, kept in ((0, True), (1, False), (-1, True)):
+            stamp = (now - timedelta(days=30, microseconds=delta)).isoformat()
+            run = dict(run_(1, 45), updated_at=stamp)
+            item = dict(artifact(2, 45), updated_at=stamp)
+            cached = dict(cache(3, 45), last_accessed_at=(now - timedelta(days=7, microseconds=delta)).isoformat())
+            self.assertEqual(bool(module.run_keep_reason(run, now, module.Keep())), kept)
+            self.assertEqual(bool(module.artifact_keep_reason(item, now, module.Keep(), set())), kept)
+            self.assertEqual(bool(module.cache_keep_reason(cached, now)), kept)
+
+        class Listing:
+            def paginate(self, path, key, params):
+                return params
+
+        self.assertEqual(module.collect_old_runs(Listing(), REPO, now), {"created": "<" + ago(30)})
+
+    def test_unproven_age_or_parent_never_authorizes_deletion(self):
+        for value in (None, "invalid", "2020-01-01", "2020-01-01T00:00:00",
+                      "2020-01-01T00:00:00+03:60", "0001-01-01T00:00:00+08:00"):
+            fake = FakeGitHub(
+                runs=[dict(run_(1, 60), updated_at=value)],
+                artifacts=[artifact(1, 60, 1), artifact(2, 60, 999),
+                           dict(artifact(3, 60), updated_at=value), dict(artifact(4, 60), workflow_run=[])],
+                caches=[dict(cache(1, 60), last_accessed_at=value)],
+            )
+            self.assertEqual(Env(fake).main()[0], 0)
+            self.assertFalse(any(method == "DELETE" for method, _ in fake.calls))
+
+    def test_malformed_run_listing_is_an_error_before_pruning(self):
+        for body in (b"invalid", b"{}", b"[]", b'{"workflow_runs":[null]}',
+                     b'{"workflow_runs":[{"id":true}]}', b'{"workflow_runs":[{"id":1},{"id":1}]}'):
+            fake = FakeGitHub(artifacts=[artifact(1, 60, 2)])
+            fake.canned[("GET", f"/repos/{REPO}/actions/runs")] = [(200, {}, body)]
+            self.assertEqual(Env(fake).main()[0], 1)
+            self.assertEqual(len(fake.calls), 1)
+
     def test_old_completed_runs_deleted_young_and_incomplete_kept(self):
         fake = FakeGitHub(runs=[run_(1, 45), run_(2, 31), run_(3, 29), run_(4, 90, status="in_progress"),
                                 run_(5, 60, status="queued"), run_(6, 40, updated=2)])

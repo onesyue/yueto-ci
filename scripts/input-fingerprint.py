@@ -85,8 +85,38 @@ from input_fingerprint.shadow import (
 from input_fingerprint.tree import GitHubTree, LocalGit
 from input_fingerprint.reuse import confirm_provenance_command, reuse_plan_command
 
+
+def diagnostic_summary() -> dict:
+    """Exercise the real selector and comparison without Git or service configuration."""
+    class SampleTree:
+        def entries(self, rev):
+            rows = [
+                ("Dockerfile", ("100644", "blob", "a" * 40)),
+                ("src/z", ("100644", "blob", "b" * 40)),
+                ("src/a", ("100644", "blob", ("d" if rev == "head" else "c") * 40)),
+            ]
+            return dict(rows if rev == "base" else reversed(rows))
+
+        def blob(self, oid):
+            return b"FROM scratch\nCOPY src /app/\n"
+
+    entry = {"service": "sample", "dockerfile": "Dockerfile"}
+    base, reordered, head = (compute(SampleTree(), rev, entry) for rev in ("base", "reordered", "head"))
+    return {"dry_run": True, "files": base.get("file_count"), "reordered": compare(base, reordered),
+            "inputs": compare(base, head), "changed_paths": len(changed_paths(base, head))}
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    argv = sys.argv[1:] if argv is None else argv
+    if "--diagnostic-summary" in argv:
+        if len(argv) != 1:
+            print("请单独使用 --diagnostic-summary", file=sys.stderr)
+            return 2
+        summary = diagnostic_summary()
+        print(json.dumps(summary, sort_keys=True))
+        return 0 if summary["reordered"] == "unchanged" and summary["inputs"] == "changed" else 3
+    parser = argparse.ArgumentParser(description=(__doc__ or "").split("\n\n")[0],
+                                     epilog="单独使用 --diagnostic-summary 可查看离线合成样本摘要。")
     sub = parser.add_subparsers(dest="cmd", required=True)
     c = sub.add_parser("compute", help="fingerprint one image at one local revision")
     c.add_argument("--repo", required=True)
@@ -137,13 +167,32 @@ def main(argv: list[str] | None = None) -> int:
         return reuse_plan_command(args)
     if args.cmd == "confirm-provenance":
         return confirm_provenance_command(args)
-    services = load_services(args.services)
+    try:
+        services = load_services(args.services)
+    except (OSError, ValueError, KeyError, TypeError):
+        print("无法读取服务配置", file=sys.stderr)
+        return 2
+    try:
+        return _local_command(args, services)
+    except (Unknown, OSError, UnicodeError):
+        print(json.dumps({"unknown": "无法读取本地修订"}, ensure_ascii=False))
+        return 3
+
+
+def _local_command(args, services):
     if args.cmd == "history":
+        if any(not isinstance(item.get("group"), str) or not isinstance(item.get("dockerfile"), str)
+               for item in services.values()):
+            print("服务配置缺少有效的分组或 Dockerfile 路径", file=sys.stderr)
+            return 2
         return history(args, services)
     if args.service not in services:
         print(f"unknown service {args.service}", file=sys.stderr)
         return 2
     entry = services[args.service]
+    if not isinstance(entry.get("dockerfile"), str) or not entry["dockerfile"]:
+        print("服务配置缺少有效的 Dockerfile 路径", file=sys.stderr)
+        return 2
     git = LocalGit(args.repo)
     if args.cmd == "compute":
         out = compute(git, git.resolve(args.rev), entry)

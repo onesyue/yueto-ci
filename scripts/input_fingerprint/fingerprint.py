@@ -158,6 +158,8 @@ def compute(source, rev: str, entry: dict) -> dict:
         )
     except Unknown as exc:
         result["unknown"] = str(exc)
+    except UnicodeError:
+        result["unknown"] = "构建输入无法按 UTF-8 处理"
     return result
 
 
@@ -238,8 +240,11 @@ def recipe(entry: dict, workflow_text: str, toolchain: dict | None = None) -> di
 
 def compare(base: dict, head: dict) -> str:
     """unchanged | changed | unknown -- unknown never collapses into unchanged."""
-    if "unknown" in base or "unknown" in head or "fingerprint" not in base or "fingerprint" not in head:
-        return "unknown"
+    for result in (base, head):
+        if (not isinstance(result, dict) or "unknown" in result or
+                not isinstance(result.get("fingerprint"), str) or
+                not re.fullmatch(r"sha256:[0-9a-f]{64}", result["fingerprint"])):
+            return "unknown"
     return "unchanged" if base["fingerprint"] == head["fingerprint"] else "changed"
 
 

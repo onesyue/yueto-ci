@@ -43,6 +43,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
@@ -74,6 +75,9 @@ HTTP_TIMEOUT_SECONDS = GH_API_TIMEOUT_SECONDS
 RUN_ID_RE = re.compile(r"^\d+$")
 SHA_RE = re.compile(r"^[0-9a-f]{7,40}$")
 REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+TIMESTAMP_RE = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:Z|[+-][0-9]{2}:[0-5][0-9])"
+)
 
 
 class ConfigError(Exception):
@@ -149,15 +153,26 @@ class Client:
         raise ApiError(0, "retries exhausted")  # pragma: no cover
 
     def paginate(self, path, key, params=None):
-        items = []
+        items, seen = [], set()
         for page in range(1, PAGE_CAP + 1):
             _, data = self.request("GET", path, {**(params or {}), "per_page": PER_PAGE, "page": page})
-            batch = (data or {}).get(key) or []
+            batch = validate_page(data.get(key) if isinstance(data, dict) else None, seen)
             items.extend(batch)
             if len(batch) < PER_PAGE:
                 return items
         print(f"warning: {path} truncated at {PAGE_CAP} pages")
         return items
+
+
+def validate_page(batch, seen):
+    if not isinstance(batch, list):
+        raise ApiError(0, "列表响应无效，停止清理")
+    for item in batch:
+        ident = item.get("id") if isinstance(item, dict) else None
+        if type(ident) is not int or ident <= 0 or ident in seen:
+            raise ApiError(0, "列表编号无效或重复，停止清理")
+        seen.add(ident)
+    return batch
 
 
 def _json(body):
@@ -190,18 +205,28 @@ def _rate_limit_wait(headers, attempt, now) -> float:
 
 
 def parse_ts(value):
-    if not isinstance(value, str) or not value:
+    # A date or naive wall time cannot establish that the retention period elapsed.
+    if not isinstance(value, str) or not TIMESTAMP_RE.fullmatch(value):
         return None
     try:
-        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(timezone.utc)
+    except (ValueError, OverflowError):
         return None
-    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
 
 
 def newest(*values):
-    stamps = [stamp for stamp in map(parse_ts, values) if stamp is not None]
-    return max(stamps) if stamps else None
+    # A malformed update might be newer than every readable timestamp.
+    stamps = []
+    for value in values:
+        stamp = parse_ts(value)
+        if stamp is None:
+            return None
+        stamps.append(stamp)
+    return max(stamps, default=None)
+
+
+def cutoff_utc(now, days):
+    return now.astimezone(timezone.utc) - timedelta(days=days)
 
 
 @dataclass(frozen=True)
@@ -243,23 +268,27 @@ def run_keep_reason(run, now, keep: Keep) -> str:
     stamp = newest(run.get("created_at"), run.get("run_started_at"), run.get("updated_at"))
     if stamp is None:
         return "no-timestamp"
-    if stamp >= now - timedelta(days=RUN_RETENTION_DAYS):
+    if stamp >= cutoff_utc(now, RUN_RETENTION_DAYS):
         return "young"
     return ""
 
 
 def artifact_keep_reason(artifact, now, keep: Keep, protected_run_ids) -> str:
-    run = artifact.get("workflow_run") or {}
+    run = artifact.get("workflow_run")
+    if run is None:
+        run = {}
+    if not isinstance(run, dict):
+        return "run-unknown"
     run_id = run.get("id")
     kept = keep.run_kept(run_id, run.get("head_sha"))
     if kept:
         return kept
-    if run_id is not None and str(run_id) in protected_run_ids:
+    if run_id is not None and (type(run_id) is not int or str(run_id) in protected_run_ids):
         return "run-protected"
     stamp = newest(artifact.get("created_at"), artifact.get("updated_at"))
     if stamp is None:
         return "no-timestamp"
-    if stamp >= now - timedelta(days=RUN_RETENTION_DAYS):
+    if stamp >= cutoff_utc(now, RUN_RETENTION_DAYS):
         return "young"
     return ""
 
@@ -268,7 +297,7 @@ def cache_keep_reason(cache, now) -> str:
     stamp = parse_ts(cache.get("last_accessed_at"))
     if stamp is None:
         return "no-timestamp"
-    if stamp >= now - timedelta(days=CACHE_RETENTION_DAYS):
+    if stamp >= cutoff_utc(now, CACHE_RETENTION_DAYS):
         return "master-fresh" if cache.get("ref") == PROTECTED_CACHE_REF else "fresh"
     return ""
 
@@ -300,15 +329,20 @@ def _delete(client, path, label, ident, summary, kind, dry_run) -> bool:
 
 
 def collect_old_runs(client, repo, now):
-    cutoff = (now - timedelta(days=RUN_RETENTION_DAYS)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    cutoff = cutoff_utc(now, RUN_RETENTION_DAYS).strftime("%Y-%m-%dT%H:%M:%SZ")
     return client.paginate(f"/repos/{repo}/actions/runs", "workflow_runs", {"created": f"<{cutoff}"})
 
 
-def prune_artifacts(client, repo, now, keep, protected_run_ids, summary, dry_run, budget):
+def prune_artifacts(client, repo, now, keep, protected_run_ids, summary, dry_run, budget, listed_run_ids):
     for artifact in client.paginate(f"/repos/{repo}/actions/artifacts", "artifacts"):
         if artifact.get("id") is None:
             continue
-        if artifact_keep_reason(artifact, now, keep, protected_run_ids):
+        # The filtered run listing can be incomplete. An absent parent is not
+        # evidence that a linked artifact belongs to a completed, expired run.
+        parent = artifact.get("workflow_run")
+        parent_id = parent.get("id") if isinstance(parent, dict) else None
+        if ((parent_id is not None and str(parent_id) not in listed_run_ids) or
+                artifact_keep_reason(artifact, now, keep, protected_run_ids)):
             summary.kept["artifacts"] += 1
             continue
         if summary.deleted["artifacts"] >= budget:
@@ -366,7 +400,8 @@ def run(client, repo, now, keep, dry_run=False, max_deletes=DELETE_CAP,
         runs = collect_old_runs(client, repo, now)
         protected = {str(item["id"]) for item in runs if item.get("id") is not None
                      and run_keep_reason(item, now, keep)}
-        prune_artifacts(client, repo, now, keep, protected, summary, dry_run, max_deletes)
+        listed = {str(item["id"]) for item in runs if item.get("id") is not None}
+        prune_artifacts(client, repo, now, keep, protected, summary, dry_run, max_deletes, listed)
         prune_runs(client, repo, now, keep, summary, dry_run, max_deletes, max_rounds)
         prune_caches(client, repo, now, summary, dry_run, max_deletes)
     except RateLimited as exc:
@@ -378,9 +413,51 @@ def run(client, repo, now, keep, dry_run=False, max_deletes=DELETE_CAP,
     return summary
 
 
+DIAGNOSTIC_HELP = "单独使用 --diagnostic-summary 可查看离线合成样本的保留计划。"
+DIAGNOSTIC_NOW = datetime(2026, 4, 1, tzinfo=timezone.utc)
+
+
+def plan_counts(reasons):
+    counts = Counter(reasons)
+    deletable = counts.pop("", 0)
+    return {"would_delete": deletable, "kept": sum(counts.values()), "reasons": dict(counts)}
+
+
+def diagnostic_summary():
+    now = DIAGNOSTIC_NOW
+    old = (cutoff_utc(now, RUN_RETENTION_DAYS) - timedelta(seconds=1)).isoformat()
+    edge = cutoff_utc(now, RUN_RETENTION_DAYS).isoformat()
+    run = {"status": "completed", "created_at": old, "run_started_at": old, "updated_at": old}
+    runs = [dict(run, id=1), dict(run, id=2, updated_at=edge), dict(run, id=3, status="queued")]
+    keep = Keep()
+    decisions = {str(row["id"]): run_keep_reason(row, now, keep) for row in runs}
+    protected = {key for key, reason in decisions.items() if reason}
+    artifacts = [{"workflow_run": {"id": row["id"]}, "created_at": old, "updated_at": old}
+                 for row in runs]
+    caches = [{"last_accessed_at": old},
+              {"ref": PROTECTED_CACHE_REF, "last_accessed_at": cutoff_utc(now, CACHE_RETENTION_DAYS).isoformat()}]
+    return {"dry_run": True, "runs": plan_counts(decisions.values()),
+            "artifacts": plan_counts(artifact_keep_reason(a, now, keep, protected) for a in artifacts),
+            "caches": plan_counts(cache_keep_reason(c, now) for c in caches)}
+
+
+def diagnostic_exit(argv, summary):
+    if "--diagnostic-summary" not in argv:
+        return None
+    if len(argv) != 1:
+        print("请单独使用 --diagnostic-summary", file=sys.stderr)
+        return 2
+    print(json.dumps(summary(), sort_keys=True))
+    return 0
+
+
 def main(argv=None, env=None, transport=urllib_transport, sleep=time.sleep, now=None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    diagnostic = diagnostic_exit(argv, diagnostic_summary)
+    if diagnostic is not None:
+        return diagnostic
     env = os.environ if env is None else env
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser = argparse.ArgumentParser(description=(__doc__ or "").partition("\n")[0], epilog=DIAGNOSTIC_HELP)
     parser.add_argument("--repo", default=env.get("GITHUB_REPOSITORY", ""))
     parser.add_argument("--dry-run", action="store_true",
                         default=env.get("RETENTION_DRY_RUN", "").lower() in ("1", "true", "yes"))
