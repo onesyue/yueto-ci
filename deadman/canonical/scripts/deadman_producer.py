@@ -91,13 +91,26 @@ def _pin_ok(pin: object) -> bool:
     return all(_copy_row_ok(row, expected) for row, expected in zip(copies, COPIES))
 
 
+class DuplicateField(ValueError):
+    """A repeated JSON field would silently replace an earlier pin."""
+
+
+def unique_fields(pairs: list[tuple[str, object]]) -> dict:
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise DuplicateField
+    return fields
+
+
 def load_pin(root: Path) -> dict:
     path = root / PIN_NAME
     if not path.is_file() or path.is_symlink():
         raise SystemExit("deadman producer pin is absent")
     try:
-        pin = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        pin = json.loads(
+            path.read_text(encoding="utf-8"), object_pairs_hook=unique_fields
+        )
+    except (OSError, ValueError, RecursionError) as exc:
         raise SystemExit("deadman producer pin is not the yueops contract") from exc
     if not _pin_ok(pin):
         raise SystemExit("deadman producer pin does not name the yueops copies")

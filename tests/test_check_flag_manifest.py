@@ -65,6 +65,46 @@ jobs:
             out.write("        run: echo done\n")
         self.assertEqual(check(self.root), [])
 
+    def test_invalid_manifest_cannot_silently_drop_reviewed_sources(self):
+        for rows, reason in (
+            ([], "empty flag manifest"),
+            ([dict(self.rows[0], kind="other")], "invalid row"),
+            ([dict(self.rows[0], default=True)], "invalid row"),
+            ([dict(self.rows[0], workflows=[])], "has no source"),
+            ([self.rows[0], self.rows[0]], "duplicate row"),
+            (
+                [dict(self.rows[0], workflows=["build.yml", "build.yml"])],
+                "duplicate row",
+            ),
+        ):
+            with (
+                self.subTest(reason=reason),
+                self.assertRaisesRegex(ValueError, reason),
+            ):
+                payload = {"flags": [{"kind": "switch", **row} for row in rows]}
+                (self.root / "policy/flags.json").write_text(json.dumps(payload))
+                check(self.root)
+
+    def test_unreviewable_variable_expressions_fail_closed(self):
+        for expression, reason in (
+            ("vars[inputs.name]", "dynamic vars lookup"),
+            ("vars.CAPACITY || inputs.size", "nonliteral fallback"),
+        ):
+            with self.subTest(expression=expression):
+                self.mutate(self.workflow, "vars.CAPACITY || '16'", expression)
+                with self.assertRaisesRegex(ValueError, reason):
+                    check(self.root)
+                self.mutate(self.workflow, expression, "vars.CAPACITY || '16'")
+
+    def test_bracket_lookup_is_case_insensitive_but_still_checks_the_default(self):
+        self.mutate(self.workflow, "vars.CAPACITY", "vars['capacity']")
+        self.assertEqual(check(self.root), [])
+        self.mutate(self.workflow, "'16'", "'17'")
+        self.assertIn(
+            ".github/workflows/build.yml: vars.CAPACITY differs from its reviewed default",
+            check(self.root),
+        )
+
     def test_second_workflow_cannot_take_first_workflows_value(self):
         self.mutate(self.workflows / "probe.yml", '"0"', '"1"')
         self.assertEqual(check(self.root), [
