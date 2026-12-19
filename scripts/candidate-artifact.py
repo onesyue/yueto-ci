@@ -10,11 +10,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
+import stat
 import subprocess
+import sys
 import time
 from pathlib import Path
-import sys
 
 _CI_LIB = str(Path(__file__).resolve().parent / "lib")
 if _CI_LIB not in sys.path:
@@ -28,9 +30,24 @@ SAFE_OUTPUT = re.compile(r"[A-Za-z0-9_.:*-]+")
 RETRYABLE = {"no handoff artifact for this run", "artifact list is unreadable"}
 
 
+def unique_fields(pairs: list[tuple[str, object]]) -> dict:
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate artifact JSON field")
+    return fields
+
+
+def invalid_constant(value: str) -> None:
+    raise ValueError(f"invalid artifact JSON constant: {value}")
+
+
 def load_artifacts(path: Path | None, run_id: str) -> list:
     if path is not None:
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, encoding="utf-8") as handle:
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                raise ValueError("artifact list must be a regular file")
+            raw = json.load(handle, object_pairs_hook=unique_fields, parse_constant=invalid_constant)
         if isinstance(raw, dict):
             raw = raw.get("artifacts")
         if not isinstance(raw, list):
@@ -59,11 +76,14 @@ def load_artifacts(path: Path | None, run_id: str) -> list:
 def _name(item: object) -> str | None:
     if not isinstance(item, dict):
         raise ValueError("artifact entry is not an object")
-    if item.get("expired") is True:
+    expired = item.get("expired", False)
+    if not isinstance(expired, bool):
+        raise TypeError("artifact expired flag must be a boolean")
+    if expired:
         return None
     name = item.get("name")
-    if not isinstance(name, str) or "\n" in name or "\r" in name:
-        return None
+    if not isinstance(name, str) or not name.strip() or re.search(r"[\x00-\x1f\x7f]", name):
+        raise ValueError("invalid artifact name")
     return name
 
 
@@ -131,22 +151,7 @@ def emit(selected: dict[str, str]) -> None:
         print(f"{key}={value}")
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("operation", choices=("select",))
-    parser.add_argument("--family", required=True, choices=("admission", "candidate"))
-    parser.add_argument("--run-id", required=True)
-    parser.add_argument("--run-attempt", required=True)
-    parser.add_argument("--service", default=None)
-    parser.add_argument("--artifacts", type=Path)
-    args = parser.parse_args()
-    if RUN_ID.fullmatch(args.run_attempt) is None:
-        raise ValueError("invalid run attempt")
-    run_attempt = int(args.run_attempt)
-    if args.artifacts is not None:
-        emit(select(load_artifacts(args.artifacts, args.run_id), family=args.family,
-                    run_id=args.run_id, run_attempt=run_attempt, service=args.service))
-        return
+def select_remote(args: argparse.Namespace, run_attempt: int) -> None:
     last: Exception | None = None
     for attempt in range(1, 4):
         try:
@@ -161,8 +166,44 @@ def main() -> None:
     raise ValueError(str(last) if last else "no handoff artifact for this run")
 
 
-if __name__ == "__main__":
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("operation", choices=("select",))
+    parser.add_argument("--family", required=True, choices=("admission", "candidate"))
+    parser.add_argument("--run-id", required=True)
+    parser.add_argument("--run-attempt", required=True)
+    parser.add_argument("--service", default=None)
+    parser.add_argument("--artifacts", type=Path)
+    parser.add_argument("--json", action="store_true", help="summarize a local --artifacts list as JSON")
+    args = parser.parse_args()
+    artifacts = []
     try:
-        main()
-    except (ValueError, OSError, json.JSONDecodeError) as error:
-        raise SystemExit(f"handoff artifact refused: {error}") from error
+        if RUN_ID.fullmatch(args.run_attempt) is None:
+            raise ValueError("invalid run attempt")
+        run_attempt = int(args.run_attempt)
+        if args.artifacts is None:
+            if args.json:
+                raise ValueError("--json requires a local --artifacts file")
+            select_remote(args, run_attempt)
+            return 0
+        artifacts = load_artifacts(args.artifacts, args.run_id)
+        selected = select(artifacts, family=args.family, run_id=args.run_id,
+                          run_attempt=run_attempt, service=args.service)
+        if not args.json:
+            emit(selected)
+            return 0
+    except (ValueError, TypeError, OSError, RecursionError, subprocess.SubprocessError) as error:
+        if not args.json:
+            raise SystemExit(f"handoff artifact refused: {error}") from error
+        print(json.dumps({"check": "candidate-artifact", "ok": False,
+                          "counts": {"artifacts": len(artifacts), "selected": 0},
+                          "items": [{"error": str(error)}]}, sort_keys=True))
+        return 1
+    print(json.dumps({"check": "candidate-artifact", "ok": True,
+                      "counts": {"artifacts": len(artifacts), "selected": 1},
+                      "items": [selected]}, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
