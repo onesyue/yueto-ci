@@ -57,7 +57,7 @@ class CiToolchainImageTest(unittest.TestCase):
         self.assertIn("sing-box-1.14 version", validate)
         self.assertIn("shell: bash", validate)
 
-    def test_shallow_push_with_pin_changed_before_the_last_commit_exercises_image(self) -> None:
+    def test_push_without_a_usable_baseline_exercises_selected_image(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             work = Path(directory)
             origin = work / "origin"
@@ -94,13 +94,22 @@ class CiToolchainImageTest(unittest.TestCase):
             docker = work / "docker"
             docker.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
             docker.chmod(0o755)
-            env = os.environ | {"BEFORE": before, "GITHUB_WORKSPACE": str(clone),
+            env = os.environ | {"GITHUB_WORKSPACE": str(clone),
                                 "PATH": os.pathsep.join((str(work), str(Path(sys.executable).parent), os.environ["PATH"]))}
+            command = ["bash", "scripts/verify-selected-toolchain.sh"]
+            for baseline in (before, "0" * 40, "", "HEAD^"):
+                with self.subTest(baseline=baseline):
+                    output = subprocess.check_output(
+                        command, cwd=clone, env=env | {"BEFORE": baseline}, text=True,
+                    )
+                    self.assertIn("ghcr.io/onesyue/yueops-ci-toolchain@sha256:" + "1" * 64,
+                                  output.splitlines())
+
+            unchanged = git("rev-parse", "HEAD^", cwd=clone)
             output = subprocess.check_output(
-                ["bash", "scripts/verify-selected-toolchain.sh"], cwd=clone, env=env, text=True,
+                command, cwd=clone, env=env | {"BEFORE": unchanged}, text=True,
             )
-            self.assertIn("ghcr.io/onesyue/yueops-ci-toolchain@sha256:" + "1" * 64,
-                          output.splitlines())
+            self.assertEqual(output.strip(), "Validation image and offline checks are unchanged.")
 
     def test_host_e2e_keeps_python_temp_database_and_visual_contract(self) -> None:
         job = yaml.safe_load(WORKFLOW.read_text())['jobs']['validate']

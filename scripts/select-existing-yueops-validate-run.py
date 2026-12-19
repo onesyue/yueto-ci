@@ -26,6 +26,7 @@ OPS_SINGLE_SERVICES = frozenset({"yueops-web", "checkin-api", "yue-bot"})
 SUPPORTED_SERVICES = frozenset({"yueops", *OPS_SINGLE_SERVICES, "yueboard", "yue-node"})
 # Finished verdicts that are not success. "cancelled"/"skipped" are not verdicts.
 RED = frozenset({"failure", "timed_out", "startup_failure", "action_required"})
+PENDING = frozenset({"queued", "requested", "pending", "waiting", "in_progress"})
 TITLE = re.compile(
     r"^Build & publish images ([a-z0-9-]+) ([0-9a-f]{40})"
     r"(?: \[nonce:[0-9a-f]{32}\])?(?: \[mode:[a-z0-9_-]+\])?$"
@@ -47,17 +48,23 @@ def select(source: str, runs: list[dict], *, service: str = "yueops") -> tuple[s
     pending: list[int] = []
     successes: list[int] = []
     failures: list[int] = []
-    for row in runs:
+    for index, row in enumerate(runs):
+        if not isinstance(row, dict):
+            raise ValueError(f"entry {index} must be an object")
         title = row.get("displayTitle")
         run_id = row.get("databaseId")
-        if not isinstance(title, str) or not isinstance(run_id, int) or run_id < 1:
-            continue
+        if not isinstance(title, str) or not title or type(run_id) is not int or run_id < 1:
+            raise ValueError(f"entry {index} needs a run id and title")
+        status = row.get("status")
+        conclusion = row.get("conclusion")
+        if not isinstance(status, str) or not status:
+            raise ValueError(f"entry {index} needs a run status")
+        if (conclusion is not None and not isinstance(conclusion, str)) or (status == "completed" and not conclusion):
+            raise ValueError(f"entry {index} has an invalid run conclusion")
         match = TITLE.fullmatch(title)
         if match is None or match.group(1) not in allowed or match.group(2) != source:
             continue
-        status = row.get("status")
-        conclusion = row.get("conclusion")
-        if status in {"queued", "in_progress", "waiting", "pending"}:
+        if status in PENDING:
             pending.append(run_id)
         elif status == "completed" and conclusion == "success":
             successes.append(run_id)
@@ -87,13 +94,12 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         payload = json.load(sys.stdin)
-    except json.JSONDecodeError as exc:
+        if not isinstance(payload, list):
+            raise ValueError("expected a JSON array")
+        decision, run_id = select(args.source, payload, service=args.service)
+    except ValueError as exc:
         print(f"malformed run list: {exc}", file=sys.stderr)
         return 2
-    if not isinstance(payload, list):
-        print("malformed run list: expected a JSON array", file=sys.stderr)
-        return 2
-    decision, run_id = select(args.source, payload, service=args.service)
     if run_id is None:
         print("none")
     else:
