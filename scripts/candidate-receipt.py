@@ -32,28 +32,27 @@ def digest(value: object) -> str:
         raise ValueError("invalid immutable candidate digest")
     return value
 
-def admitted_record(record: dict, expected: dict) -> dict:
+
+def unique_fields(pairs: list[tuple[str, object]]) -> dict:
+    record = dict(pairs)
+    if len(record) != len(pairs):
+        raise ValueError("duplicate candidate receipt field")
+    return record
+
+
+def admitted_attempt(current: str | int) -> str | int:
     """A later publish attempt may read the receipt from the attempt that built it."""
     built = os.environ.get("CANDIDATE_BUILT_ATTEMPT", "")
     if built == "":
-        return record
+        return current
     if re.fullmatch(r"[1-9][0-9]*", built) is None:
         raise ValueError("invalid candidate built attempt")
-    current = expected["run_attempt"]
     if not isinstance(current, str) or int(built) > int(current):
         raise ValueError("candidate built attempt is newer than this publish")
-    if str(record.get("run_attempt")) != built:
-        raise ValueError("candidate receipt identity differs from admitted plan")
-    admitted = dict(record)
-    admitted["run_attempt"] = current
-    return admitted
+    return built
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("operation", choices=("write", "read"))
-    parser.add_argument("path", type=Path)
-    args = parser.parse_args()
+def process(args: argparse.Namespace) -> dict:
     expected = identity()
     if args.operation == "write":
         expected["digest"] = digest(os.environ.get("CANDIDATE_DIGEST"))
@@ -61,18 +60,51 @@ def main() -> None:
         with args.path.open("x", encoding="utf-8") as stream:
             json.dump(expected, stream, sort_keys=True)
             stream.write("\n")
-    else:
-        record = json.loads(args.path.read_text(encoding="utf-8"))
-        if not isinstance(record, dict):
-            raise ValueError("candidate receipt must be an object")
-        value = digest(record.pop("digest", None))
-        if admitted_record(record, expected) != expected:
-            raise ValueError("candidate receipt identity differs from admitted plan")
-        print(f"digest={value}")
+        return expected
+
+    record = json.loads(args.path.read_text(encoding="utf-8"), object_pairs_hook=unique_fields)
+    if not isinstance(record, dict):
+        raise TypeError("candidate receipt must be an object")
+    expected["digest"] = digest(record.get("digest"))
+    expected["run_attempt"] = admitted_attempt(expected["run_attempt"])
+    # Python considers True and 1.0 equal to 1, but the wire schema is an integer.
+    invalid = sorted(key for key, value in expected.items()
+                     if type(record.get(key)) is not type(value) or record.get(key) != value)
+    if invalid or record.keys() != expected.keys():
+        message = "candidate receipt identity differs from admitted plan"
+        if args.json:
+            detail = "missing or invalid " + ", ".join(invalid) if invalid else "extra fields"
+            message += f" ({detail})"
+        raise ValueError(message)
+    return record
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("operation", choices=("write", "read"))
+    parser.add_argument("path", type=Path)
+    parser.add_argument("--json", action="store_true",
+                        help="Report offline verification as JSON (write still creates the receipt)")
+    args = parser.parse_args()
+    try:
+        record = process(args)
+    except (ValueError, TypeError, OSError, RecursionError) as error:
+        if not args.json:
+            raise SystemExit(f"candidate receipt refused: {error}") from error
+        hint = "Check the admitted identity and restore the original schema 1 receipt from the build."
+        if args.operation == "write":
+            hint = "Check the candidate environment, immutable digest and unused output path."
+        print(json.dumps({"ok": False, "error": str(error), "hint": hint}, sort_keys=True))
+        raise SystemExit(1) from error
+    if args.json:
+        print(json.dumps({"ok": True, "operation": args.operation, "schema": record["schema"],
+                          "service": record["service"], "run_id": record["run_id"],
+                          "run_attempt": record["run_attempt"], "digest_valid": True,
+                          "hint": "Keep the receipt with the attempt that built the candidate."},
+                         sort_keys=True))
+    elif args.operation == "read":
+        print(f"digest={record['digest']}")
 
 
 if __name__ == "__main__":
-    try:
-        main()
-    except (ValueError, OSError) as error:
-        raise SystemExit(f"candidate receipt refused: {error}") from error
+    main()

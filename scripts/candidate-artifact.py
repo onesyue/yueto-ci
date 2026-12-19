@@ -28,14 +28,26 @@ SAFE_OUTPUT = re.compile(r"[A-Za-z0-9_.:*-]+")
 RETRYABLE = {"no handoff artifact for this run", "artifact list is unreadable"}
 
 
-def load_artifacts(path: Path | None, run_id: str) -> list:
+def unique_fields(pairs: list[tuple[str, object]]) -> dict:
+    record = dict(pairs)
+    if len(record) != len(pairs):
+        raise ValueError("duplicate artifact field")
+    return record
+
+
+def load_artifacts(path: Path | None, run_id: str, *, diagnostic: bool = False) -> list:
     if path is not None:
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw = json.loads(path.read_text(encoding="utf-8"),
+                         object_pairs_hook=unique_fields if diagnostic else None)
         if isinstance(raw, dict):
             raw = raw.get("artifacts")
         if not isinstance(raw, list):
             raise ValueError("artifact list is not a list")
+        if diagnostic:
+            check_entries(raw)
         return raw
+    if diagnostic:
+        raise ValueError("--json requires a local --artifacts file")
     if not RUN_ID.fullmatch(run_id):
         raise ValueError("invalid run id")
     proc = subprocess.run(
@@ -131,21 +143,32 @@ def emit(selected: dict[str, str]) -> None:
         print(f"{key}={value}")
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("operation", choices=("select",))
-    parser.add_argument("--family", required=True, choices=("admission", "candidate"))
-    parser.add_argument("--run-id", required=True)
-    parser.add_argument("--run-attempt", required=True)
-    parser.add_argument("--service", default=None)
-    parser.add_argument("--artifacts", type=Path)
-    args = parser.parse_args()
+def check_entries(artifacts: list) -> None:
+    """Report malformed local entries even if another entry could be selected."""
+    for index, item in enumerate(artifacts):
+        if not isinstance(item, dict):
+            raise TypeError(f"artifacts[{index}] must be an object")
+        name = item.get("name")
+        if not isinstance(name, str) or not name.strip() or "\n" in name or "\r" in name:
+            raise ValueError(f"artifacts[{index}].name must be a nonempty single line")
+        if not isinstance(item.get("expired"), bool):
+            raise TypeError(f"artifacts[{index}].expired must be a boolean")
+
+
+def run(args: argparse.Namespace) -> None:
     if RUN_ID.fullmatch(args.run_attempt) is None:
         raise ValueError("invalid run attempt")
     run_attempt = int(args.run_attempt)
-    if args.artifacts is not None:
-        emit(select(load_artifacts(args.artifacts, args.run_id), family=args.family,
-                    run_id=args.run_id, run_attempt=run_attempt, service=args.service))
+    if args.artifacts is not None or args.json:
+        artifacts = load_artifacts(args.artifacts, args.run_id, diagnostic=args.json)
+        selected = select(artifacts, family=args.family, run_id=args.run_id,
+                          run_attempt=run_attempt, service=args.service)
+        if args.json:
+            print(json.dumps({"ok": True, "family": args.family, "artifact_count": len(artifacts),
+                              **selected, "hint": "Use the selected name and its built_attempt together."},
+                             sort_keys=True))
+        else:
+            emit(selected)
         return
     last: Exception | None = None
     for attempt in range(1, 4):
@@ -161,8 +184,29 @@ def main() -> None:
     raise ValueError(str(last) if last else "no handoff artifact for this run")
 
 
-if __name__ == "__main__":
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("operation", choices=("select",))
+    parser.add_argument("--family", required=True, choices=("admission", "candidate"))
+    parser.add_argument("--run-id", required=True)
+    parser.add_argument("--run-attempt", required=True)
+    parser.add_argument("--service", default=None)
+    parser.add_argument("--artifacts", type=Path)
+    parser.add_argument("--json", action="store_true", help="Diagnose a local --artifacts list offline")
+    args = parser.parse_args()
     try:
-        main()
-    except (ValueError, OSError, json.JSONDecodeError) as error:
-        raise SystemExit(f"handoff artifact refused: {error}") from error
+        run(args)
+    except (ValueError, TypeError, OSError, RecursionError) as error:
+        if not args.json:
+            raise SystemExit(f"handoff artifact refused: {error}") from error
+        hint = "Supply --artifacts with a JSON list of objects with name and boolean expired fields."
+        if str(error) == "no handoff artifact for this run":
+            hint = "Check the run, service and attempt against the unexpired uploads."
+        elif str(error) == "duplicate handoff artifact":
+            hint = "Verify that each attempt uploaded only one matching artifact."
+        print(json.dumps({"ok": False, "error": str(error), "hint": hint}, sort_keys=True))
+        raise SystemExit(1) from error
+
+
+if __name__ == "__main__":
+    main()
