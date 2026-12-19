@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Count failing pytest node ids in recent failed image-build runs.
 
-Read-only. The gh CLI supplies job logs. This tool does not rerun workflows,
-download unrelated artifacts, or print log bodies.
+By default gh supplies job logs. For offline diagnostics use --json with
+one --log PATH per failed run, or pipe a single log to --json on stdin.
 """
 
 from __future__ import annotations
@@ -42,6 +42,10 @@ def yueops_sha(title: str) -> str:
     return match.group(1) if match else ""
 
 
+def sensitive(text: str) -> bool:
+    return bool(_SECRET.search(text)) or "://" in text
+
+
 def reason_for(log_text: str, nodeid: str) -> str:
     """Return a short assertion tail, never a secret-bearing line."""
     needle = "FAILED " + nodeid + " - "
@@ -50,7 +54,7 @@ def reason_for(log_text: str, nodeid: str) -> str:
         if needle not in payload:
             continue
         reason = payload.split(needle, 1)[1].strip()
-        if _SECRET.search(reason) or "://" in reason:
+        if sensitive(reason):
             return "redacted"
         return reason[:160]
     return ""
@@ -59,10 +63,13 @@ def reason_for(log_text: str, nodeid: str) -> str:
 def failed_pytest_jobs(jobs: list[dict]) -> list[dict]:
     selected = []
     for job in jobs:
-        if job.get("conclusion") != "failure":
+        if not isinstance(job, dict) or job.get("conclusion") != "failure":
             continue
-        names = [step.get("name") for step in job.get("steps") or [] if step.get("conclusion") == "failure"]
-        if any(name in PYTEST_STEPS for name in names):
+        steps = job.get("steps")
+        if isinstance(steps, list) and any(
+            isinstance(step, dict) and step.get("conclusion") == "failure"
+            and step.get("name") in PYTEST_STEPS for step in steps
+        ):
             selected.append(job)
     return selected
 
@@ -216,16 +223,81 @@ def render(rows: list[dict], stats: dict, success: set[str]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def offline_log(source) -> tuple[dict[str, str], bool]:
+    """Read summary lines once, retaining complete IDs even in a partial log."""
+    partial = False
+    reasons = {}
+    for raw in source:
+        line = strip_ansi(raw.decode("utf-8", errors="replace"))
+        if not line.endswith(("\n", "\r")) or "\ufffd" in line:
+            partial = True
+        for node in ci_check_failures.node_ids(line):
+            # A cut-off summary can end mid-path, mid-parameter or mid-separator.
+            node = node.removesuffix(" -")
+            if not re.fullmatch(r"tests/[\w./-]+\.py(?:::[\w.-]+)*(?:\[.*\])?", node):
+                partial = True
+                continue
+            name, _, params = node.partition("[")
+            if sensitive(params):
+                reasons[f"{name}[redacted]"] = "redacted"
+            elif not reasons.get(node):
+                reasons[node] = reason_for(line, node)
+    return reasons, partial
+
+
+def offline_report(paths: list[Path]) -> dict:
+    """One local log per run. No green-run history is available to infer flakes."""
+    records = []
+    incomplete = 0
+    for path in sorted(set(paths)) or [Path("-")]:
+        if path == Path("-"):
+            reasons, partial = offline_log(sys.stdin.buffer)
+        else:
+            with path.open("rb") as source:
+                reasons, partial = offline_log(source)
+        incomplete += int(partial)
+        records.append({"run_id": str(path), "nodeids": list(reasons), "reasons": reasons})
+
+    rows = cluster(records)
+    for row in rows:
+        row["hint"] = ("Compare this test across the failing runs and rerun it at the same commit."
+                       if row["count"] > 1 else "Rerun this pytest node with -vv to inspect the failure.")
+    missing = sum(not record["nodeids"] for record in records)
+    hints = []
+    if incomplete:
+        hints.append("Export the complete job log and check the end of the pytest summary.")
+    if missing:
+        hints.append("Check for an earlier setup failure or timeout before pytest printed node IDs.")
+    return {
+        "stats": {"runs": len(records), "jobs_without_node_ids": missing, "incomplete_logs": incomplete},
+        "clusters": rows,
+        "hints": hints,
+    }
+
+
 def main(argv: list[str] | None = None, gh=gh_exec) -> int:
     parser = argparse.ArgumentParser(description="Count failing pytest ids from recent failed image builds")
     parser.add_argument("--repo", default="onesyue/yueto-ci")
     parser.add_argument("--workflow", default=WORKFLOW)
     parser.add_argument("--limit", type=int, default=20)
     parser.add_argument("--success-limit", type=int, default=40)
+    parser.add_argument("--json", action="store_true", help="diagnose local logs only (default: stdin)")
+    parser.add_argument("--log", type=Path, action="append", default=[], metavar="PATH",
+                        help="with --json, one failed run per file (repeatable, - for stdin)")
     args = parser.parse_args(argv)
     if args.limit < 1 or args.limit > 50:
         print("limit must be 1..50", file=sys.stderr)
         return 2
+    if args.json:
+        try:
+            report = offline_report(args.log)
+        except OSError as error:
+            print(json.dumps({"error": str(error), "hint": "Check the log path and read permissions."}))
+            return 2
+        print(json.dumps(report, sort_keys=True))
+        return 0
+    if args.log:
+        parser.error("--log requires --json")
     records, stats = collect(gh, args.repo, args.workflow, args.limit)
     # One record per job. Counts in cluster() are per job, which matches shard fan-out.
     # Collapse to one hit per run so a 16-shard fan-out does not multiply one test.

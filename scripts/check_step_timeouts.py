@@ -2,6 +2,7 @@
 """Report unbounded test and build steps, including the CI validation executors."""
 
 import argparse
+import json
 import re
 import sys
 from pathlib import Path
@@ -24,40 +25,104 @@ TIMEOUT = re.compile(r"\$\{\{\s*fromJSON\(env\.([A-Z][A-Z0-9_]*_STEP_TIMEOUT_MIN
 
 
 def runs_tests_or_builds(step):
-    commands = "\n".join(line for line in step.get("run", "").splitlines()
+    if not isinstance(step, dict):
+        return False
+    uses, run = step.get("uses"), step.get("run")
+    if isinstance(uses, str) and uses.startswith(BUILD_ACTION):
+        return True
+    if not isinstance(run, str):
+        return False
+    commands = "\n".join(line for line in run.splitlines()
                          if not line.lstrip().startswith("#"))
-    return (step.get("uses", "").startswith(BUILD_ACTION)
-            or TEST_OR_BUILD.search(commands) or EXECUTOR.search(commands))
+    return bool(TEST_OR_BUILD.search(commands) or EXECUTOR.search(commands))
+
+
+def positive_minutes(value, *, plain=False):
+    if not re.fullmatch(r"[1-9][0-9]*", str(value)):
+        return None
+    if plain:
+        # The original guard only checked the spelling, without integer conversion.
+        return value
+    try:
+        return int(value)
+    except ValueError:  # Exceeds Python's integer string conversion limit.
+        return None
+
+
+def step_budget(step, env, job_minutes, *, plain):
+    match = TIMEOUT.fullmatch(str(step.get("timeout-minutes", "")))
+    variable = match[1] if match else None
+    minutes = positive_minutes(env.get(variable), plain=plain) if variable else None
+    code, hint, error = "ok", "", ""
+    if not match:
+        error = "timeout-minutes must reference a named step timeout"
+        code = "invalid_reference" if "timeout-minutes" in step else "missing_timeout"
+        hint = ("Define TEST_STEP_TIMEOUT_MINUTES in workflow env and set timeout-minutes to "
+                "${{ fromJSON(env.TEST_STEP_TIMEOUT_MINUTES) }}.")
+    elif minutes is None:
+        error = f"workflow env {variable} must be positive whole minutes"
+        code = "invalid_minutes"
+        hint = f"Set {variable} in workflow env to a whole number of minutes greater than zero."
+    elif job_minutes is not None and minutes >= job_minutes:
+        hint = "Reserve time for other steps by keeping this budget below the job timeout."
+    return {"variable": variable, "minutes": minutes, "job_minutes": job_minutes,
+            "code": code, "hint": hint}, error
+
+
+def timeout_report(workflow, *, plain=False):
+    jobs = workflow.get("jobs") if isinstance(workflow, dict) else None
+    env = workflow.get("env") if isinstance(workflow, dict) else None
+    env = env if isinstance(env, dict) else {}
+    errors = []
+    hints = []
+    rows = []
+    skipped = 0
+    jobs = jobs if isinstance(jobs, dict) else {}
+    for job_name in jobs if plain else sorted(jobs, key=str):
+        job = jobs[job_name]
+        steps = job.get("steps") if isinstance(job, dict) else None
+        if not isinstance(steps, list):
+            continue
+        job_minutes = None if plain else positive_minutes(job.get("timeout-minutes"))
+        for index, step in enumerate(steps, 1):
+            if not runs_tests_or_builds(step):
+                skipped += 1
+                continue
+            # Keep the historical command fallback in text only.
+            name = step.get("name") or step.get("id")
+            if not name:
+                name = (step.get("run") or step["uses"]) if plain else f"step {index}"
+            budget, error = step_budget(step, env, job_minutes, plain=plain)
+            if error:
+                errors.append(f"{job_name} / {name}: {error}")
+            rows.append({"job": str(job_name), "step": str(name), "index": index, **budget})
+    if not rows:
+        errors.append("no test or build steps found")
+        hints.append("Check jobs.*.steps for a recognized test or build command or executor.")
+    return {"checked": len(rows), "skipped": skipped, "steps": rows, "errors": errors, "hints": hints}
 
 
 def timeout_errors(workflow):
-    errors = []
-    checked = 0
-    for job_name, job in workflow["jobs"].items():
-        for step in job.get("steps", []):
-            if not runs_tests_or_builds(step):
-                continue
-            checked += 1
-            label = f"{job_name} / {step.get('name') or step.get('id') or step.get('run') or step['uses']}"
-            match = TIMEOUT.fullmatch(str(step.get("timeout-minutes", "")))
-            if not match:
-                errors.append(f"{label}: timeout-minutes must reference a named step timeout")
-                continue
-            variable = match[1]
-            value = workflow.get("env", {}).get(variable)
-            if not re.fullmatch(r"[1-9][0-9]*", str(value)):
-                errors.append(f"{label}: workflow env {variable} must be positive whole minutes")
-    if not checked:
-        errors.append("no test or build steps found")
-    return errors
+    return timeout_report(workflow, plain=True)["errors"]
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("workflow", nargs="?", type=Path, default=BUILD_WORKFLOW)
+    parser.add_argument("--json", action="store_true", help="report step budgets and repair hints as JSON")
     args = parser.parse_args()
-    with args.workflow.open() as source:
-        workflow = yaml.safe_load(source)
+    try:
+        with args.workflow.open() as source:
+            workflow = yaml.safe_load(source)
+    except (OSError, ValueError, yaml.YAMLError):
+        if not args.json:
+            raise
+        print(json.dumps({"errors": ["cannot read workflow"], "hints": ["Check the file path and YAML syntax."]}))
+        return 1
+    if args.json:
+        report = timeout_report(workflow)
+        print(json.dumps(report, sort_keys=True))
+        return int(bool(report["errors"]))
     errors = timeout_errors(workflow)
     for error in errors:
         print(error, file=sys.stderr)
