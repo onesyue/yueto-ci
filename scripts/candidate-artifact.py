@@ -9,12 +9,13 @@ evidence must read that attempt, and must not invent a name for a missing one.
 from __future__ import annotations
 
 import argparse
-import json
 import re
 import subprocess
+import sys
 import time
 from pathlib import Path
-import sys
+
+from native_node_contract.manifest import parse_manifest
 
 _CI_LIB = str(Path(__file__).resolve().parent / "lib")
 if _CI_LIB not in sys.path:
@@ -30,7 +31,7 @@ RETRYABLE = {"no handoff artifact for this run", "artifact list is unreadable"}
 
 def load_artifacts(path: Path | None, run_id: str) -> list:
     if path is not None:
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw = parse_manifest(path.read_text(encoding="utf-8"))
         if isinstance(raw, dict):
             raw = raw.get("artifacts")
         if not isinstance(raw, list):
@@ -49,7 +50,7 @@ def load_artifacts(path: Path | None, run_id: str) -> list:
     for line in proc.stdout.splitlines():
         if not line.strip():
             continue
-        page = json.loads(line)
+        page = parse_manifest(line)
         if not isinstance(page, list):
             raise ValueError("artifact page is not a list")
         items.extend(page)
@@ -59,12 +60,13 @@ def load_artifacts(path: Path | None, run_id: str) -> list:
 def _name(item: object) -> str | None:
     if not isinstance(item, dict):
         raise ValueError("artifact entry is not an object")
-    if item.get("expired") is True:
-        return None
+    expired = item.get("expired", False)
+    if expired is not True and expired is not False:
+        raise ValueError("invalid artifact expiration flag")
     name = item.get("name")
-    if not isinstance(name, str) or "\n" in name or "\r" in name:
-        return None
-    return name
+    if not isinstance(name, str) or not name.strip() or "\n" in name or "\r" in name:
+        raise ValueError("invalid artifact name")
+    return None if expired else name
 
 
 def _attempt(name: str, *, family: str, run_id: str, service: str | None) -> int | None:
@@ -164,5 +166,5 @@ def main() -> None:
 if __name__ == "__main__":
     try:
         main()
-    except (ValueError, OSError, json.JSONDecodeError) as error:
+    except (ValueError, OSError) as error:
         raise SystemExit(f"handoff artifact refused: {error}") from error

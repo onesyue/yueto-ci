@@ -6,6 +6,7 @@ The mihomo fork pin is the reviewed fork head the client ledger records.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
 LISTEN_HOST = "192.0.2.10"
@@ -162,10 +163,24 @@ CLIENTS = (
 CLIENTS_BY_ID = {pin.client_id: pin for pin in CLIENTS}
 
 
-def is_commit_ref(value: str) -> bool:
-    if len(value) != REF_LENGTH:
+def is_commit_ref(value: object) -> bool:
+    if not isinstance(value, str) or len(value) != REF_LENGTH:
         return False
     return all(character in "0123456789abcdef" for character in value)
+
+
+def validate_catalog(clients: tuple[ClientPin, ...]) -> None:
+    if len(set(PROTOCOLS)) != len(PROTOCOLS):
+        raise ValueError("duplicate matrix protocol")
+    if len({pin.client_id for pin in clients}) != len(clients):
+        raise ValueError("duplicate matrix client")
+    for pin in clients:
+        if not is_commit_ref(pin.commit):
+            raise ValueError(f"invalid client commit for {pin.client_id}")
+        if not pin.source_built and (
+            not isinstance(pin.sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", pin.sha256)
+        ):
+            raise ValueError(f"invalid client sha256 for {pin.client_id}")
 
 
 def client_speaks(pin: ClientPin, protocol: str) -> bool:

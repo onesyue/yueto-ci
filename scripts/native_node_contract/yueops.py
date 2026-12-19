@@ -10,12 +10,12 @@ if _CI_LIB not in sys.path:
 from ci_constants import NODE_ENTRYPOINT_NEEDLE, NODE_EXPECTED_PATH_NEEDLE, NODE_SUBPROCESS_TIMEOUT_SECONDS, OPS_DEPLOY_MIN_FILES
 
 import hashlib
-import json
 import re
 import subprocess
 from pathlib import Path
 
 from .fragments import forbid, read, read_bytes, read_package, require
+from .manifest import parse_manifest
 
 
 def validate_widget_identity_artifact(widget: str) -> None:
@@ -60,9 +60,16 @@ def validate_widget_projection(root: Path) -> str:
     widget = read_bytes(root / "checkin-api/static/chat-widget.js")
     if widget != read_bytes(root / "nginx/html/assets/chat-widget.js"):
         raise RuntimeError("published widget API/site bytes diverged")
-    manifest = json.loads(read(root / "site/published.json"))
-    if manifest.get("files", {}).get("assets/chat-widget.js") != hashlib.sha256(widget).hexdigest():
+    try:
+        manifest = parse_manifest(read(root / "site/published.json"))
+    except ValueError as exc:
+        raise RuntimeError("invalid published widget manifest JSON") from exc
+    files = manifest.get("files") if isinstance(manifest, dict) else None
+    if not isinstance(files, dict) or files.get("assets/chat-widget.js") != hashlib.sha256(widget).hexdigest():
         raise RuntimeError("published widget digest differs from generated manifest")
+    inputs = manifest.get("inputs_sha256")
+    if not isinstance(inputs, str) or not re.fullmatch(r"[0-9a-f]{64}", inputs):
+        raise RuntimeError("published widget manifest requires a valid inputs_sha256")
     # Reuse the generator's own input list and hashing, not another source list.
     script = "import { inputsDigest } from './site/scripts/lib.mjs'; process.stdout.write(await inputsDigest());"
     try:
@@ -70,7 +77,7 @@ def validate_widget_projection(root: Path) -> str:
                                 cwd=root, capture_output=True, text=True, check=True, timeout=NODE_SUBPROCESS_TIMEOUT_SECONDS)
     except (OSError, subprocess.SubprocessError) as exc:
         raise RuntimeError("published widget input digest could not be verified") from exc
-    if manifest.get("inputs_sha256") != result.stdout:
+    if inputs != result.stdout:
         raise RuntimeError("published widget readable inputs drifted from generated manifest")
     public = widget.decode("utf-8")
     validate_widget_identity_artifact(public)

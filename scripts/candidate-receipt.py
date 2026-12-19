@@ -4,8 +4,10 @@
 import argparse
 import json
 import os
-from pathlib import Path
 import re
+from pathlib import Path
+
+from native_node_contract.manifest import parse_manifest
 
 
 def identity() -> dict[str, str | int]:
@@ -32,6 +34,7 @@ def digest(value: object) -> str:
         raise ValueError("invalid immutable candidate digest")
     return value
 
+
 def admitted_record(record: dict, expected: dict) -> dict:
     """A later publish attempt may read the receipt from the attempt that built it."""
     built = os.environ.get("CANDIDATE_BUILT_ATTEMPT", "")
@@ -42,7 +45,7 @@ def admitted_record(record: dict, expected: dict) -> dict:
     current = expected["run_attempt"]
     if not isinstance(current, str) or int(built) > int(current):
         raise ValueError("candidate built attempt is newer than this publish")
-    if str(record.get("run_attempt")) != built:
+    if record.get("run_attempt") != built:
         raise ValueError("candidate receipt identity differs from admitted plan")
     admitted = dict(record)
     admitted["run_attempt"] = current
@@ -62,11 +65,11 @@ def main() -> None:
             json.dump(expected, stream, sort_keys=True)
             stream.write("\n")
     else:
-        record = json.loads(args.path.read_text(encoding="utf-8"))
+        record = parse_manifest(args.path.read_text(encoding="utf-8"))
         if not isinstance(record, dict):
             raise ValueError("candidate receipt must be an object")
         value = digest(record.pop("digest", None))
-        if admitted_record(record, expected) != expected:
+        if type(record.get("schema")) is not int or admitted_record(record, expected) != expected:
             raise ValueError("candidate receipt identity differs from admitted plan")
         print(f"digest={value}")
 

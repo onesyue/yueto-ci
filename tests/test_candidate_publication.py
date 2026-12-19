@@ -75,6 +75,25 @@ class CandidateReceiptTest(unittest.TestCase):
                 self.assertNotEqual(self.cli("write", env).returncode, 0)
                 self.assertFalse(self.path.exists())
 
+    def test_receipt_rejects_ambiguous_fields_and_missing_shas(self):
+        self.assertEqual(self.cli("write").returncode, 0)
+        original = self.path.read_text()
+        record = json.loads(original)
+        for payload in (
+            '{"digest": "invalid", ' + original[1:],
+            json.dumps(dict(record, schema=True)),
+            json.dumps(dict(record, schema=1.0)),
+            json.dumps(dict(record, run_attempt=2)),
+            *(json.dumps({k: v for k, v in record.items() if k != key})
+              for key in ("source_sha", "workflow_sha")),
+        ):
+            with self.subTest(payload=payload):
+                self.path.write_text(payload)
+                result = self.cli("read", dict(self.env, CANDIDATE_BUILT_ATTEMPT="2"))
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stdout, "")
+                self.assertIn("candidate receipt refused", result.stderr)
+
 
 class FrozenPlanTest(unittest.TestCase):
     def setUp(self):
@@ -258,6 +277,17 @@ class CandidateArtifactTest(unittest.TestCase):
             [sys.executable, str(ROOT / "scripts/candidate-artifact.py"), "select",
              "--artifacts", str(path), *args],
             text=True, capture_output=True, timeout=10)
+
+    def test_malformed_artifact_manifest_cannot_fall_back_to_older_attempt(self):
+        old = {"name": "candidate-9-1-yueops-web", "expired": False}
+        for item in ({}, {"name": None}, {"name": " "}, {"name": "bad\nname"},
+                     {"name": "candidate-9-2-yueops-web", "expired": "true"}):
+            with self.subTest(item=item):
+                result = self.cli({"artifacts": [old, item]}, "--family", "candidate",
+                                  "--run-id", "9", "--run-attempt", "2", "--service", "yueops-web")
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stdout, "")
+                self.assertIn("handoff artifact refused", result.stderr)
 
     def test_resume_reads_the_attempt_that_stored_the_artifact(self):
         artifacts = [

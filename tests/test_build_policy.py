@@ -349,6 +349,24 @@ class PublishedWidgetContractTest(unittest.TestCase):
                         with self.assertRaises(RuntimeError):
                             self.guard.validate_widget_projection(root)
 
+    def test_malformed_widget_manifest_is_a_contract_error_before_node_runs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name in ("checkin-api/static/chat-widget.js", "nginx/html/assets/chat-widget.js"):
+                widget = root / name
+                widget.parent.mkdir(parents=True)
+                widget.write_bytes(b"widget")
+            manifest = root / "site/published.json"
+            manifest.parent.mkdir()
+            files = {"assets/chat-widget.js": hashlib.sha256(b"widget").hexdigest()}
+            for body in (b"{", b"\xff", b"null", b"[]", b'{"files":null}', b'{"files":[]}',
+                         json.dumps({"files": files}).encode(),
+                         json.dumps({"files": files, "inputs_sha256": "abc"}).encode()):
+                with self.subTest(body=body):
+                    manifest.write_bytes(body)
+                    with self.assertRaisesRegex(RuntimeError, "manifest"):
+                        self.guard.validate_widget_projection(root)
+
 
 class LockedPythonDualAuditTest(unittest.TestCase):
     def test_both_provider_results_are_required_without_skips(self) -> None:

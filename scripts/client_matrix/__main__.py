@@ -13,7 +13,7 @@ import sys
 from pathlib import Path
 from urllib.request import urlopen
 
-from client_matrix.catalog import CLIENTS, is_commit_ref
+from client_matrix.catalog import CLIENTS, is_commit_ref, validate_catalog
 from client_matrix.live import FetchError, LiveDialer, resolve_client
 from client_matrix.material import generate_material
 from client_matrix.runner import build_report, execute, plans, strict_exit, write_report
@@ -36,6 +36,11 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--cache", required=True)
     run.add_argument("--output", required=True)
     args = parser.parse_args(argv)
+    try:
+        validate_catalog(CLIENTS)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
     if args.command == "catalog":
         return _catalog()
     if args.command == "fetch":
@@ -125,8 +130,10 @@ def _source_map(items: list[str]) -> dict[str, str]:
     found: dict[str, str] = {}
     for item in items:
         client_id, separator, path = item.partition("=")
-        if separator != "=" or client_id == "" or path == "":
+        if separator != "=" or not client_id.strip() or not path.strip():
             raise ValueError("source client must be client=path")
+        if client_id in found:
+            raise ValueError("duplicate source client")
         found[client_id] = path
     return found
 

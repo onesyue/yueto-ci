@@ -15,6 +15,7 @@ from client_matrix.catalog import (
     STATUS_PASS,
     STATUS_UNSUPPORTED,
     client_speaks,
+    is_commit_ref,
     node_group,
 )
 
@@ -60,7 +61,13 @@ def plans() -> tuple[CellPlan, ...]:
     return tuple(found)
 
 
+def _check_unique(cells: tuple[CellPlan | CellResult, ...]) -> None:
+    if len({(item.client_id, item.protocol) for item in cells}) != len(cells):
+        raise ValueError("duplicate matrix cell")
+
+
 def execute(cell_plans: tuple[CellPlan, ...], dial: Dial) -> tuple[CellResult, ...]:
+    _check_unique(cell_plans)
     results: list[CellResult] = []
     for plan in cell_plans:
         if not plan.supported:
@@ -86,6 +93,9 @@ def build_report(
     report_only: bool,
     results: tuple[CellResult, ...],
 ) -> dict:
+    _check_unique(results)
+    if not is_commit_ref(yue_node_ref):
+        raise ValueError("invalid yue-node ref")
     summary = {STATUS_PASS: 0, STATUS_FAIL: 0, STATUS_UNSUPPORTED: 0, "total": len(results)}
     cells = []
     for item in results:

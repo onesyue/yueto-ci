@@ -9,7 +9,9 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -29,6 +31,7 @@ from client_matrix.catalog import (  # noqa: E402
     address_commands,
     client_argv,
     hop_commands,
+    is_commit_ref,
     node_argv,
 )
 from client_matrix.configs import render_client, render_node  # noqa: E402
@@ -57,6 +60,17 @@ REF = "a" * 40
 
 
 class CatalogTest(unittest.TestCase):
+    def test_invalid_pins_and_duplicate_clients_fail_before_download(self) -> None:
+        for ref in (None, 123, [], "", "G" * 40):
+            self.assertFalse(is_commit_ref(ref))
+        pin = CLIENTS[0]
+        for bad in (pin, replace(pin, commit=""), replace(pin, sha256="")):
+            clients = (pin, pin) if bad is pin else (bad,)
+            with self.subTest(pin=bad), patch("client_matrix.__main__.CLIENTS", clients), \
+                    patch("client_matrix.__main__.resolve_client") as resolve:
+                self.assertEqual(main(["fetch", "--cache", "unused"]), 2)
+                resolve.assert_not_called()
+
     def test_pins_and_commands_use_test_net(self) -> None:
         self.assertEqual([pin.client_id for pin in CLIENTS], ["sing-box", "mihomo", "xray", "yue-mihomo"])
         self.assertEqual(len(plans()), 24)
@@ -150,6 +164,14 @@ class ConfigTest(unittest.TestCase):
 
 
 class ReportTest(unittest.TestCase):
+    def test_duplicate_cells_rejected_before_dial_and_before_counting(self) -> None:
+        cell = plans()[0]
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            execute((cell, cell), lambda _: self.fail("dialed"))
+        results = execute((cell,), lambda _: ("pass", "ok"))
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            build_report(REF, True, results + results)
+
     def test_failures_are_redacted_and_only_strict_mode_fails(self) -> None:
         called: list[tuple[str, str]] = []
 
@@ -218,6 +240,12 @@ class FetchTest(unittest.TestCase):
 
 
 class CliTest(unittest.TestCase):
+    def test_duplicate_source_arguments_do_not_overwrite_or_fetch(self) -> None:
+        with patch("client_matrix.__main__.resolve_client") as resolve:
+            self.assertEqual(main(["fetch", "--cache", "unused", "--source-client", "yue-mihomo=a",
+                                   "--source-client", "yue-mihomo=b"]), 2)
+            resolve.assert_not_called()
+
     def test_catalog_and_ref_guards_do_not_download(self) -> None:
         buffer = io.StringIO()
         with contextlib.redirect_stdout(buffer):
