@@ -3,13 +3,13 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import os
-import shutil
-import time
 import json
+import os
 import re
+import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 from ci_check_failures import node_ids
@@ -25,8 +25,11 @@ ROOT = Path(__file__).resolve().parents[1]
 def image_from_workflow() -> str:
     import yaml
 
-    job = yaml.safe_load((ROOT / '.github/workflows/build.yml').read_text())['jobs']['validate']
-    image = job['container']['image']
+    try:
+        job = yaml.safe_load((ROOT / '.github/workflows/build.yml').read_text())['jobs']['validate']
+        image = job['container']['image']
+    except (yaml.YAMLError, KeyError, TypeError) as error:
+        raise ValueError('workflow must declare one immutable validation toolchain image') from error
     digest = r"ghcr\.io/onesyue/yueops-ci-toolchain@sha256:[a-f0-9]{64}"
     if isinstance(image, str):
         if re.fullmatch(digest, image):
@@ -44,14 +47,16 @@ def execute_container(command: list[str], log: Path, receipt: Path) -> int:
     container = subprocess.check_output(command, text=True).strip()
     if not re.fullmatch(r'[a-f0-9]{64}', container):
         raise ValueError('Docker create returned no exact container identity')
-    receipt.write_text(json.dumps({'container_id': container, 'command': command}, indent=2) + '\n')
     try:
+        receipt.write_text(json.dumps({'container_id': container, 'command': command}, indent=2) + '\n')
         with log.open('w') as handle:
             try:
                 subprocess.run(['docker', 'start', container], check=True, stdout=handle,
                                stderr=subprocess.STDOUT, timeout=DOCKER_LIFECYCLE_TIMEOUT_SECONDS)
                 status = subprocess.check_output(['docker', 'wait', container], text=True,
                                                  stderr=handle, timeout=DOCKER_WAIT_TIMEOUT_SECONDS).strip()
+                if not re.fullmatch(r'[0-9]{1,3}', status) or int(status) > 255:
+                    raise ValueError('Docker wait returned an invalid exit code')
                 return int(status)
             except subprocess.SubprocessError as error:
                 handle.write(f'ci-check infrastructure failure: {error}\n')
@@ -65,15 +70,90 @@ def execute_container(command: list[str], log: Path, receipt: Path) -> int:
                        check=True, timeout=DOCKER_LIFECYCLE_TIMEOUT_SECONDS)
 
 
-def run(source: Path, board: Path, policy: Path, admission: Path, output: Path, base: str) -> int:
-    value = json.loads(admission.read_text())
+def read_receipt(path: Path) -> dict:
+    if path.is_symlink() or not path.is_file():
+        raise ValueError(f'{path.name} must be a regular file')
+    try:
+        value = json.loads(path.read_text())
+    except RecursionError as error:
+        raise ValueError('receipt nesting is too deep') from error
+    if isinstance(value, dict):
+        return value
+    raise ValueError(f'{path.name} must be a JSON object')
+
+
+def _matches(value: object, pattern: str) -> bool:
+    return isinstance(value, str) and re.fullmatch(pattern, value) is not None
+
+
+def admitted_roles(value: dict) -> list[str]:
+    """Keep the planner's role order and append the single controller-owned join."""
     if value.get('validation_only') is not True or value.get('mode') != 'sharded':
         raise ValueError('local replay requires the signed validation-only sharded plan')
-    roles = [row['ops_role'] for row in value['validation_matrix'] if row['validation'] == 'yueops']
-    if not roles or len(roles) != len(set(roles)) or 'native' not in roles:
-        raise ValueError('missing or duplicate admitted role')
-    if any(not re.fullmatch(r'[a-z0-9-]+', role) for role in roles):
+    matrix = value.get('validation_matrix')
+    if not isinstance(matrix, list) or any(
+            not isinstance(row, dict) or not isinstance(row.get('validation'), str) for row in matrix):
+        raise ValueError('invalid validation matrix')
+    roles = [row.get('ops_role') for row in matrix if row['validation'] == 'yueops']
+    if any(not _matches(role, r'[a-z0-9-]+') for role in roles):
         raise ValueError('invalid admitted role')
+    if 'native' not in roles or 'join' in roles or len(roles) != len(set(roles)):
+        raise ValueError('missing or duplicate admitted role')
+    return [*roles, 'join']
+
+
+def execution_status(output: Path) -> tuple[int, dict[str, int], bool]:
+    """Read the replay root once per receipt, including partial executions."""
+    expected = admitted_roles(read_receipt(output / 'admission.json'))
+    summary = read_receipt(output / 'local/execution.json')
+    codes = summary.get('exit_codes')
+    if (summary.get('roles') != expected or type(summary.get('complete')) is not bool
+            or not isinstance(codes, dict) or not codes.keys() <= set(expected)
+            or any(type(code) is not int or not 0 <= code <= 255 for code in codes.values())):
+        raise ValueError('invalid role execution receipt')
+    return len(expected), codes, summary['complete'] and len(codes) == len(expected)
+
+
+def diagnostic_summary(output: Path) -> dict:
+    """Summarize local receipts without exposing role names, paths or log contents."""
+    counts = {'expected': 0, 'recorded': 0, 'failed': 0}
+    hints = []
+    try:
+        expected, codes, complete = execution_status(output)
+    except (OSError, ValueError):
+        hints.append('Check admission.json and local/execution.json for missing or invalid role evidence.')
+    else:
+        counts.update(expected=expected, recorded=len(codes), failed=sum(code != 0 for code in codes.values()))
+        if not complete:
+            hints.append('Finish every admitted role and the final join.')
+        if counts['failed']:
+            hints.append('Inspect the failed role logs.')
+        failures = output / 'local/failures.txt'
+        try:
+            if failures.is_symlink() or not failures.is_file():
+                hints.append('Restore local/failures.txt from the replay.')
+            elif failures.stat().st_size:
+                hints.append('Review failing tests in local/failures.txt.')
+        except OSError:
+            hints.append('Check permissions on local/failures.txt.')
+    return {'check': 'local', 'ok': not hints, 'counts': counts, 'hints': sorted(hints)}
+
+
+def run(source: Path, board: Path, policy: Path, admission: Path, output: Path, base: str) -> int:
+    value = read_receipt(admission)
+    expected_roles = admitted_roles(value)
+    identity = value.get('identity')
+    if (not isinstance(identity, dict)
+            or not _matches(value.get('source_revision'), r'[0-9a-f]{40}')
+            or not _matches(value.get('board_revision'), r'[0-9a-f]{40}')
+            or not _matches(value.get('admission_sha256'), r'[0-9a-f]{64}')
+            or not _matches(identity.get('policy_revision'), r'[0-9a-f]{40}')
+            or not _matches(identity.get('run_id'), r'[1-9][0-9]*')
+            or not _matches(identity.get('run_attempt'), r'[1-9][0-9]*')):
+        raise ValueError('invalid admission identity')
+    minimum_free = int(os.environ.get('CI_CHECK_MIN_FREE_BYTES', '0'))
+    if minimum_free < 0:
+        raise ValueError('minimum free disk space must not be negative')
     image = image_from_workflow()
     available = subprocess.run(['docker', 'image', 'inspect', image], stdout=subprocess.DEVNULL,
                                stderr=subprocess.DEVNULL, check=False)
@@ -83,7 +163,6 @@ def run(source: Path, board: Path, policy: Path, admission: Path, output: Path, 
     evidence = output / 'evidence'
     evidence.mkdir()
     evidence.chmod(0o777)
-    identity = value['identity']
     common = {
         'CI_CHECK_SOURCE': str(source), 'CI_CHECK_BOARD': str(board), 'CI_CHECK_POLICY': str(policy),
         'CI_CHECK_ADMISSION': str(admission), 'CI_CHECK_SOURCE_SHA': value['source_revision'],
@@ -95,12 +174,8 @@ def run(source: Path, board: Path, policy: Path, admission: Path, output: Path, 
     }
     failed = False
     failures = []
-    expected_roles = [*roles, 'join']
     statuses = {}
     owner = hashlib.sha256(str(output.resolve()).encode()).hexdigest()
-    minimum_free = int(os.environ.get('CI_CHECK_MIN_FREE_BYTES', '0'))
-    if minimum_free < 0:
-        raise ValueError('minimum free disk space must not be negative')
     summary = output / 'execution.json'
     summary.write_text(json.dumps({'complete': False, 'roles': expected_roles, 'exit_codes': statuses}) + '\n')
     for role in expected_roles:
