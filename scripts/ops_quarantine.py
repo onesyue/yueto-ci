@@ -1,18 +1,17 @@
 """Pytest policy for exact source-owned quarantine cases and shared Ops validation."""
+import argparse
 import json
 import os
 import re
+import sys
 from datetime import date, datetime, timezone
 from pathlib import Path
-import sys
 
 _CI_LIB = str(Path(__file__).resolve().parent / "lib")
 if _CI_LIB not in sys.path:
     sys.path.insert(0, _CI_LIB)
-from ci_constants import GITHUB_HTTPS_ORIGIN
-
 import pytest
-
+from ci_constants import GITHUB_HTTPS_ORIGIN
 
 POLICY_FILE = Path(__file__).resolve().parents[1] / "ci" / "quarantine.yaml"
 _ENTRY_KEYS = ("id", "owner", "expires", "commit", "failed", "passed")
@@ -23,8 +22,8 @@ _RUN = re.compile("^" + re.escape(GITHUB_HTTPS_ORIGIN) + r"/onesyue/[^/\s]+/acti
 
 class _Document:
     def __init__(self):
-        self.schema = None
-        self.entries = None
+        self.schema: int | None = None
+        self.entries: list[dict[str, str]] | None = None
         self.current = None
         self.closed = False
 
@@ -97,13 +96,16 @@ def _validate_entry(entry):
 
 
 def _validate_nodeid(nodeid):
+    module, _, case = nodeid.partition("::")
     if (
-        not nodeid.startswith("tests/")
-        or "::" not in nodeid
+        not module.startswith("tests/")
+        or any(part in ("", ".", "..") for part in module.split("/"))
+        or "\\" in module
+        or not all(part.strip() for part in case.partition("[")[0].split("::"))
         or nodeid != nodeid.strip()
-        or any(character in nodeid for character in "\n\r")
+        or any(character in nodeid for character in "\n\r\t\x00")
     ):
-        raise ValueError(f"invalid quarantine id: {nodeid}")
+        raise ValueError("隔离测试标识无效")
 
 
 def _validate_owner(owner, nodeid):
@@ -135,16 +137,16 @@ def flake_reason(entry):
 
 
 def _entry_field(text, start, line_number, entry=None):
-    if ": " not in text:
+    if start:
+        entry = {}
+    if entry is None or ": " not in text:
         raise ValueError(f"invalid quarantine yaml line {line_number}")
     key, value = text.split(": ", 1)
-    index = 0 if start else len(entry)
+    index = len(entry)
     if index >= len(_ENTRY_KEYS):
         raise ValueError(f"invalid quarantine yaml line {line_number}")
     if key != _ENTRY_KEYS[index] or not value or value != value.strip():
         raise ValueError(f"invalid quarantine yaml line {line_number}")
-    if start:
-        entry = {}
     entry[key] = value
     return entry
 
@@ -175,7 +177,12 @@ def known_failures(source):
     if path.is_symlink() or not path.is_file():
         raise ValueError("invalid tests/quarantine.json")
     document = json.loads(path.read_bytes())
-    if type(document.get("schema")) is not int or document["schema"] != 1 or not isinstance(document.get("entries"), list):
+    if (
+        not isinstance(document, dict)
+        or type(document.get("schema")) is not int
+        or document["schema"] != 1
+        or not isinstance(document.get("entries"), list)
+    ):
         raise ValueError("invalid quarantine schema")
     cases = {}
     today = datetime.now(timezone.utc).date()
@@ -184,12 +191,22 @@ def known_failures(source):
                                                   for k in ("nodeid", "owner", "reason", "added", "expires")):
             raise ValueError("invalid quarantine entry")
         nodeid = entry["nodeid"]
+        _validate_nodeid(nodeid)
+        if not all(_DATE.fullmatch(entry[key]) for key in ("added", "expires")):
+            raise ValueError("隔离日期无效")
         added, expires = (date.fromisoformat(entry[k]) for k in ("added", "expires"))
         if not added <= today < expires:
             raise ValueError(f"inactive or expired quarantine entry: {nodeid}")
-        if not nodeid.startswith("tests/") or "::" not in nodeid or nodeid in cases:
+        if nodeid in cases:
             raise ValueError(f"invalid or duplicate quarantine nodeid: {nodeid}")
         cases[nodeid] = entry["reason"]
+    return cases
+
+
+def _active_cases(source, policy_path):
+    cases = policy_cases(policy_path or os.environ.get("YUETO_CI_QUARANTINE") or POLICY_FILE)
+    if source:
+        cases.update(known_failures(Path(source)))
     return cases
 
 
@@ -197,14 +214,18 @@ def pytest_configure(config):
     source = Path(os.environ["YUETO_OPS_TEST_SOURCE"])
     if config.rootpath.resolve() != source.resolve():
         return
-    policy_path = Path(os.environ["YUETO_CI_QUARANTINE"]) if os.environ.get("YUETO_CI_QUARANTINE") else POLICY_FILE
-    cases = policy_cases(policy_path)
-    cases.update(known_failures(source))
+    cases = _active_cases(source, None)
     selected = json.loads(os.environ.get("YUETO_SHARED_SELECTION") or "[]")
+    if type(selected) is not list:
+        raise ValueError("服务选择必须是列表")
     prefixes = {}
     if selected:
         manifest = json.loads((Path(__file__).resolve().parents[1] / "ops-service-scope.json").read_bytes())
-        prefixes = {row["service"]: tuple(manifest["tests"][row["service"]]) for row in selected}
+        for row in selected:
+            name = row.get("service") if isinstance(row, dict) else None
+            if not isinstance(name, str) or name not in manifest["tests"]:
+                raise ValueError("服务选择中包含未知服务")
+            prefixes[name] = tuple(manifest["tests"][name])
     config.pluginmanager.register(FailurePolicy(cases, prefixes))
 
 
@@ -230,3 +251,37 @@ class FailurePolicy:
             report.outcome = "skipped"
             report.wasxfail = reason
             report.longrepr = (str(item.path), item.location[1], reason)
+
+
+def _diagnostic_id(nodeid):
+    # Pytest parameter IDs may contain credentials. Never copy their values.
+    name, params, _ = nodeid.partition("[")
+    if not re.fullmatch(r"tests/[\w./-]+(?:::[\w.-]+)+", name):
+        return "已隐藏"
+    return name + ("[…]" if params else "")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="查看生效的隔离测试", exit_on_error=False)
+    parser.add_argument("--json", action="store_true", help="输出结构化诊断信息")
+    parser.add_argument("--source", default=os.environ.get("YUETO_OPS_TEST_SOURCE"), help="测试源码目录")
+    parser.add_argument("--policy", help="隔离策略文件")
+    try:
+        args = parser.parse_args(argv)
+    except argparse.ArgumentError:
+        print(json.dumps({"error": "命令参数无效"}, ensure_ascii=False), file=sys.stderr)
+        return 2
+    if not args.json:
+        return 0
+    try:
+        cases = _active_cases(args.source, args.policy)
+    except (ValueError, OSError):
+        print(json.dumps({"error": "无法读取隔离项，请检查文件格式和有效期"}, ensure_ascii=False), file=sys.stderr)
+        return 1
+    entries = sorted(_diagnostic_id(nodeid) for nodeid in cases)
+    print(json.dumps({"quarantined_entries": entries}, ensure_ascii=False, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
