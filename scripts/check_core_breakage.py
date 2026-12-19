@@ -19,11 +19,13 @@ not clone yueboard, yuelink, or yue-node.
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import sys
+from collections import Counter
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 import yaml
@@ -288,16 +290,31 @@ def scan_root(root: Path) -> tuple[list[Finding], int]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = list(sys.argv[1:] if argv is None else argv)
-    if len(args) > 1:
-        print("usage: check_core_breakage.py [ROOT]", file=sys.stderr)
-        return 2
-    root = Path(args[0]) if args else ROOT
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("root", nargs="?", type=Path, default=ROOT)
+    parser.add_argument("--json", action="store_true", help="emit an offline summary by removal catalog")
+    args = parser.parse_args(argv)
+    errors = []
     try:
-        findings, documents = scan_root(root)
+        findings, documents = scan_root(args.root)
     except ScanError as error:
-        print(str(error), file=sys.stderr)
-        return 1
+        if not args.json:
+            print(str(error), file=sys.stderr)
+            return 1
+        # Parse exceptions can contain source text. Only report the affected path.
+        errors.append(f"cannot scan {error.path.relative_to(args.root).as_posix()}")
+        findings, documents = [], None
+    if args.json:
+        code = int(bool(errors or findings))
+        buckets = Counter(item.catalog for item in findings)
+        if errors:
+            buckets["input_error"] += 1
+        print(json.dumps({
+            "tool": "check_core_breakage", "documents": documents, "keys": len(UNAMBIGUOUS),
+            "buckets": buckets, "errors": errors, "exit_code": code,
+            "findings": [asdict(item) for item in sorted(findings, key=lambda f: (f.path, f.pointer))],
+        }, sort_keys=True))
+        return code
     if findings:
         for item in findings:
             print(item.format(), file=sys.stderr)

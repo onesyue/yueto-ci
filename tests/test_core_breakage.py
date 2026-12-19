@@ -27,6 +27,47 @@ def _load(path: Path, name: str):
 
 
 class CoreBreakageTest(unittest.TestCase):
+    def summary(self, root, code):
+        result = subprocess.run([sys.executable, str(SCRIPT), "--json", str(root)],
+                                capture_output=True, text=True, timeout=10, check=False)
+        self.assertEqual((result.returncode, result.stderr), (code, ""))
+        self.assertNotIn("private", result.stdout)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["tool"], "check_core_breakage")
+        self.assertEqual(report["exit_code"], code)
+        return report
+
+    def test_summary_counts_documents_and_preserves_unicode_pointers(self):
+        checker = _load(SCRIPT, "check_core_breakage")
+        key = checker.XRAY_26_REMOVED_KEYS[0]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "多文档.yml").write_text("---\n{}\n---\n[]\n", encoding="utf-8")
+            good = self.summary(root, 0)
+            self.assertEqual(good["documents"], 2)
+            self.assertEqual(good["buckets"], {})
+            self.assertEqual(good["findings"], [])
+            data = {"节点~/🚀": [{key: "private"}]}
+            (root / "配置.json").write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8-sig")
+            bad = self.summary(root, 1)
+            self.assertEqual(bad["documents"], 3)
+            self.assertEqual(bad["buckets"], {checker.CATALOG_XRAY: 1})
+            self.assertEqual(bad["findings"], [{
+                "path": "配置.json", "pointer": f"/节点~0~1🚀/0/{key}", "key": key, "catalog": checker.CATALOG_XRAY,
+            }])
+
+    def test_summary_does_not_treat_incomplete_scans_as_clean(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.assertEqual(self.summary(root / "missing", 1)["buckets"], {"input_error": 1})
+            for content in (b"key: [private", b"\xff"):
+                with self.subTest(content=content):
+                    (root / "broken.yml").write_bytes(content)
+                    report = self.summary(root, 1)
+                    self.assertIsNone(report["documents"])
+                    self.assertEqual(report["errors"], ["cannot scan broken.yml"])
+                    self.assertEqual(report["buckets"], {"input_error": 1})
+
     def test_unreadable_and_recursive_documents_fail_cleanly(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "配置.yml"

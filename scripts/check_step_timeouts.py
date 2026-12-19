@@ -2,8 +2,10 @@
 """Report unbounded test and build steps, including the CI validation executors."""
 
 import argparse
+import json
 import re
 import sys
+from collections import Counter
 from pathlib import Path
 
 import yaml
@@ -61,13 +63,14 @@ def runs_tests_or_builds(step):
             or TEST_OR_BUILD.search(commands) or EXECUTOR.search(commands))
 
 
-def timeout_errors(workflow):
+def inspect_timeouts(workflow, *, summary=False):
     if not isinstance(workflow, dict) or not isinstance(workflow.get("jobs"), dict) or not workflow["jobs"]:
         raise WorkflowError("expected a nonempty jobs mapping")
     env = workflow.get("env", {})
     if not isinstance(env, dict):
         raise WorkflowError("expected an env mapping")
     errors = []
+    buckets = Counter()
     checked = 0
     for job_name, job in workflow["jobs"].items():
         if not isinstance(job, dict):
@@ -86,32 +89,47 @@ def timeout_errors(workflow):
             if not runs_tests_or_builds(step):
                 continue
             checked += 1
-            label = f"{job_name} / {step.get('name') or step.get('id') or step.get('run') or step['uses']}"
+            # Do not copy arbitrary shell commands into saved diagnostics.
+            name = f"step {index}" if summary else step.get("name") or step.get("id") or command
+            label = f"{job_name} / {name}"
             match = TIMEOUT.fullmatch(str(step.get("timeout-minutes", "")))
             if not match:
+                buckets["timeout_reference"] += 1
                 errors.append(f"{label}: timeout-minutes must reference a named step timeout")
                 continue
             variable = match[1]
             value = env.get(variable)
             if not re.fullmatch(r"[1-9][0-9]*", str(value)):
+                buckets["timeout_value"] += 1
                 errors.append(f"{label}: workflow env {variable} must be positive whole minutes")
     if not checked:
+        buckets["no_steps"] += 1
         errors.append("no test or build steps found")
-    return errors
+    return errors, checked, buckets
 
 
-def main():
+def timeout_errors(workflow):
+    return inspect_timeouts(workflow)[0]
+
+
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("workflow", nargs="?", type=Path, default=BUILD_WORKFLOW)
-    args = parser.parse_args()
+    parser.add_argument("--json", action="store_true", help="emit an offline summary by timeout failure category")
+    args = parser.parse_args(argv)
     try:
-        errors = timeout_errors(load_workflow(args.workflow))
+        errors, checked, buckets = inspect_timeouts(load_workflow(args.workflow), summary=args.json)
+        code = int(bool(errors))
     except WorkflowError as error:
-        print(f"invalid workflow: {error}", file=sys.stderr)
-        return 2
-    for error in errors:
-        print(error, file=sys.stderr)
-    return int(bool(errors))
+        errors = [f"invalid workflow: {error}"]
+        checked, buckets, code = 0, {"input_error": 1}, 2
+    if args.json:
+        print(json.dumps({"tool": "check_step_timeouts", "checked": checked, "buckets": buckets,
+                          "errors": errors, "exit_code": code}, sort_keys=True))
+    else:
+        for error in errors:
+            print(error, file=sys.stderr)
+    return code
 
 
 if __name__ == "__main__":

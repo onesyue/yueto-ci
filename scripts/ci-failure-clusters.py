@@ -3,6 +3,12 @@
 
 Read-only. The gh CLI supplies job logs. This tool does not rerun workflows,
 download unrelated artifacts, or print log bodies.
+
+Offline usage (no gh):
+  ci-failure-clusters.py --json --log run1.log --log run2.log > current.json
+  ci-failure-clusters.py --trend previous.json current.json [--json]
+The two snapshots can also come from the same check_step_timeouts.py or
+check_core_breakage.py --json command.
 """
 
 from __future__ import annotations
@@ -220,13 +226,94 @@ def render(rows: list[dict], stats: dict, success: set[str]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def log_summary(paths: list[Path | None]) -> dict:
+    """Each file represents one run. Count repeated node ids only once per run."""
+    counts = Counter()
+    empty = 0
+    for path in paths:
+        if path is None:
+            text = sys.stdin.buffer.read().decode("utf-8-sig", errors="replace")
+        else:
+            text = path.read_text(encoding="utf-8-sig", errors="replace")
+        ids = ci_check_failures.node_ids(strip_ansi(text))
+        counts.update(ids)
+        if not ids:
+            empty += 1
+    return {"tool": "ci-failure-clusters", "runs": len(paths), "runs_without_node_ids": empty,
+            "buckets": counts, "exit_code": 0}
+
+
+class SummaryError(ValueError):
+    """A failure summary cannot be compared."""
+
+
+def read_summary(path: Path) -> dict:
+    report = json.loads(path.read_text(encoding="utf-8-sig"))
+    if not isinstance(report, dict) or report.get("tool") not in (
+        "check_step_timeouts", "check_core_breakage", "ci-failure-clusters"
+    ):
+        raise SummaryError("unknown summary tool")
+    counts = report.get("buckets")
+    if report.get("exit_code") == 2 or not isinstance(counts, dict) or "input_error" in counts or any(
+        not key or type(value) is not int or value < 0
+        for key, value in counts.items()
+    ):
+        raise SummaryError("invalid or incomplete counts")
+    return report
+
+
+def trend(before: dict, after: dict) -> list[dict]:
+    """Include new and cleared failures, in a stable order independent of JSON key order."""
+    if before["tool"] != after["tool"]:
+        raise SummaryError("cannot compare different tools")
+    previous, current = before["buckets"], after["buckets"]
+    rows = []
+    for key in sorted(previous.keys() | current.keys()):
+        old, new = previous.get(key, 0), current.get(key, 0)
+        rows.append({"id": key, "before": old, "after": new, "delta": new - old})
+    return rows
+
+
+def render_trend(rows: list[dict]) -> str:
+    lines = ["before\tafter\tdelta\tcluster"]
+    for row in rows:
+        # Keep a single table row even when a parameter contains control characters.
+        label = row["id"] if row["id"].isprintable() else json.dumps(row["id"])
+        lines.append(f"{row['before']}\t{row['after']}\t{row['delta']:+d}\t{label}")
+    return "\n".join(lines) + "\n"
+
+
 def main(argv: list[str] | None = None, gh=gh_exec) -> int:
-    parser = argparse.ArgumentParser(description="Count failing pytest ids from recent failed image builds")
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--repo", default="onesyue/yueto-ci")
     parser.add_argument("--workflow", default=WORKFLOW)
     parser.add_argument("--limit", type=int, default=20)
     parser.add_argument("--success-limit", type=int, default=40)
+    parser.add_argument("--json", action="store_true", help="emit offline JSON (read a pytest log on stdin by default)")
+    offline = parser.add_mutually_exclusive_group()
+    offline.add_argument("--log", action="append", type=Path, help="summarize a local pytest log as JSON, one per run")
+    offline.add_argument("--trend", nargs=2, metavar=("BEFORE", "AFTER"), type=Path,
+                         help="compare two local JSON summaries from the same tool")
     args = parser.parse_args(argv)
+    if args.trend or args.log or args.json:
+        try:
+            if args.trend:
+                before, after = map(read_summary, args.trend)
+                rows = trend(before, after)
+                if not args.json:
+                    print(render_trend(rows), end="")
+                    return 0
+                report = {"tool": before["tool"], "trend": rows, "exit_code": 0}
+            else:
+                report = log_summary(args.log or [None])
+        except (OSError, ValueError, RecursionError) as error:
+            message = str(error) if isinstance(error, SummaryError) else "cannot read log or JSON summary"
+            if not (args.json or args.log):
+                print(message, file=sys.stderr)
+                return 2
+            report = {"tool": "ci-failure-clusters", "errors": [message], "exit_code": 2}
+        print(json.dumps(report, sort_keys=True))
+        return report["exit_code"]
     if args.limit < 1 or args.limit > 50:
         print("limit must be 1..50", file=sys.stderr)
         return 2

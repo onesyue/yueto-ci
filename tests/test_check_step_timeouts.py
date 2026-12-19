@@ -1,4 +1,5 @@
 """Exercise the test/build timeout guard with actual Board and Docker steps."""
+import json
 import subprocess
 import sys
 import tempfile
@@ -72,6 +73,39 @@ jobs:
 """.encode())
         self.assertEqual(result.returncode, 2)
         self.assertIn("on: expected a nonempty steps list", result.stderr)
+
+    def test_summary_counts_steps_without_copying_commands(self):
+        steps = [{"run": "echo hello"}, {"run": "pytest", "timeout-minutes": REFERENCE}]
+        workflow = {"env": {"BOARD_TEST_STEP_TIMEOUT_MINUTES": 2}, "jobs": {"构建🚀": {"steps": steps}}}
+        good = self.run_workflow(yaml.safe_dump(workflow, allow_unicode=True).encode(), "--json")
+        self.assertEqual((good.returncode, good.stderr), (0, ""))
+        self.assertEqual(json.loads(good.stdout), {
+            "tool": "check_step_timeouts", "checked": 1, "buckets": {}, "errors": [], "exit_code": 0,
+        })
+        steps.append({"run": "pytest --token=private"})
+        workflow["env"]["BOARD_TEST_STEP_TIMEOUT_MINUTES"] = 0
+        bad = self.run_workflow(yaml.safe_dump(workflow, allow_unicode=True).encode(), "--json")
+        self.assertEqual((bad.returncode, bad.stderr), (1, ""))
+        report = json.loads(bad.stdout)
+        self.assertEqual(report["exit_code"], 1)
+        self.assertEqual(report["checked"], 2)
+        self.assertEqual(report["buckets"], {"timeout_reference": 1, "timeout_value": 1})
+        self.assertIn("构建🚀 / step 3", report["errors"][1])
+        self.assertNotIn("private", bad.stdout)
+
+    def test_summary_distinguishes_no_executors_from_broken_input(self):
+        for content, code, category in ((b"jobs: {x: {steps: [{run: echo}]}}", 1, "no_steps"),
+                                        (b"jobs: {x: {}}", 2, "input_error"),
+                                        (b"jobs: [private", 2, "input_error"),
+                                        (b"\xff", 2, "input_error")):
+            with self.subTest(content=content):
+                result = self.run_workflow(content, "--json")
+                self.assertEqual((result.returncode, result.stderr), (code, ""))
+                report = json.loads(result.stdout)
+                self.assertEqual(report["exit_code"], code)
+                self.assertEqual(report["checked"], 0)
+                self.assertEqual(report["buckets"], {category: 1})
+                self.assertNotIn("private", result.stdout)
 
     def test_removed_board_budget_names_the_step(self):
         race = next(deepcopy(step) for step in self.workflow["jobs"]["validate"]["steps"]
