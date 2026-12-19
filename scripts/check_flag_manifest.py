@@ -1,15 +1,21 @@
 #!/usr/bin/env python3
 """Check reviewed CI defaults against workflow env, repository vars and shell defaults."""
 
+import argparse
 import json
 import re
 import sys
+from collections import Counter
 from pathlib import Path
+
+if __package__:
+    from .check_step_timeouts import load_workflow
+else:
+    from check_step_timeouts import load_workflow
 
 ROOT = Path(__file__).resolve().parents[1]
 SWITCH_NAME = re.compile(r"ENABLE|DISABLE|REQUIRE|SKIP|FORCE|_MODE", re.I)
 SWITCH_VALUES = {"0", "1", "true", "false", "yes", "no", "on", "off"}
-FIELD = re.compile(r"""^( *)(- )?(?:([\w.-]+)|'([\w.-]+)'|"([\w.-]+)"):(?:\s+(.*)|$)""")
 SHELL_DEFAULT = re.compile(r"\$\{([A-Za-z_]\w*):-(.*?)\}")
 EXPRESSION = re.compile(r"\$\{\{(.*?)\}\}", re.S)
 # Skip expression string literals, including Actions' doubled single quotes.
@@ -17,55 +23,29 @@ VAR_TOKEN = re.compile(
     r"'(?:[^']|'')*'|(?<![\w.])vars\s*(?:\.\s*(\w+)|\[\s*'([\w]+)'\s*\]|(?=\[))", re.I
 )
 FALLBACK = re.compile(r"\s*\)*\s*\|\|\s*")
-LITERAL = re.compile(r"'((?:[^']|'')*)'|(-?\d+|true|false)\b", re.I)
-
-
-def scalar(text):
-    """Unquote a workflow scalar and discard a trailing YAML comment."""
-    match = re.fullmatch(r"""('[^']*(?:''[^']*)*'|"(?:[^"\\]|\\.)*")(?:\s+#.*)?""", text)
-    if match:
-        quoted = match[1]
-        return quoted[1:-1].replace("''", "'") if quoted[0] == "'" else quoted[1:-1]
-    return re.split(r"\s+#", text, maxsplit=1)[0].strip()
+LITERAL = re.compile(r"'((?:[^']|'')*)'|(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false)(?![\w.])", re.I)
 
 
 def workflow_fields(text):
-    """Read the block mappings used in Actions, keeping shell blocks out of YAML keys."""
-    lines = text.splitlines()
-    parents = []
-    index = 0
-    while index < len(lines):
-        line = lines[index]
-        match = FIELD.match(line)
-        index += 1
-        if not match:
-            if line.lstrip().startswith("- "):
-                yield (), scalar(line.lstrip()[2:])
-            continue
-        spaces, item, plain, single, double, value = match.groups()
-        indent = len(spaces) + len(item or "")
-        while parents and parents[-1][0] >= indent:
-            parents.pop()
-        key = plain or single or double
-        path = tuple(name for _, name in parents) + (key,)
-        value = (value or "").strip()
-        if not value or value.startswith("#"):
-            parents.append((indent, key))
-            yield path, ""
-            continue
-        start = index
-        while index < len(lines):
-            line = lines[index]
-            if line.strip() and len(line) - len(line.lstrip()) <= indent:
-                break
-            index += 1
-        if re.fullmatch(r"[|>][-+]?\d*(?:\s+#.*)?", value):
-            value = "\n".join(lines[start:index]).strip()
+    """Inspect block and flow mappings alike, never parsing shell text as YAML."""
+    def visit(value, keys):
+        key = keys[-1] if keys else ""
+        if key == "env" and not isinstance(value, dict):
+            raise ValueError("环境变量必须是映射")
+        if keys[-2:-1] == ("env",) and not isinstance(value, str):
+            raise ValueError("环境变量必须是标量")
+        if keys == ("run",) and not isinstance(value, str):
+            raise ValueError("步骤命令必须是标量")
+        if isinstance(value, dict):
+            for name, item in value.items():
+                yield from visit(item, keys + (name,))
+        elif isinstance(value, list):
+            for item in value:
+                yield from visit(item, ())
         else:
-            continuation = [line.strip() for line in lines[start:index]
-                            if line.strip() and not line.lstrip().startswith("#")]
-            value = scalar(" ".join([value, *continuation]))
-        yield path, value
+            yield keys, value
+
+    yield from visit(load_workflow(text), ())
 
 
 def variable_defaults(expression):
@@ -91,40 +71,74 @@ def shell_defaults(text):
             yield from SHELL_DEFAULT.findall(re.split(r"\s+#", line, maxsplit=1)[0])
 
 
-def check(root):
-    rows = json.loads((root / "policy/flags.json").read_text())["flags"]
+def unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("清单含重复字段")
+        result[key] = value
+    return result
+
+
+def invalid_constant(_):
+    raise ValueError("清单含无效的 JSON 数值")
+
+
+def reviewed_defaults(root):
+    manifest = json.loads((root / "policy/flags.json").read_text(encoding="utf-8"),
+                          object_pairs_hook=unique_object, parse_constant=invalid_constant)
+    if not isinstance(manifest, dict) or not isinstance(manifest.get("flags"), list):
+        raise ValueError("清单缺少开关列表")
+    rows = manifest["flags"]
     expected = {}
     inputs = {}
     names = set()
     for row in rows:
-        name, default = row["name"], row["default"]
-        if row["kind"] not in {"switch", "value"} or not isinstance(default, str):
-            raise ValueError(f"invalid row for {name}")
+        if not isinstance(row, dict):
+            raise ValueError("清单行必须是对象")
+        name, default = row.get("name"), row.get("default")
+        if (not isinstance(name, str) or not name.strip() or not isinstance(default, str)
+                or row.get("kind") not in ("switch", "value")):
+            raise ValueError("清单行无效")
+        if "input" in row and (not isinstance(row["input"], str) or not row["input"].strip()):
+            raise ValueError("清单输入名称无效")
         if not (row.get("workflows") or row.get("scripts")):
             raise ValueError(f"{name} has no source")
         names.add(name)
         for folder, sources in [(".github/workflows", row.get("workflows", [])),
                                 ("scripts", row.get("scripts", []))]:
+            if not isinstance(sources, list):
+                raise ValueError("清单来源必须是列表")
             for source in sources:
+                if not isinstance(source, str) or not source or Path(source).name != source:
+                    raise ValueError("清单来源必须是文件名")
                 path = Path(folder, source)
                 if (path, name) in expected:
                     raise ValueError(f"duplicate row for {path} {name}")
                 expected[path, name] = default
                 if "input" in row:
                     inputs[path, name] = row["input"]
-                    expected[path, "inputs." + row["input"]] = default
+                    binding = path, "inputs." + row["input"]
+                    if binding in expected:
+                        raise ValueError("重复的工作流输入")
+                    expected[binding] = default
     if not expected:
         raise ValueError("empty flag manifest")
 
+    return expected, inputs, names
+
+
+def inspect_manifest(root):
+    expected, inputs, names = reviewed_defaults(root)
     seen = set()
-    errors = set()
+    errors = {}
 
     def observe(path, name, value):
         key = path, name
         if key not in expected:
-            errors.add(f"{path}: {name} has no manifest row")
+            errors[f"{path}: {name} has no manifest row"] = "unreviewed"
         elif expected[key] != value:
-            errors.add(f"{path}: {name} differs from its reviewed default")
+            errors[f"{path}: {name} differs from its reviewed default"] = "default_drift"
         seen.add(key)
 
     def check_shell(path, body, *, script):
@@ -135,15 +149,13 @@ def check(root):
                 if script:
                     observe(path, name, value)
                 elif (path, name) not in expected or expected[path, name] != value:
-                    errors.add(f"{path}: {name} shell default differs from manifest")
+                    errors[f"{path}: {name} shell default differs from manifest"] = "shell_drift"
 
     workflows = root / ".github/workflows"
     for file in sorted([*workflows.glob("*.yml"), *workflows.glob("*.yaml")]):
         path = file.relative_to(root)
-        for keys, value in workflow_fields(file.read_text()):
-            key = keys[-1] if keys else None
-            if key == "env" and value:
-                raise ValueError(f"{path}: expected an env block mapping")
+        for keys, value in workflow_fields(file.read_text(encoding="utf-8")):
+            key = keys[-1] if keys else ""
             if keys[-2:-1] == ("env",):
                 if (path, key) in inputs:
                     input_name = inputs[path, key]
@@ -155,7 +167,7 @@ def check(root):
                 elif key in names or ("${{" not in value and
                                       (value.lower() in SWITCH_VALUES or SWITCH_NAME.search(key))):
                     observe(path, key, value)
-            if keys[-5:-2] == ("on", "workflow_dispatch", "inputs") and key == "default":
+            if len(keys) >= 5 and keys[-5:-2] == ("on", "workflow_dispatch", "inputs") and key == "default":
                 input_key = "inputs." + keys[-2]
                 if (path, input_key) in expected:
                     observe(path, input_key, value)
@@ -169,18 +181,34 @@ def check(root):
                 check_shell(path, value, script=False)
 
     for file in sorted((root / "scripts").glob("*.sh")):
-        check_shell(file.relative_to(root), file.read_text(), script=True)
+        check_shell(file.relative_to(root), file.read_text(encoding="utf-8"), script=True)
 
     for path, name in expected.keys() - seen:
-        errors.add(f"{path}: missing reviewed source for {name}")
-    return sorted(errors)
+        errors[f"{path}: missing reviewed source for {name}"] = "missing_source"
+    return sorted(errors), len(seen), Counter(errors.values())
+
+
+def check(root):
+    return inspect_manifest(root)[0]
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--summary-json", action="store_true", help="离线输出开关清单的分类统计")
+    parser.add_argument("root", type=Path, nargs="?", help="合成样例的根目录")
+    args = parser.parse_args()
+    if args.root and not args.summary_json:
+        parser.error("指定样例目录需要 --summary-json")
     try:
-        errors = check(ROOT)
-    except (OSError, ValueError, KeyError, TypeError) as exc:
-        errors = [str(exc)]
+        errors, checked, buckets = inspect_manifest(args.root or ROOT)
+        code = int(bool(errors))
+    except (OSError, ValueError, RecursionError):
+        errors = ["无法读取清单或来源文件，或文件格式无效"]
+        checked, buckets, code = 0, {"input_error": 1}, 2
+    if args.summary_json:
+        print(json.dumps({"tool": "check_flag_manifest", "checked": checked,
+                          "buckets": buckets, "exit_code": code}, sort_keys=True))
+        return code
     for error in errors:
         print(error, file=sys.stderr)
     if errors:

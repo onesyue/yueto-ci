@@ -6,16 +6,16 @@ fails. An empty scan fails. The sealed baseline is not rewritten and is
 not part of the live scan.
 """
 from __future__ import annotations
-import sys
 
 import importlib.util
 import json
 import re
 import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
-
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -128,6 +128,58 @@ class BrandLiterals(unittest.TestCase):
                          self.brand._domain(self.brand.PANEL_MIRROR_PRIMARY_HOST))
         self.assertEqual(self.brand._domain(self.brand.RETIRED_MINI_ALTERNATE_HOST),
                          self.brand._domain(self.brand.PANEL_MIRROR_ALTERNATE_HOST))
+
+    def test_rejects_non_host_url_components_and_invalid_labels(self):
+        self.assertEqual(self.brand._host("https://edge-1.example.invalid"), "edge-1.example.invalid")
+        for host in ("edge.invalid?x", "edge.invalid#x", "edge.invalid:443", "edge..invalid",
+                     "bad label.invalid", "-edge.invalid", "edge-.invalid", "a" * 64 + ".invalid"):
+            with self.subTest(host=host), self.assertRaises(ValueError):
+                self.brand._host("https://" + host)
+
+    def assert_summary(self, root, code, checked, buckets):
+        result = subprocess.run([sys.executable, str(ROOT / CONST_HOME), "--summary-json", str(root)],
+                                capture_output=True, text=True, timeout=10, check=False)
+        self.assertEqual(result.returncode, code)
+        self.assertEqual(result.stderr, "")
+        self.assertEqual(json.loads(result.stdout), {
+            "tool": "brand_literals", "checked": checked, "exit_code": code, "buckets": buckets,
+        })
+
+    def test_summary_reads_fixture_without_executing_and_counts_each_file_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / CONST_HOME
+            home.parent.mkdir()
+            text = """\
+PANEL_HOST = 'app.example.invalid'
+PANEL_URL = 'https://app.example.invalid'
+WIDGET_HOST = 'bot.example.invalid'
+WIDGET_URL = 'https://bot.example.invalid'
+PANEL_MIRROR_PRIMARY_HOST = 'app.first.invalid'
+PANEL_MIRROR_PRIMARY_URL = 'https://app.first.invalid'
+PANEL_MIRROR_ALTERNATE_HOST = 'app.second.invalid'
+PANEL_MIRROR_ALTERNATE_URL = 'https://app.second.invalid'
+RETIRED_MINI_PRIMARY_HOST = 'mini.first.invalid'
+RETIRED_MINI_ALTERNATE_HOST = 'mini.second.invalid'
+TELEGRAM_BOT = 'fixture_bot'
+raise RuntimeError('must never execute')
+"""
+            home.write_text(text)
+            self.assert_summary(root, 1, 0, {"no_files": 1})
+            probe = home.parent / "probe.txt"
+            probe.write_text("unrelated")
+            self.assert_summary(root, 0, 1, {})
+            home.write_text(text.replace("https://app.example.invalid", "https://other.example.invalid"))
+            self.assert_summary(root, 1, 1, {"inconsistent_literal": 1})
+            home.write_text(text.replace("TELEGRAM_BOT =", "RENAMED ="))
+            probe.write_text("https://app.example.invalid bot.example.invalid")
+            self.assert_summary(root, 1, 1, {"missing_literal": 1, "literal_leak": 1})
+            for malformed in (text + "PANEL_URL = 'duplicate'", "broken = (", text + r"EXTRA = '\q'"):
+                home.write_text(malformed)
+                self.assert_summary(root, 2, 0, {"input_error": 1})
+            home.write_text(text)
+            probe.write_bytes(b"\xff")
+            self.assert_summary(root, 2, 0, {"input_error": 1})
 
     def test_pytest_shards_composes_sealed_ids_from_the_constants(self):
         brand = self.brand

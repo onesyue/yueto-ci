@@ -1,9 +1,14 @@
 import json
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from scripts.check_flag_manifest import check
+
+CHECKER = Path(__file__).resolve().parents[1] / "scripts/check_flag_manifest.py"
 
 
 class FlagManifestTest(unittest.TestCase):
@@ -111,6 +116,49 @@ jobs:
                 self.mutate(self.workflow, before, after)
                 self.assertTrue(check(self.root))
                 self.mutate(self.workflow, after, before)
+
+    def assert_summary(self, code, checked, buckets):
+        result = subprocess.run([sys.executable, str(CHECKER), "--summary-json", str(self.root)],
+                                capture_output=True, text=True, timeout=10, check=False)
+        self.assertEqual(result.returncode, code)
+        self.assertEqual(result.stderr, "")
+        self.assertEqual(json.loads(result.stdout), {
+            "tool": "check_flag_manifest", "checked": checked, "exit_code": code, "buckets": buckets,
+        })
+
+    def test_summary_counts_distinct_sources_and_flow_mapping_switches(self):
+        self.assert_summary(0, 7, {})
+        (self.workflows / "extra.yml").write_text("jobs: {probe: {env: {FIXTURE_PRIVATE: YES}}}\n")
+        self.mutate(self.workflow, "'16'", "16.5")
+        self.script.unlink()
+        self.assert_summary(1, 7, {"unreviewed": 1, "default_drift": 1, "missing_source": 1})
+
+    def test_yaml_scalars_are_decoded_without_boolean_coercion(self):
+        (self.workflows / "probe.yml").write_text('env: {CGO_ENABLED: "\\x30"}\n')
+        self.assertEqual(check(self.root), [])
+        for text in ("jobs: [", "env: {CGO_ENABLED: 1, CGO_ENABLED: 0}", "env: [SKIP_NEW]"):
+            with self.subTest(text=text):
+                (self.workflows / "probe.yml").write_text(text)
+                self.assert_summary(2, 0, {"input_error": 1})
+
+    def test_run_job_and_defaults_are_not_step_commands(self):
+        (self.workflows / "extra.yml").write_text(
+            "defaults: {run: {shell: bash}}\njobs: {run: {steps: [{run: echo}]}}\n")
+        self.assertEqual(check(self.root), [])
+
+    def test_rejects_ambiguous_manifest_fields_and_non_list_sources(self):
+        path = self.root / "policy/flags.json"
+        original = path.read_text()
+        for malformed in (
+            original.replace('"default": "1"', '"default": "bad", "default": "1"'),
+            original.replace('["build.yml"]', '{"build.yml": false}'),
+            original.replace('"kind": "switch"', '"kind": []'),
+            original.replace('"input": "validation_only"', '"input": null'),
+            '{"flags": [null]}', '{"flags": [', '{"flags": [], "extra": NaN}',
+        ):
+            with self.subTest(malformed=malformed):
+                path.write_text(malformed)
+                self.assert_summary(2, 0, {"input_error": 1})
 
 
 if __name__ == "__main__":
