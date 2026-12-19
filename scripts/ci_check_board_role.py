@@ -18,6 +18,36 @@ from ci_constants import DOCKER_LIFECYCLE_TIMEOUT_SECONDS, POSTGRES_HEALTH_ATTEM
 
 # Must match scripts/board-validation-output.py FRONTEND_LAYOUT.
 FRONTEND_LAYOUT = 'workspace'
+BOARD_ROLES = ('quality', 'race', 'postgres', 'migration', 'frontends', 'components', 'e2e')
+
+
+def board_record(text: str) -> dict:
+    def unique_fields(pairs):
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise ValueError('看板记录包含重复字段')
+        return fields
+
+    record = json.loads(text, object_pairs_hook=unique_fields)
+    if not isinstance(record, dict) or not record:
+        raise ValueError('看板记录必须是非空对象')
+    return record
+
+
+def read_contract(job: Path) -> dict:
+    contract = board_record((job / 'contract.json').read_text(encoding='utf-8'))
+    environments = contract.get('environments')
+    if (not isinstance(environments, dict)
+            or not all(environments.get(key) for key in ('postgres', 'migration', 'clean', 'e2e'))
+            or any(not isinstance(values, dict) or not all(isinstance(v, str) for v in values.values())
+                   for values in environments.values())
+            or not isinstance(contract.get('postgres_health'), list)
+            or len(contract['postgres_health']) != 8
+            or not all(isinstance(x, str) for x in contract['postgres_health'])
+            or not all(isinstance(contract.get(k), str) and contract[k]
+                       for k in ('postgres_image', 'go', 'node', 'buf', 'buf_sha256', 'promoted_board_ref'))):
+        raise ValueError('看板执行配置无效')
+    return contract
 
 
 def capture(command: list[str], env: dict) -> str:
@@ -42,12 +72,12 @@ def run(report: dict) -> int:
     policy = source / '.ci-policy'
     temp = Path(os.environ['RUNNER_TEMP'])
     role = os.environ['BOARD_ROLE']
-    if role not in ('quality', 'race', 'postgres', 'migration', 'frontends', 'components', 'e2e'):
+    if role not in BOARD_ROLES:
         raise ValueError('unsupported Board role')
     for key in ('GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN'):
         if os.environ.get(key):
             raise ValueError('source credential is not allowed: ' + key)
-    contract = json.loads((job / 'contract.json').read_text())
+    contract = read_contract(job)
     env = {key: os.environ[key] for key in ('PATH', 'HOME', 'LANG', 'LC_ALL', 'YUE_CI_PYTHON',
            'GITHUB_WORKSPACE', 'RUNNER_TEMP', 'TMPDIR', 'GITHUB_PATH') if key in os.environ}
     env |= {'TZ': 'UTC', 'CI': 'true', 'GOTOOLCHAIN': 'local', 'PROMOTE': 'false',
@@ -141,10 +171,10 @@ def run(report: dict) -> int:
     except subprocess.CalledProcessError as error:
         status = error.returncode if error.returncode > 0 else 128 - error.returncode
         print('ci-check: Board phase failed', file=sys.stderr)
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError):
         validation_started = False
         status = 2
-        print(f'ci-check: Board infrastructure failure: {error}', file=sys.stderr)
+        print('ci-check: 看板验证环境或阶段输出无效', file=sys.stderr)
     finally:
         # Shared executors reserve exit 2 for failed prerequisites/contracts.
         # A source command can also return 2; conservatively keep it incomplete.
@@ -165,19 +195,19 @@ def run(report: dict) -> int:
                             shutil.copytree(artifact, dest)
                         else:
                             shutil.copy2(artifact, dest)
-            except (OSError, ValueError) as error:
-                errors.append('E2E report retention failed: ' + str(error))
+            except (OSError, ValueError):
+                errors.append('端到端测试报告保存失败')
         if pg_id:
             try:
                 with (temp / 'yueboard-postgres.log').open('w') as log:
                     subprocess.run(['docker', 'logs', pg_id], env=env, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=DOCKER_LIFECYCLE_TIMEOUT_SECONDS)
-            except (OSError, subprocess.SubprocessError) as error:
-                errors.append('PostgreSQL log retention failed: ' + str(error))
+            except (OSError, subprocess.SubprocessError):
+                errors.append('PostgreSQL 日志保存失败')
             finally:
                 try:
                     subprocess.run(['docker', 'rm', '--force', pg_id], env=env, check=True, timeout=DOCKER_LIFECYCLE_TIMEOUT_SECONDS)
-                except (OSError, subprocess.SubprocessError) as error:
-                    errors.append('PostgreSQL cleanup failed: ' + str(error))
+                except (OSError, subprocess.SubprocessError):
+                    errors.append('PostgreSQL 清理失败')
         if errors:
             report['infrastructure_errors'] = errors
             report['complete'] = False
@@ -187,17 +217,26 @@ def run(report: dict) -> int:
 
 
 def main() -> int:
+    job = os.environ.get('CI_CHECK_JOB')
+    if not job:
+        print('ci-check: 缺少看板任务目录', file=sys.stderr)
+        return 2
     report = {'role': os.environ.get('BOARD_ROLE'), 'source': os.environ.get('CI_CHECK_SOURCE_SHA'),
               'policy': os.environ.get('CI_CHECK_POLICY_SHA'), 'complete': False}
     try:
         status = run(report)
-    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
-        print(f'ci-check: Board infrastructure failure: {error}', file=sys.stderr)
-        report['infrastructure_errors'] = [str(error)]
+    except (OSError, ValueError, KeyError, RecursionError, subprocess.SubprocessError):
+        message = '看板验证环境或执行配置无效'
+        print('ci-check: ' + message, file=sys.stderr)
+        report['infrastructure_errors'] = [message]
         report['complete'] = False
         status = 2
     report['exit_code'] = status
-    (Path(os.environ['CI_CHECK_JOB']) / 'role-result.json').write_text(json.dumps(report) + '\n')
+    try:
+        (Path(job) / 'role-result.json').write_text(json.dumps(report) + '\n')
+    except OSError:
+        print('ci-check: 无法写入看板角色回执', file=sys.stderr)
+        return 2
     return status
 
 

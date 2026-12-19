@@ -14,6 +14,7 @@ import sys
 
 from ci_check_local import execute_container, image_from_workflow
 from ci_check_failures import failure_ids
+from ci_check_board_role import BOARD_ROLES, board_record
 
 _CI_LIB = str(Path(__file__).resolve().parent / "lib")
 if _CI_LIB not in sys.path:
@@ -57,11 +58,21 @@ def checkout(path: Path, repo: str, sha: str) -> None:
         raise ValueError('checkout contains credential configuration')
 
 
-def workflow_contract(policy: Path) -> dict:
+def workflow_contract(policy: Path, *, workflow: dict | None = None) -> dict:
     # Metadata only: never evaluate workflow expressions or execute a run block.
-    import yaml
-    job = yaml.safe_load((policy / '.github/workflows/build.yml').read_text())['jobs']['validate']
+    if workflow is None:
+        from check_step_timeouts import load_workflow
+        workflow = load_workflow(policy / '.github/workflows/build.yml')
+    try:
+        return board_contract(policy, workflow['jobs']['validate'])
+    except (KeyError, TypeError) as exc:
+        raise ValueError('看板工作流缺少必要字段或字段类型无效') from exc
+
+
+def board_contract(policy: Path, job: dict) -> dict:
     steps = job['steps']
+    if not isinstance(steps, list) or not all(isinstance(s, dict) for s in steps):
+        raise ValueError('看板工作流步骤格式无效')
 
     def step(name: str) -> dict:
         selected = [s for s in steps if s.get('name') == name]
@@ -99,20 +110,27 @@ def workflow_contract(policy: Path) -> dict:
         raise ValueError('immutable PostgreSQL 18 service required')
     if service['env'] != {'POSTGRES_PASSWORD': 'ci', 'POSTGRES_DB': 'yueboard_test'}:
         raise ValueError('unexpected disposable service identity')
+    if not isinstance(service['options'], str) or not service['options'].strip():
+        raise ValueError('数据库健康检查参数格式无效')
     health = shlex.split(service['options'])
     if len(health) != 8 or health[::2] != ['--health-cmd', '--health-interval', '--health-timeout', '--health-retries'] or health[1] != 'pg_isready -U postgres' or any(not re.fullmatch(r'[1-9][0-9]*s', v) for v in (health[3], health[5])) or not re.fullmatch(r'[1-9][0-9]*', health[7]):
         raise ValueError('unsupported PostgreSQL health contract')
     environments = {}
     for role, name in STEPS.items():
         raw = step(name)['env']
-        if any(not re.fullmatch(r'(?:YUEBOARD_[A-Z0-9_]+|CLEAN_PG_DSN)', key) for key in raw):
+        if not isinstance(raw, dict) or not raw or any(
+                not re.fullmatch(r'(?:YUEBOARD_[A-Z0-9_]+|CLEAN_PG_DSN)', key) for key in raw):
             raise ValueError('unexpected workflow phase environment key')
         environments[role] = {k: env_value(v, role) for k, v in raw.items()}
     go = step('Set up YueBoard Go')['with']['go-version']
     node_setup = step('Set up Node')['with']
-    if 'node-version' in node_setup or node_setup.get('node-version-file') != '.ci-policy/.node-version':
+    if (not isinstance(node_setup, dict) or 'node-version' in node_setup
+            or node_setup.get('node-version-file') != '.ci-policy/.node-version'):
         raise ValueError('expected the central Node version file')
-    node = (policy / '.node-version').read_text().strip()
+    version_file = policy / '.node-version'
+    if version_file.is_symlink() or not version_file.is_file():
+        raise ValueError('缺少有效的 Node 版本文件')
+    node = version_file.read_text(encoding='utf-8').strip()
     buf = step('Set up Buf for YueBoard protocol compatibility')['with']
     if not re.fullmatch(r'\d+\.\d+\.\d+', go) or not re.fullmatch(r'24\.\d+\.\d+', node):
         raise ValueError('unsupported compiler version contract')
@@ -125,18 +143,34 @@ def workflow_contract(policy: Path) -> dict:
 def plan(policy: Path, source_sha: str, output: Path) -> list[str]:
     native = subprocess.check_output(['bash', str(policy / 'scripts/plan-build-targets.sh'), 'yueboard', source_sha], text=True, env=planner_environment())
     authorized = subprocess.check_output(['bash', str(policy / 'scripts/authorize-yueboard-build-plan.sh'), '', source_sha, 'false'], input=native, text=True, env=planner_environment())
-    value = json.loads(authorized)
-    rows = value['validation_matrix']
+    value = board_record(authorized)
+    rows = value.get('validation_matrix')
+    if not isinstance(rows, list) or len(rows) != len(BOARD_ROLES) or any(
+            not isinstance(row, dict) or row.get('repo') != 'onesyue/yueboard'
+            or row.get('validation') != 'yueboard' or row.get('ref') != source_sha
+            or row.get('board_role') not in BOARD_ROLES for row in rows):
+        raise ValueError('native Board role matrix identity differs')
     roles = [row['board_role'] for row in rows]
-    if len(roles) != 7 or len(set(roles)) != 7 or any(
-            row['repo'] != 'onesyue/yueboard' or row['validation'] != 'yueboard' or row['ref'] != source_sha
-            or not re.fullmatch(r'[a-z0-9]+', row['board_role']) for row in rows):
+    if len(set(roles)) != len(BOARD_ROLES):
         raise ValueError('native Board role matrix identity differs')
     # Local Board validation only executes the role matrix.
     value['matrix'] = []
     value['has_builds'] = False
     (output / 'targets.json').write_text(json.dumps(value, indent=2) + '\n')
     return roles
+
+
+def validate_receipt(result: dict, role: str, status: int, source_sha: str, policy_sha: str) -> None:
+    expected = {'role': role, 'source': source_sha, 'policy': policy_sha}
+    if (not isinstance(result, dict) or any(result.get(k) != v for k, v in expected.items())
+            or type(status) is not int or not 0 <= status <= 255
+            or type(result.get('exit_code')) is not int or result['exit_code'] != status
+            or type(result.get('complete')) is not bool):
+        raise ValueError('role lifecycle receipt differs')
+    if result['complete']:
+        code = result.get('validation_exit_code', status)
+        if status == 2 or type(code) is not int or code != status or result.get('infrastructure_errors'):
+            raise ValueError('看板角色完成状态与退出码不符')
 
 
 def run(source: Path, policy: Path, source_sha: str, policy_sha: str, output: Path) -> int:
@@ -183,16 +217,15 @@ def run(source: Path, policy: Path, source_sha: str, policy_sha: str, output: Pa
         statuses[role] = execute_container(command, log, job / 'container.json')
         if not log.is_file() or not log.stat().st_size:
             raise ValueError('role log missing or empty: ' + role)
-        result = json.loads((job / 'role-result.json').read_text())
-        expected = {'role': role, 'source': source_sha, 'policy': policy_sha}
-        if any(result.get(k) != v for k, v in expected.items()) or result.get('exit_code') != statuses[role] or type(result.get('complete')) is not bool:
-            raise ValueError('role lifecycle receipt differs')
+        result = board_record((job / 'role-result.json').read_text(encoding='utf-8'))
+        validate_receipt(result, role, statuses[role], source_sha, policy_sha)
         outcomes[role] = result
         failures.extend(failure_ids(log.read_text(errors='replace'), 'yueboard'))
         summary.write_text(json.dumps({'complete': False, 'roles': roles, 'exit_codes': statuses}) + '\n')
     complete = len(outcomes) == len(roles) and all(row['complete'] for row in outcomes.values())
-    summary.write_text(json.dumps({'complete': complete, 'roles': roles, 'exit_codes': statuses, 'outcomes': outcomes}) + '\n')
     unique_failures = list(dict.fromkeys(failures))
+    summary.write_text(json.dumps({'complete': complete, 'roles': roles, 'exit_codes': statuses,
+                                   'outcomes': outcomes, 'failure_count': len(unique_failures)}) + '\n')
     (output / 'failures.txt').write_text(''.join(s + '\n' for s in unique_failures))
     for diagnostic in unique_failures:
         print(diagnostic)
@@ -208,8 +241,8 @@ def main() -> int:
     args = parser.parse_args()
     try:
         return run(args.source.resolve(), args.policy.resolve(), args.source_sha, args.policy_sha, args.output.resolve())
-    except (OSError, ValueError, KeyError, ImportError, subprocess.SubprocessError) as error:
-        print(f'ci-check: Board infrastructure failure: {error}', file=sys.stderr)
+    except (OSError, ValueError, KeyError, ImportError, RecursionError, subprocess.SubprocessError):
+        print('ci-check: 看板验证环境、工作流或执行回执无效', file=sys.stderr)
         return 2
 
 

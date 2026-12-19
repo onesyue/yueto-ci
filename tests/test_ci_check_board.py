@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -17,6 +18,30 @@ SPEC.loader.exec_module(MODULE)
 
 
 class BoardContext(unittest.TestCase):
+    def test_signed_reader_errors_are_not_echoed_by_cli(self):
+        with patch.object(sys, 'argv', ['board', '--root', '.']), \
+                patch.object(MODULE, 'desired_board', side_effect=ValueError('private-marker')), \
+                patch('sys.stderr', new_callable=io.StringIO) as err:
+            self.assertEqual(MODULE.main(), 2)
+            self.assertNotIn('private-marker', err.getvalue())
+
+    def test_frontend_adapter_redacts_invalid_results_and_preserves_phase_failure(self):
+        spec = importlib.util.spec_from_file_location('board_output', ROOT / 'scripts/board-validation-output.py')
+        assert spec and spec.loader
+        adapter = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(adapter)
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / 'output'
+            argv = ['board', 'frontends', directory, directory, directory, '--frontend-phase', 'prepare']
+            for status, expected in ((0, 2), (19, 19), (-9, 137)):
+                with patch.object(sys, 'argv', argv), patch.dict(os.environ, GITHUB_OUTPUT=str(output)), \
+                        patch.object(adapter.subprocess, 'run', return_value=subprocess.CompletedProcess([], status)), \
+                        patch.object(adapter, 'read_result', side_effect=OSError('private-marker')), \
+                        patch('sys.stderr', new_callable=io.StringIO) as err:
+                    self.assertEqual(adapter.main(), expected)
+                    self.assertNotIn('private-marker', err.getvalue())
+                    self.assertFalse(output.exists())
+
     def test_signed_snapshot_is_consumed_and_rechecked(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

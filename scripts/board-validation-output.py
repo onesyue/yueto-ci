@@ -59,8 +59,8 @@ def main() -> int:
             if value and os.environ.get('GITHUB_OUTPUT'):
                 with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
                     output.write(value)
-    except (OSError, ValueError) as error:
-        print(f'board-validation-output: {error}', file=sys.stderr)
+    except (OSError, ValueError):
+        print('board-validation-output: 前端阶段执行异常或结果文件无效', file=sys.stderr)
         return status or 2
     return status
 

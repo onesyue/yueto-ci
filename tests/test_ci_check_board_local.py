@@ -22,6 +22,34 @@ ROLE = importlib.import_module('ci_check_board_role')
 
 
 class BoardLocal(unittest.TestCase):
+    def test_invalid_workflow_shapes_fail_as_contract_errors(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / '.github/workflows/build.yml'
+            path.parent.mkdir(parents=True)
+            for data in ('', 'jobs: [', 'jobs: {}', 'jobs: {validate: {steps: [null]}}',
+                         'jobs: {validate: {steps: [], services: null}}'):
+                path.write_text(data)
+                with self.assertRaises(ValueError):
+                    LOCAL.workflow_contract(root)
+            workflow = yaml.safe_load((ROOT / '.github/workflows/build.yml').read_text())
+            job = workflow['jobs']['validate']
+            job['services']['postgres']['options'] = None
+            with self.assertRaises(ValueError):
+                LOCAL.workflow_contract(root, workflow=workflow)
+
+    def test_receipt_rejects_numeric_coercion_and_contradictory_completion(self):
+        valid = {'role': 'quality', 'source': 'a'*40, 'policy': 'b'*40, 'complete': True, 'exit_code': 0}
+        for update in ({'exit_code': False}, {'exit_code': 0.0}, {'complete': 1},
+                       {'exit_code': 2}, {'validation_exit_code': False}, {'validation_exit_code': 1},
+                       {'infrastructure_errors': ['failed']}):
+            status = 2 if update.get('exit_code') == 2 else 0
+            with self.assertRaises(ValueError):
+                LOCAL.validate_receipt(valid | update, 'quality', status, 'a'*40, 'b'*40)
+        for data in ('null', '[]', '{"exit_code":1,"exit_code":0}'):
+            with self.assertRaises(ValueError):
+                LOCAL.board_record(data)
+
     def test_native_planner_and_workflow_authority(self):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory)
@@ -92,18 +120,22 @@ class BoardLocal(unittest.TestCase):
 
     def test_planner_rejects_role_identity_mutations(self):
         raw = json.loads(subprocess.check_output(['bash', str(ROOT / 'scripts/plan-build-targets.sh'), 'yueboard', 'a'*40]))
-        for mutation in ('missing', 'duplicate', 'repo', 'ref', 'role'):
+        for mutation in ('missing', 'duplicate', 'repo', 'ref', 'role', 'unknown', 'array', 'null'):
             value = copy.deepcopy(raw)
             if mutation == 'missing': value['validation_matrix'].pop()
             if mutation == 'duplicate': value['validation_matrix'][0] = value['validation_matrix'][1]
             if mutation == 'repo': value['validation_matrix'][0]['repo'] = 'onesyue/yueops'
             if mutation == 'ref': value['validation_matrix'][0]['ref'] = 'b'*40
             if mutation == 'role': value['validation_matrix'][0]['board_role'] = '../escape'
+            if mutation == 'unknown': value['validation_matrix'][0]['board_role'] = 'unknown'
+            if mutation == 'array': value['validation_matrix'][0]['board_role'] = []
+            if mutation == 'null': value['validation_matrix'][0] = None
             with self.subTest(mutation=mutation), tempfile.TemporaryDirectory() as directory, patch.object(LOCAL.subprocess, 'check_output', return_value=json.dumps(value)):
                 with self.assertRaises(ValueError): LOCAL.plan(ROOT, 'a'*40, Path(directory))
+                self.assertFalse((Path(directory) / 'targets.json').exists())
 
     def test_outer_records_all_roles_but_infrastructure_is_incomplete(self):
-        for mode in ('pass', 'source-fail', 'infra', 'missing-log', 'missing-result', 'wrong-result'):
+        for mode in ('pass', 'source-fail', 'log-only', 'infra', 'missing-log', 'missing-result', 'wrong-result'):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 source, policy, output = root/'source', root/'policy', root/'output'
@@ -115,7 +147,9 @@ class BoardLocal(unittest.TestCase):
                 def execute(command, log, receipt):
                     commands.append(command)
                     role = log.parent.name
-                    if mode != 'missing-log': log.write_text(diagnostic + '\n' + diagnostic + '\n' if mode == 'source-fail' and role == 'quality' else 'role executed\n')
+                    if mode != 'missing-log':
+                        found = mode in ('source-fail', 'log-only') and role == 'quality'
+                        log.write_text((diagnostic + '\n') * 2 if found else 'role executed\n')
                     code = 17 if mode == 'source-fail' and role == 'quality' else 2 if mode == 'infra' else 0
                     if mode != 'missing-result':
                         (log.parent/'role-result.json').write_text(json.dumps({'role': 'other' if mode == 'wrong-result' else role,
@@ -126,11 +160,13 @@ class BoardLocal(unittest.TestCase):
                         with self.assertRaises((OSError, ValueError)): LOCAL.run(source, policy, 'a'*40, 'b'*40, output)
                     else:
                         code = LOCAL.run(source, policy, 'a'*40, 'b'*40, output)
-                        self.assertEqual(code, 2 if mode == 'infra' else 1 if mode == 'source-fail' else 0)
+                        failed = mode in ('source-fail', 'log-only')
+                        self.assertEqual(code, 2 if mode == 'infra' else int(failed))
                         self.assertEqual(len(commands), 7)
                         state = json.loads((output/'execution.json').read_text())
                         self.assertEqual(state['complete'], mode != 'infra')
-                        expected_failures = diagnostic + '\n' if mode == 'source-fail' else ''
+                        self.assertEqual(state['failure_count'], int(failed))
+                        expected_failures = diagnostic + '\n' if failed else ''
                         self.assertEqual(stdout.getvalue(), expected_failures)
                         self.assertEqual((output/'failures.txt').read_text(), expected_failures)
                 self.assertEqual(resolution.call_count, 1)
@@ -146,6 +182,31 @@ class BoardLocal(unittest.TestCase):
 
 
 class BoardRole(unittest.TestCase):
+    def test_missing_job_and_failed_receipt_write_are_infrastructure_errors(self):
+        with tempfile.TemporaryDirectory() as directory, patch('sys.stderr', new_callable=io.StringIO) as err:
+            with patch.dict(os.environ, {}, clear=True):
+                self.assertEqual(ROLE.main(), 2)
+            job = Path(directory)
+            (job / 'role-result.json').mkdir()
+            with patch.dict(os.environ, {'CI_CHECK_JOB': directory}, clear=True), \
+                    patch.object(ROLE, 'run', side_effect=ValueError('private-marker')):
+                self.assertEqual(ROLE.main(), 2)
+            self.assertNotIn('private-marker', err.getvalue())
+
+    def test_malformed_contract_fails_before_any_command(self):
+        with tempfile.TemporaryDirectory() as directory:
+            job = Path(directory)
+            env = {k: directory for k in ('CI_CHECK_JOB', 'GITHUB_WORKSPACE', 'RUNNER_TEMP')}
+            env['BOARD_ROLE'] = 'quality'
+            with patch.dict(os.environ, env, clear=True), patch.object(ROLE, 'capture') as capture:
+                for contract in ('[]', '{"environments":null}', '{"postgres_health":[]}'):
+                    (job / 'contract.json').write_text(contract)
+                    self.assertEqual(ROLE.main(), 2)
+                    result = json.loads((job / 'role-result.json').read_text())
+                    self.assertEqual(result['exit_code'], 2)
+                    self.assertFalse(result['complete'])
+                capture.assert_not_called()
+
     def fixture(self, role, mode='ok', layout='workspace'):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)

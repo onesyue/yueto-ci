@@ -43,8 +43,8 @@ def main() -> int:
     args = parser.parse_args()
     try:
         print(desired_board(args.root))
-    except Exception as error:
-        print(f"ci-check: signed Board desired unavailable: {error}", file=sys.stderr)
+    except Exception:
+        print("ci-check: 无法读取或验证看板的签名目标版本", file=sys.stderr)
         return 2
     return 0
 

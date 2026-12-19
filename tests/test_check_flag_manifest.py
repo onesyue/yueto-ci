@@ -1,8 +1,11 @@
+import io
 import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
+from scripts import check_flag_manifest as manifest
 from scripts.check_flag_manifest import check
 
 
@@ -69,6 +72,42 @@ jobs:
         self.mutate(self.workflows / "probe.yml", '"0"', '"1"')
         self.assertEqual(check(self.root), [
             ".github/workflows/probe.yml: CGO_ENABLED differs from its reviewed default"])
+
+    def test_invalid_manifest_shapes_and_duplicate_keys_are_rejected(self):
+        path = self.root / "policy/flags.json"
+        original = path.read_text()
+        for value in ("[]", "{}", '{"flags":{}}', '{"flags":[null]}',
+                      '{"flags":[],' + original[1:], original.replace('"kind":', '"kind":0,"kind":', 1)):
+            path.write_text(value)
+            with self.assertRaises(ValueError):
+                check(self.root)
+        row = self.rows[0]
+        for change in ({"workflows": {"build.yml": True}}, {"scripts": ""}, {"scripts": [None]},
+                       {"workflows": ["../build.yml"]}, {"kind": []}, {"default": 1},
+                       {"name": ""}, {"input": []}):
+            self.rows[0] = row | change
+            self.write_manifest()
+            with self.assertRaises(ValueError):
+                check(self.root)
+
+    def test_conflicting_dispatch_binding_is_order_independent(self):
+        self.rows.append(self.rows[2] | {"name": "OTHER", "default": "true"})
+        for _ in range(2):
+            self.write_manifest()
+            with self.assertRaises(ValueError):
+                check(self.root)
+            self.rows.reverse()
+
+    def test_fractional_fallback_is_not_an_integer_prefix(self):
+        self.mutate(self.workflow, "'16'", "16.5")
+        with self.assertRaises(ValueError):
+            check(self.root)
+
+    def test_manifest_cli_redacts_malformed_source(self):
+        self.workflow.write_text("env: {private-marker: x}")
+        with patch.object(manifest, "ROOT", self.root), patch("sys.stderr", new_callable=io.StringIO) as err:
+            self.assertEqual(manifest.main(), 1)
+            self.assertNotIn("private-marker", err.getvalue())
 
     def test_changed_shell_default_requires_manifest_update(self):
         self.mutate(self.script, ":-0", ":-1")
