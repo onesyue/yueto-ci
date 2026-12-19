@@ -22,7 +22,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 _CI_LIB = str(Path(__file__).resolve().parent / "lib")
 if _CI_LIB not in sys.path:
@@ -139,7 +139,10 @@ def flags_from_action_step(body: str) -> dict[str, str]:
     return found
 
 
-def flags_from_scan(text: str) -> dict[str, str]:
+def flags_from_scan(text: str, matches: dict | None = None) -> dict[str, str]:
+    canonical = canonical_action_flags()
+    if matches is not None:
+        matches["scan"] = dict.fromkeys(ACTION_KEYS, False)
     steps = [body for name, body in named_steps(text) if SCAN_COMMAND in body]
     if len(steps) != 1:
         raise PolicyError("head-scan: scan workflow does not import head_scan_policy.py once")
@@ -147,9 +150,13 @@ def flags_from_scan(text: str) -> dict[str, str]:
     found: dict[str, str] = {}
     for key in ACTION_KEYS:
         match = re.search(rf"--{re.escape(key)}\s+(\S+)", body)
-        if match is None:
+        if match:
+            found[key] = match.group(1)
+            if matches is not None:
+                matches["scan"][key] = found[key] == canonical[key]
+    for key in ACTION_KEYS:
+        if key not in found:
             raise PolicyError(f"head-scan: scan workflow is missing --{key}")
-        found[key] = match.group(1)
     return found
 
 
@@ -161,19 +168,34 @@ def block_flags(text: str) -> list[dict[str, str]]:
     ]
 
 
-def parity_mismatch(build_text: str, scan_text: str) -> str | None:
+def parity_mismatch(build_text: str, scan_text: str, matches: dict | None = None) -> str | None:
     """Return a named drift reason, or None when the gates match."""
+    built = block_flags(build_text)
+    canonical = canonical_action_flags()
+    scan_error = None
+    try:
+        scan_flags = flags_from_scan(scan_text, matches)
+    except PolicyError as exc:
+        scan_flags = {}
+        scan_error = str(exc).removeprefix("head-scan: ")
+    if matches is not None:
+        matches["verified_trivy"] = (
+            VERIFIED_TRIVY in scan_text and SCAN_COMMAND in scan_text
+            and scan_text.index(VERIFIED_TRIVY) < scan_text.index(SCAN_COMMAND)
+        )
+        matches["build_gate_count"] = len(built) == 2
+        matches["build"] = {
+            key: len(built) == 2 and all(item.get(key) == value for item in built)
+            for key, value in canonical.items()
+        }
     if SCAN_COMMAND not in scan_text:
         return "scan workflow does not import head_scan_policy.py"
     if VERIFIED_TRIVY not in scan_text:
         return "scan workflow does not install verified trivy"
     if scan_text.index(VERIFIED_TRIVY) > scan_text.index(SCAN_COMMAND):
         return "scan workflow installs trivy after the gate"
-    try:
-        scan_flags = flags_from_scan(scan_text)
-    except PolicyError as exc:
-        return str(exc).removeprefix("head-scan: ")
-    built = block_flags(build_text)
+    if scan_error:
+        return scan_error
     if len(built) != 2:
         return "build.yml block-fixed gate count drifted"
     if any(len(item) != len(ACTION_KEYS) for item in built):
@@ -181,7 +203,6 @@ def parity_mismatch(build_text: str, scan_text: str) -> str | None:
     if built[0] != built[1]:
         drifted = [key for key in ACTION_KEYS if built[0].get(key) != built[1].get(key)]
         return f"build.yml {', '.join(drifted)} drifted"
-    canonical = canonical_action_flags()
     if built[0] != canonical:
         drifted = [key for key in ACTION_KEYS if built[0].get(key) != canonical[key]]
         return f"build.yml {', '.join(drifted)} drifted"
@@ -191,7 +212,7 @@ def parity_mismatch(build_text: str, scan_text: str) -> str | None:
     return None
 
 
-def finding_lines(document: object, image: str) -> list[str]:
+def finding_lines(document: object, image: str, matches: dict[str, int] | None = None) -> list[str]:
     if IMAGE_NAME.fullmatch(image) is None:
         raise PolicyError("head-scan: image name is not a shipped service id")
     if not isinstance(document, dict):
@@ -201,17 +222,22 @@ def finding_lines(document: object, image: str) -> list[str]:
         results = []
     if not isinstance(results, list):
         raise PolicyError("head-scan: trivy report Results is not a list")
-    lines: list[str] = []
+    lines: dict[str, set[str]] = {severity: set() for severity in SEVERITY_SET}
     for result in results:
         if not isinstance(result, dict):
             raise PolicyError("head-scan: trivy result is not an object")
-        vulns = result.get("Vulnerabilities") or []
+        vulns = result.get("Vulnerabilities")
+        if vulns is None:
+            continue
         if not isinstance(vulns, list):
             raise PolicyError("head-scan: trivy vulnerabilities are not a list")
         for vuln in vulns:
             if not isinstance(vuln, dict):
                 raise PolicyError("head-scan: trivy vulnerability is not an object")
-            if vuln.get("Severity") not in SEVERITY_SET:
+            severity = vuln.get("Severity")
+            if not isinstance(severity, str):
+                raise PolicyError("扫描报告中的严重程度无效")
+            if severity not in SEVERITY_SET:
                 continue
             fixed = vuln.get("FixedVersion")
             if not isinstance(fixed, str) or not fixed.strip():
@@ -224,27 +250,44 @@ def finding_lines(document: object, image: str) -> list[str]:
                 raise PolicyError(
                     "head-scan: trivy finding is missing package, installed version, or CVE"
                 )
-            if any("\n" in item or "\r" in item for item in (image, package, installed, fixed, cve)):
+            if any("\n" in item or "\r" in item for item in (*fields, fixed) if isinstance(item, str)):
                 raise PolicyError("head-scan: trivy finding contains a newline")
-            lines.append(
+            lines[severity].add(
                 f"{image}: {package}, {installed} → {fixed.strip()}, {cve}"
             )
-    return sorted(set(lines))
+    if matches is not None:
+        matches.update({severity: len(items) for severity, items in lines.items()})
+    return sorted(set().union(*lines.values()))
 
 
 def repo_relative(value: object, label: str) -> Path:
-    if not isinstance(value, str) or not value:
+    if not isinstance(value, str) or not value.strip():
         raise PolicyError(f"head-scan: {label} is missing")
+    if (
+        not value.isprintable() or value.strip() != value
+        or "\\" in value or PureWindowsPath(value).drive
+    ):
+        raise PolicyError("源仓库中的相对路径无效")
     path = Path(value)
     if path.is_absolute() or ".." in path.parts:
         raise PolicyError(f"head-scan: {label} escapes the source checkout")
     return path
 
 
+def checkout_path(checkout: Path, value: object, label: str) -> Path:
+    path = checkout / repo_relative(value, label)
+    try:
+        if not path.resolve().is_relative_to(checkout.resolve()):
+            raise PolicyError("路径超出了源仓库目录")
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise PolicyError("无法解析源仓库路径") from exc
+    return path
+
+
 def load_shipped(path: Path) -> dict[str, dict]:
     try:
         catalog = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError) as exc:
         raise PolicyError("head-scan: services.json is unreadable") from exc
     if not isinstance(catalog, list) or not catalog:
         raise PolicyError("head-scan: services.json must be a non-empty list")
@@ -260,7 +303,7 @@ def load_shipped(path: Path) -> dict[str, dict]:
         raise PolicyError("head-scan: shipped service set drifted")
     for name in SHIPPED_SERVICES:
         entry = found[name]
-        if entry.get("repo") not in CHECKOUT_DIR:
+        if not isinstance(entry.get("repo"), str) or entry["repo"] not in CHECKOUT_DIR:
             raise PolicyError(f"head-scan: {name} repo is not a head checkout")
         platforms = entry.get("platforms")
         if not isinstance(platforms, str) or AMD64_PLATFORM not in platforms.split(","):
@@ -292,7 +335,10 @@ def siblings_module():
     if spec is None or spec.loader is None:
         raise PolicyError("head-scan: sibling lock module is missing")
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    try:
+        spec.loader.exec_module(module)
+    except OSError as exc:
+        raise PolicyError("无法读取关联仓库锁定脚本") from exc
     return module
 
 
@@ -451,8 +497,8 @@ def scan_heads(sources: Path, policy_root: Path, declared: dict[str, str], runne
     for service in SHIPPED_SERVICES:
         entry = catalog[service]
         checkout = sources / CHECKOUT_DIR[entry["repo"]]
-        dockerfile = checkout / repo_relative(entry["dockerfile"], f"{service} dockerfile")
-        context = checkout / repo_relative(entry["context"], f"{service} context")
+        dockerfile = checkout_path(checkout, entry["dockerfile"], f"{service} dockerfile")
+        context = checkout_path(checkout, entry["context"], f"{service} context")
         if not dockerfile.is_file():
             raise PolicyError(f"head-scan: {service} dockerfile is missing")
         if not context.is_dir():
@@ -491,7 +537,7 @@ def scan_heads(sources: Path, policy_root: Path, declared: dict[str, str], runne
                 raise PolicyError(f"head-scan: trivy failed for {service}")
             try:
                 raw = report_path.read_text(encoding="utf-8")
-            except OSError as exc:
+            except (OSError, ValueError) as exc:
                 raise PolicyError(f"head-scan: trivy report is missing for {service}") from exc
             if not raw.strip():
                 raise PolicyError(f"head-scan: trivy report is empty for {service}")
@@ -531,7 +577,7 @@ def declared_from_namespace(args: argparse.Namespace) -> dict[str, str]:
 def load_report(path: Path) -> object:
     try:
         raw = path.read_text(encoding="utf-8")
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         raise PolicyError("head-scan: trivy report is unreadable") from exc
     if not raw.strip():
         raise PolicyError("head-scan: trivy report is empty")
@@ -541,8 +587,17 @@ def load_report(path: Path) -> object:
         raise PolicyError("head-scan: trivy report is not JSON") from exc
 
 
+def print_json(code: int, **details: object) -> int:
+    print(json.dumps({"exit_code": code, **details}, ensure_ascii=False, sort_keys=True))
+    return code
+
+
 def command_gate(args: argparse.Namespace) -> int:
-    lines = finding_lines(load_report(args.report), args.image)
+    matches = {} if args.json else None
+    lines = finding_lines(load_report(args.report), args.image, matches)
+    if args.json:
+        # Report counts only. Neither report fields nor the image argument are trusted.
+        return print_json(int(bool(lines)), command="gate", matches=matches, count=len(lines))
     if not lines:
         return 0
     sys.stdout.write("\n".join(lines) + "\n")
@@ -554,9 +609,12 @@ def command_parity(args: argparse.Namespace) -> int:
     try:
         build_text = (root / ".github" / "workflows" / "build.yml").read_text(encoding="utf-8")
         scan_text = (root / ".github" / "workflows" / "weekly-vuln-sbom.yml").read_text(encoding="utf-8")
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         raise PolicyError("head-scan: workflow is unreadable") from exc
-    reason = parity_mismatch(build_text, scan_text)
+    matches = {} if args.json else None
+    reason = parity_mismatch(build_text, scan_text, matches)
+    if args.json:
+        return print_json(int(reason is not None), command="parity", matches=matches)
     if reason is None:
         print("head-scan parity ok")
         return 0
@@ -572,18 +630,29 @@ def command_scan(args: argparse.Namespace) -> int:
     )
 
 
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--policy-root", type=Path, default=ROOT)
-    sub = parser.add_subparsers(dest="command", required=True)
+class JsonArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str):
+        # argparse's default error includes untrusted argument values.
+        raise PolicyError("诊断参数无效")
 
-    gate = sub.add_parser("gate")
+
+def build_parser(json_mode: bool = False) -> argparse.ArgumentParser:
+    parser_type = JsonArgumentParser if json_mode else argparse.ArgumentParser
+    parser = parser_type(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--policy-root", type=Path, default=ROOT)
+    parser.add_argument("--json", action="store_true", help="以 JSON 输出离线诊断，默认检查策略一致性")
+    sub = parser.add_subparsers(dest="command", required=not json_mode)
+
+    gate = sub.add_parser("gate", allow_abbrev=False)
     gate.add_argument("--image", required=True)
     gate.add_argument("--report", type=Path, required=True)
     gate.set_defaults(func=command_gate)
 
-    parity = sub.add_parser("parity")
+    parity = sub.add_parser("parity", allow_abbrev=False)
     parity.set_defaults(func=command_parity)
+    for command in (gate, parity):
+        command.add_argument("--json", action="store_true", default=argparse.SUPPRESS,
+                             help="以 JSON 输出规则匹配结果")
 
     resolve = sub.add_parser("resolve-heads")
     resolve.set_defaults(func=lambda _args: print(resolve_heads(), end="") or 0)
@@ -597,10 +666,19 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    argv = sys.argv[1:] if argv is None else argv
+    json_mode = "--json" in argv
     try:
+        args = build_parser(json_mode).parse_args(argv)
+        if args.json:
+            if args.command is None:
+                return command_parity(args)
+            if args.command not in ("parity", "gate"):
+                raise PolicyError("仅支持离线诊断")
         return args.func(args)
     except PolicyError as exc:
+        if json_mode:
+            return print_json(2, error="请检查诊断参数和输入文件")
         print(exc, file=sys.stderr)
         return 2
 
