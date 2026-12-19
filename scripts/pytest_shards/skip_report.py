@@ -304,14 +304,19 @@ def _walk_skip_if(stmt, env):
 def _decorator_skip_sites(decorators, env):
     sites = []
     for decorator in decorators:
-        if not isinstance(decorator, ast.Call):
-            continue
-        name = _dotted(decorator.func)
-        if name == "pytest.mark.skip" or name == "pytest.mark.xfail" and not decorator.args:
+        call = decorator if isinstance(decorator, ast.Call) else None
+        name = _dotted(call.func if call else decorator)
+        if name == "pytest.mark.skip":
             sites.append(True)
-        elif name in {"pytest.mark.skipif", "pytest.mark.xfail"} and decorator.args:
-            condition = _eval_skip_expr(decorator.args[0], env)
-            sites.append(None if condition is _SKIP_UNKNOWN else bool(condition))
+        elif name in {"pytest.mark.skipif", "pytest.mark.xfail"}:
+            conditions = [kw.value for kw in call.keywords if kw.arg == "condition"] if call else []
+            if not conditions:
+                conditions = call.args if call else []
+            if not conditions:
+                sites.append(True)
+            for expr in conditions:
+                condition = _eval_skip_expr(expr, env)
+                sites.append(None if condition is _SKIP_UNKNOWN else bool(condition))
     return sites
 
 

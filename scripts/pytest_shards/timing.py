@@ -23,10 +23,8 @@ def _positive_millis(value):
 
 
 def _measured_seconds(value):
-    return (type(value) in (int, float)
-            and value == value
-            and value not in (float("inf"), float("-inf"))
-            and value >= 0)
+    # Both float accumulation and the final millisecond conversion must fit.
+    return type(value) in (int, float) and 0 <= value <= sys.float_info.max / 1000
 
 
 def _lower_median(values):
@@ -71,7 +69,7 @@ def weights_from_events(path, ordinary):
             continue
         try:
             row = json.loads(line)
-        except json.JSONDecodeError:
+        except ValueError:
             continue
         if not isinstance(row, dict):
             continue

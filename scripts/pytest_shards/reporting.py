@@ -1,10 +1,12 @@
 """Aggregate shard sessions and check the admission envelope."""
 from __future__ import annotations
 
-from .collection import inspect_session
+import json
+
+from .collection import inspect_session, require_evidence_root, require_reference_join
 from .config import SKIP_BASELINE
 from .sharding import validate_plan
-from .skip_baseline import collection_skips, skip_baseline
+from .skip_baseline import skip_baseline
 from .support import (
     ROOT,
     encoded,
@@ -18,62 +20,91 @@ from .support import (
 )
 
 
+def _inspect_reference(value, reference, attempts):
+    """A joined index is a summary. Rebuild it from the original collect-only receipts."""
+    require_evidence_root(reference)
+    joined_path = reference / "joined.json"
+    if not joined_path.exists() and not joined_path.is_symlink():
+        session = inspect_session(reference, value, None, execution_attempt=attempts.get("reference"))
+        return session, [session["invocation_id"]]
+
+    payload = read_json(joined_path)
+    assignments = value["assignments"]
+    require(isinstance(payload, dict) and payload.get("schema") == 1
+            and payload.get("assignment_id") == "reference"
+            and payload.get("parts") == [a["id"] for a in assignments],
+            "reference parts differ from plan")
+    root = reference / "parts"
+    require(not root.is_symlink() and root.is_dir()
+            and {p.name for p in root.iterdir()} == set(payload["parts"]),
+            "missing or unexpected reference parts")
+    parts = [
+        inspect_session(root / a["id"], value, a | {"collect_only": True}, expected_empty=True,
+                        execution_attempt=attempts.get("reference-" + a["id"], attempts.get("reference")))
+        for a in assignments
+    ]
+    joined = require_reference_join(parts, payload.get("nodeids"), payload.get("collection_skips"))
+    first = parts[0]
+    require(joined["nodeids"] and joined["nodeids"] == payload["nodeids"]
+            and sha(json.dumps(joined, sort_keys=True).encode()) == payload.get("junit_sha256")
+            and first["invocation_id"] == payload.get("invocation_id")
+            and first["runner_context"] == payload.get("runner_context")
+            and all(p["execution_context"] == payload.get("execution_context") for p in parts),
+            "invalid reference join")
+    return {
+        "assignment_id": "reference", "invocation_id": first["invocation_id"],
+        **joined, "runner_context": first["runner_context"],
+        "execution_context": first["execution_context"],
+        "nonpassing_outcomes": [], "junit_sha256": payload["junit_sha256"],
+        "pytest_process_exit_code": 0, "empty_assigned_collection": False,
+    }, [p["invocation_id"] for p in parts]
+
+
+def _plan_summary(value, reference, shards):
+    """Count selected cases, including serial and zero-case shards, after exact coverage."""
+    joined = require_reference_join(shards, reference["nodeids"], reference["collection_skips"])
+    total = len(joined["nodeids"])
+    require(total > 0, "empty reference collection")
+    counts = {s["assignment_id"]: len(s["nodeids"]) for s in shards}
+    return {
+        "schema": 1, "plan_sha256": value["plan_sha256"], "release_acceptance": False,
+        "shard_counts": counts, "collected_count": len(reference["nodeids"]),
+        "union_count": total, "coverage_complete": True,
+        "imbalance_ratio": max(counts.values()) * len(counts) / total,
+    }
+
+
 def aggregate(value, reference, directories, *, execution_attempts=None):
     attempts = execution_attempts or {}
     value = validate_plan(value)
-    joined_path = reference / "joined.json"
-    if joined_path.is_file():
-        payload = read_json(joined_path)
-        live_skips = {}
-        for role_name in payload.get("parts") or []:
-            junit = reference / "parts" / role_name / "pytest.xml"
-            require(junit.is_file() and not junit.is_symlink(), "missing reference junit")
-            selection = read_json(reference / "parts" / role_name / "selection.json")
-            for module, reason in collection_skips(junit, set(selection["modules"])).items():
-                if module in live_skips and live_skips[module] != reason:
-                    require(False, "reference and shards have different collection skips")
-                live_skips[module] = reason
-        require(live_skips == payload.get("collection_skips"),
-                "reference and shards have different collection skips")
-        require(payload.get("schema") == 1 and isinstance(payload.get("nodeids"), list)
-                and isinstance(payload.get("collection_skips"), dict)
-                and payload.get("junit_sha256") and payload.get("invocation_id"),
-                "invalid reference join")
-        expected = {
-            "assignment_id": "reference", "invocation_id": payload["invocation_id"],
-            "nodeids": payload["nodeids"], "collection_skips": payload["collection_skips"],
-            "runner_context": payload["runner_context"],
-            "execution_context": payload["execution_context"],
-            "nonpassing_outcomes": [], "junit_sha256": payload["junit_sha256"],
-            "pytest_process_exit_code": 0, "empty_assigned_collection": False,
-        }
-    else:
-        expected = inspect_session(reference, value, None, execution_attempt=attempts.get("reference"))
+    expected, invocations = _inspect_reference(value, reference, attempts)
     assignments = {item["id"]: item for item in value["assignments"]}
     require(len(directories) == len(assignments), "missing or extra shard receipts")
-    results, ids, invocations, union = [], [], [expected["invocation_id"]], []
+    results, ids = [], set()
+    selected_modules = {n.split("::", 1)[0] for n in expected["nodeids"]}
     for directory in directories:
-        role = read_json(directory / "selection.json").get("assignment_id")
-        require(role in assignments and role not in ids, "unknown or duplicate shard")
-        expected_empty = not any(n.split("::", 1)[0] in assignments[role]["modules"]
-                                 for n in expected["nodeids"])
+        require_evidence_root(directory)
+        selection = read_json(directory / "selection.json")
+        role = selection.get("assignment_id") if isinstance(selection, dict) else None
+        require(isinstance(role, str) and role in assignments and role not in ids,
+                "unknown or duplicate shard")
+        expected_empty = selected_modules.isdisjoint(assignments[role]["modules"])
         result = inspect_session(directory, value, assignments[role], expected_empty=expected_empty,
                                  execution_attempt=attempts.get(role))
         results.append(result)
-        ids.append(role)
+        ids.add(role)
         invocations.append(result["invocation_id"])
-        union.extend(result["nodeids"])
     require(len(invocations) == len(set(invocations)), "reused invocation evidence")
-    require(len(union) == len(set(union)), "shards overlap")
-    require(set(union) == set(expected["nodeids"]), "shard union differs from full collection")
+    results.sort(key=lambda r: r["assignment_id"])
+    summary = _plan_summary(value, expected, results)
     return {
         "schema": 1, "status": "ORDINARY_CORPUS_COMPLETE",
         "release_acceptance": False, "native_and_skip_policy_acceptance": "NOT_EVALUATED",
         "plan_sha256": value["plan_sha256"], "source_revision": value["source_revision"],
-        "context": value["context"], "case_count": len(union),
-        "modules_without_selected_cases": sorted(set(value["modules"])
-                                                - {n.split("::", 1)[0] for n in union}),
-        "reference": expected, "shards": sorted(results, key=lambda r: r["assignment_id"]),
+        "context": value["context"], "case_count": summary["union_count"],
+        "plan_summary": summary,
+        "modules_without_selected_cases": sorted(set(value["modules"]) - selected_modules),
+        "reference": expected, "shards": results,
         "runner_observations": runner_summary(value["context"], {
             r["assignment_id"]: r["runner_context"] for r in [expected, *results]}),
         "resources": {"status": "UNKNOWN"},

@@ -84,8 +84,10 @@ def git(source, *args):
 
 
 def safe_module(name):
+    if not isinstance(name, str) or "\\" in name:
+        return False
     path = PurePosixPath(name)
-    return (isinstance(name, str) and path.as_posix() == name
+    return (path.as_posix() == name
             and not path.is_absolute() and ".." not in path.parts
             and len(path.parts) >= 2 and path.parts[0] == "tests"
             and path.name.startswith("test_") and path.suffix == ".py"

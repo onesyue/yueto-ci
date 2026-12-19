@@ -47,11 +47,15 @@ def collection_skips(path, modules):
     data = path.read_bytes()
     require(len(data) <= 32 * 1024 * 1024
             and b"<!DOCTYPE" not in data and b"<!ENTITY" not in data, "unsafe JUnit evidence")
-    root = ET.fromstring(data)
-    require(root.tag == "testsuites" and len(root.findall("testsuite")) == 1,
-            "unexpected JUnit document")
-    suite = root.find("testsuite")
-    require(suite.get("errors") == "0" and suite.get("failures") == "0",
+    try:
+        root = ET.fromstring(data)
+    except ET.ParseError as error:
+        raise ValueError("invalid JUnit evidence") from error
+    suites = root.findall("testsuite")
+    require(root.tag == "testsuites" and len(suites) == 1, "unexpected JUnit document")
+    suite = suites[0]
+    require(suite.get("errors") == "0" and suite.get("failures") == "0"
+            and suite.find(".//failure") is None and suite.find(".//error") is None,
             "failed JUnit evidence")
     result = {}
     for case in suite.findall("testcase"):
@@ -61,7 +65,10 @@ def collection_skips(path, modules):
         matches = [m for m in modules if m[:-3].replace("/", ".") == case.get("name")]
         require(case.get("classname") == "" and len(matches) == 1, "unbound collection skip")
         module = matches[0]
-        detail = ast.literal_eval(skipped.text or "")
+        try:
+            detail = ast.literal_eval(skipped.text or "")
+        except (SyntaxError, ValueError) as error:
+            raise ValueError("invalid collection skip identity") from error
         require(isinstance(detail, tuple) and len(detail) == 3
                 and isinstance(detail[0], str) and isinstance(detail[1], int)
                 and isinstance(detail[2], str) and detail[2]
