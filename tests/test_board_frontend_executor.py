@@ -346,6 +346,24 @@ if os.getenv('FORGE_OUTPUT'): print('layout=evil\\nvisual=bootstrapped')
             self.assertIn('invalid phase result', result.stderr)
         self.assertEqual(list(self.temp.iterdir()), [])
 
+    def test_adapter_refuses_binary_or_linked_results_without_echoing_input(self):
+        script = self.policy / 'scripts/board-validation.sh'
+        marker = self.source / 'private-marker'
+        marker.write_text('layout=workspace\n')
+        for command in (r'printf "\377private-marker" > "$2"', 'ln "$PWD/private-marker" "$2"',
+                        'ln -s "$PWD/private-marker" "$2"'):
+            for code in (0, 19):
+                with self.subTest(command=command, code=code):
+                    script.write_text('#!/bin/bash\ncd "$2" || exit 42\nwhile [ "$1" != --result ]; do shift; done\n'
+                                      + command + '\nexit ' + str(code) + '\n')
+                    result, _, output = self.run_phase()
+                    self.assertEqual((result.returncode, output), (code or 2, ''))
+                    self.assertNotIn('private-marker', result.stderr)
+                    self.assertNotIn('0xff', result.stderr)
+                    self.assertNotIn(str(self.temp), result.stderr)
+                    self.assertNotIn('Traceback', result.stderr)
+        self.assertEqual(list(self.temp.iterdir()), [])
+
     def test_existing_or_foreign_result_is_refused_before_source_execution(self):
         directory = Path(tempfile.mkdtemp(prefix='board-frontend.', dir=self.temp))
         result = directory / 'result'

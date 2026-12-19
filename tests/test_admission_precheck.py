@@ -15,10 +15,83 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 import admission_diagnostics
 spec = importlib.util.spec_from_file_location("precheck", ROOT / "scripts/admission-precheck.py")
+assert spec and spec.loader
 PRE = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(PRE)
 from pytest_shards import policy_history, skip_bindings
 from pytest_shards.support import git as shard_git, shared_inputs
+
+
+class AdmissionSummary(unittest.TestCase):
+    def invoke(self, *args):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = PRE.main(["--repo", "yueops", "--base", "a" * 40, "--head", "b" * 40, *args])
+        return code, out.getvalue(), err.getvalue()
+
+    def test_accepted_and_unavailable_evidence_keep_distinct_exit_codes(self):
+        with patch.object(PRE, "precheck", return_value=(True, "private-marker")):
+            self.assertEqual(self.invoke("--summary", "json"),
+                             (0, '{"causes":[],"status":"accepted"}' + "\n", ""))
+            self.assertEqual(self.invoke("--summary", "text"), (0, "准入通过\n", ""))
+        with patch.object(PRE, "precheck", side_effect=PRE.support.EvidenceUnavailable("private-marker")):
+            code, output, err = self.invoke("--summary", "json")
+            self.assertEqual(code, 2)
+            self.assertEqual(json.loads(output), {"status": "error", "causes": [{"cause": "input", "count": 1}]})
+            self.assertIn("ADMISSION_ERROR:", err)
+            self.assertNotIn("private-marker", err)
+
+    def test_concise_rejection_keeps_action_outputs_without_raw_evidence(self):
+        for message, cause in (
+            ("skip baseline rejects the head: signature change", "skip_baseline"),
+            ("source SHA is not a signed commit on the default branch: default branch ref is missing", "default_branch"),
+            ("source SHA is not a signed commit on the default branch: unauthorized source signature", "signature"),
+            ("unknown policy failure", "admission"),
+        ):
+            with self.subTest(cause=cause), tempfile.TemporaryDirectory() as directory:
+                summary, output = Path(directory) / "summary", Path(directory) / "output"
+                env = {"GITHUB_ACTIONS": "true", "GITHUB_STEP_SUMMARY": str(summary), "GITHUB_OUTPUT": str(output)}
+                with patch.dict(os.environ, env, clear=True), patch.object(
+                        PRE, "precheck", return_value=(False, message + "\nprivate-marker")):
+                    code, out, err = self.invoke("--summary", "json")
+                self.assertEqual(code, 1)
+                self.assertEqual(json.loads(out), {"status": "rejected", "causes": [{"cause": cause, "count": 1}]})
+                self.assertTrue(err.startswith("::error::ADMISSION_REJECTED:"))
+                self.assertNotIn("private-marker", err + summary.read_text())
+                self.assertEqual(output.read_text(), "admission_rejected=true\n")
+                self.assertEqual(admission_diagnostics.admission_cause(summary.read_text().split(": ", 1)[1].strip()),
+                                 cause)
+
+    def test_diagnostic_write_failure_preserves_rejection_without_echoing_details(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(
+                os.environ, {"GITHUB_OUTPUT": directory}, clear=True), patch.object(
+                PRE, "precheck", return_value=(False, '{"password":"private-marker"}')):
+            code, out, err = self.invoke()
+            self.assertEqual((code, out), (1, ""))
+            self.assertIn("ADMISSION_REJECTED:", err)
+            self.assertIn("ADMISSION_ERROR:", err)
+            self.assertNotIn(directory, err)
+            self.assertNotIn("private-marker", err)
+
+    def test_malformed_skip_evidence_cannot_admit_a_signed_commit(self):
+        with patch.object(PRE.support, "git"), patch.object(PRE.support, "tree_inputs", return_value={}), \
+                patch.object(PRE.support.source_evidence, "optional", return_value=None), \
+                patch.object(PRE.support, "admit_signed_default_branch"):
+            for invalid in (None, {}, "", [None]):
+                with self.subTest(invalid=invalid), patch.object(policy_history, "skip_blob_precheck", return_value=invalid):
+                    code, out, _ = self.invoke("--summary", "text")
+                    self.assertEqual(code, 2)
+                    self.assertIn("准入检查出错", out)
+
+    def test_malformed_policy_json_is_an_input_error_before_signature_classification(self):
+        with patch.object(PRE.support, "git"), patch.object(PRE.support, "tree_inputs", return_value={}), \
+                patch.object(PRE.support.source_evidence, "optional",
+                             side_effect=json.JSONDecodeError("private-marker", "", 0)), \
+                patch.object(policy_history, "skip_blob_precheck", return_value=[]):
+            code, out, err = self.invoke("--summary", "json")
+            self.assertEqual(code, 2)
+            self.assertEqual(json.loads(out)["causes"], [{"cause": "input", "count": 1}])
+            self.assertNotIn("private-marker", err)
 
 
 class AdmissionPrecheck(unittest.TestCase):

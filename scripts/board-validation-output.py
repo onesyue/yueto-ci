@@ -23,13 +23,14 @@ def read_result(path: Path, role: str, phase: str, status: int) -> str:
         return ''
     descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(descriptor, 'rb') as handle:
-        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+        info = os.fstat(handle.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise ValueError('phase result must be a regular file')
         data = handle.read(257)
-    result = data.decode('ascii')
-    if result not in allowed:
-        raise ValueError('invalid phase result')
-    return result
+    for result in allowed:
+        if data == result.encode('ascii'):
+            return result
+    raise ValueError('invalid phase result')
 
 
 def main() -> int:
@@ -59,7 +60,10 @@ def main() -> int:
             if value and os.environ.get('GITHUB_OUTPUT'):
                 with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
                     output.write(value)
-    except (OSError, ValueError) as error:
+    except OSError:
+        print('board-validation-output: 无法读写阶段结果或执行命令', file=sys.stderr)
+        return status or 2
+    except ValueError as error:
         print(f'board-validation-output: {error}', file=sys.stderr)
         return status or 2
     return status

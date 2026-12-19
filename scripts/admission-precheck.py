@@ -8,6 +8,7 @@ pytest-shards.skip_blob_precheck also has to pass.
 This is not a substitute for full build validation.
 """
 import argparse
+import json
 import re
 import subprocess
 import sys
@@ -15,13 +16,15 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
-from admission_diagnostics import rejection
+from admission_diagnostics import admission_cause, rejection, render_summary
 from pytest_shards import policy_history, support
 
 
 def skip_baseline_rejection(source, head):
     """Replay the shard skip rule. Join and this precheck share that function."""
     lines = policy_history.skip_blob_precheck(source, head)
+    if not isinstance(lines, list) or not all(isinstance(line, str) for line in lines):
+        raise TypeError("跳过用例基线结果格式无效")
     if not lines:
         return None
     return False, "skip baseline rejects the head: " + " ".join(lines)
@@ -46,7 +49,7 @@ def precheck(source, base, head):
                 return rejected
             return True, "owner-signed source inputs bound; runtime admission still required"
         support.admit_signed_default_branch(source, head)
-    except support.EvidenceUnavailable:
+    except (support.EvidenceUnavailable, json.JSONDecodeError, UnicodeError):
         raise
     except ValueError as error:
         signature_error = error
@@ -58,22 +61,31 @@ def precheck(source, base, head):
     return True, "signed default-branch commit admitted"
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", choices=["yueops"], required=True)
     parser.add_argument("--source", type=Path, default=ROOT.parent / "yueops")
     parser.add_argument("--base", required=True)
     parser.add_argument("--head", required=True)
-    args = parser.parse_args()
+    parser.add_argument("--summary", choices=("json", "text"), help="输出不含原始证据的准入根因摘要")
+    args = parser.parse_args(argv)
     try:
         accepted, reason = precheck(args.source, args.base, args.head)
-    except (ValueError, OSError, subprocess.CalledProcessError, KeyError, TypeError):
+    except (ValueError, OSError, subprocess.SubprocessError, LookupError, TypeError, RecursionError):
         print("ADMISSION_ERROR: invalid commits, missing local history or unreadable policy", file=sys.stderr)
+        if args.summary:
+            print(render_summary(args.summary, "error", {"input": 1}))
         return 2
     if not accepted:
-        rejection(reason)
+        cause = admission_cause(reason)
+        try:
+            rejection(reason, concise=bool(args.summary))
+        except (OSError, ValueError):
+            print("ADMISSION_ERROR: 无法写入准入拒绝记录", file=sys.stderr)
+        if args.summary:
+            print(render_summary(args.summary, "rejected", {cause: 1}))
         return 1
-    print("ADMISSION_ACCEPTED: " + reason)
+    print(render_summary(args.summary, "accepted", {}) if args.summary else "ADMISSION_ACCEPTED: " + reason)
     return 0
 
 
