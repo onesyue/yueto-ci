@@ -38,6 +38,10 @@ def run_(run_id, days, status="completed", sha=None, updated=None):
             "run_started_at": ago(days), "updated_at": ago(days if updated is None else updated)}
 
 
+def verified(run_id, days, workflow_id, **kwargs):
+    return {**run_(run_id, days, **kwargs), "workflow_id": workflow_id, "conclusion": "success"}
+
+
 def artifact(art_id, days, run_id=None, sha=None):
     return {"id": art_id, "created_at": ago(days), "updated_at": ago(days), "expired": False,
             "workflow_run": {"id": run_id, "head_sha": sha or (f"{run_id:040x}" if run_id else None)}}
@@ -80,6 +84,9 @@ class FakeGitHub:
                 return 200, {}, json.dumps(body).encode()
             if path.startswith(f"{base}/{kind}/") and method == "DELETE":
                 item_id = int(path.rsplit("/", 1)[1])
+                if kind == "runs":  # GitHub also removes the run's artifacts.
+                    self.artifacts = {i: a for i, a in self.artifacts.items()
+                                      if a.get("workflow_run", {}).get("id") != item_id}
                 return (204, {}, b"") if store.pop(item_id, None) else (404, {}, b'{"message":"Not Found"}')
         return 404, {}, b'{"message":"unrouted"}'
 
@@ -99,7 +106,7 @@ class Env:
 
 class ActionsRetention(unittest.TestCase):
     def test_summary_is_one_redacted_object_for_prune_preview_and_snapshot(self):
-        run = run_(654321, 60, sha=SHA_A)
+        run = {**run_(654321, 60, sha=SHA_A), "workflow_id": 123456, "conclusion": "failure"}
         fake = FakeGitHub(runs=[run])
         env = Env(fake)
         with patch("sys.stdin", io.StringIO(json.dumps({"now": ago(0), "runs": [run]}))):
@@ -117,7 +124,7 @@ class ActionsRetention(unittest.TestCase):
             obj = json.loads(raw)
             self.assertTrue(obj["ok"])
             self.assertEqual(obj["would_delete" if obj["dry_run"] else "deleted"]["runs"], 1)
-            for private in (TOKEN, REPO, SHA_A, "654321", ago(0)):
+            for private in (TOKEN, REPO, SHA_A, "654321", "123456", ago(0)):
                 self.assertNotIn(private, raw)
 
     def test_summary_redacts_configuration_errors_and_remote_messages(self):
@@ -141,10 +148,11 @@ class ActionsRetention(unittest.TestCase):
         self.assertFalse(fake.calls)
 
     def test_corrupt_run_listing_never_authorizes_artifact_deletion(self):
-        for body in (b"", b"{", b"null", b"[]", b"{}", b'{"workflow_runs":null}',
-                     b'{"workflow_runs":{}}', b'{"workflow_runs":[null]}', b'{"workflow_runs":[{}]}',
-                     b'{"workflow_runs":[{"id":true}]}', b'{"workflow_runs":[{"id":1},{"id":1}]}',
-                     b'{"workflow_runs":[],"total_count":1}'):
+        for body in (b"", b"{", b"null", b"[]", b"{}", b'{"workflow_runs":null,"total_count":0}',
+                     b'{"workflow_runs":{},"total_count":0}', b'{"workflow_runs":[null],"total_count":1}',
+                     b'{"workflow_runs":[{}],"total_count":1}', b'{"workflow_runs":[{"id":true}],"total_count":1}',
+                     b'{"workflow_runs":[{"id":1},{"id":1}],"total_count":2}',
+                     b'{"workflow_runs":[]}', b'{"workflow_runs":[],"total_count":1}'):
             with self.subTest(body=body):
                 fake = FakeGitHub(artifacts=[artifact(1, 90, 10)])
                 fake.canned[("GET", f"/repos/{REPO}/actions/runs")] = [(200, {}, body)]
@@ -204,6 +212,80 @@ class ActionsRetention(unittest.TestCase):
                     self.assertEqual((code, out), (2, ""))
         self.assertFalse(fake.calls)
 
+    def test_latest_success_and_latest_available_artifact_are_independent_floors(self):
+        runs = [verified(1, 100, 42, updated=35), verified(2, 60, 42), verified(3, 80, 42),
+                {**verified(4, 31, 42), "conclusion": "failure"}, verified(5, 75, 43),
+                verified(6, 75, 43), verified(7, 70, 44), verified(8, 2, 44),
+                {**run_(9, 90), "conclusion": "success"}]
+        artifacts = [{**artifact(11, 60, 2), "expired": True},
+                     {**artifact(12, 80, 3), "size_in_bytes": 0}, artifact(13, 31, 4),
+                     artifact(14, 75, 5), artifact(15, 75, 6), artifact(16, 76, 6),
+                     artifact(17, 70, 7), artifact(18, 2, 8), artifact(19, 90, 9)]
+        fake = FakeGitHub(runs, artifacts)
+        with patch("sys.stdin", io.StringIO(json.dumps({"now": ago(0), "runs": runs, "artifacts": artifacts}))):
+            code, out = Env(fake).main("--json")
+        self.assertEqual(code, 0, out)
+        self.assertFalse(fake.calls)
+        plan = json.loads(out)
+        self.assertEqual([d["id"] for d in plan["runs"]["decisions"] if d["action"] == "would-delete"],
+                         [2, 4, 5, 7])
+        self.assertEqual([d["id"] for d in plan["artifacts"]["decisions"] if d["action"] == "would-delete"],
+                         [11, 13, 14, 17])
+        code, preview = Env(fake).main("--dry-run")
+        self.assertEqual(code, 0, preview)
+        self.assertEqual(json.loads(preview.splitlines()[-1])["impact"], plan["impact"])
+        self.assertFalse(any(method == "DELETE" for method, _ in fake.calls))
+        code, out = Env(fake).main()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(set(fake.runs), {1, 3, 6, 8, 9})
+        self.assertEqual(set(fake.artifacts), {12, 15, 16, 18, 19})
+
+    def test_impact_groups_age_and_bytes_after_budget_without_echoing_names(self):
+        runs = [verified(1, 100, 50), verified(2, 30, 50), verified(3, 5, 51)]
+        artifacts = [{**artifact(4, 100, 1), "size_in_bytes": 1024, "name": TOKEN},
+                     {**artifact(5, 90, 1), "size_in_bytes": 0},
+                     {**artifact(6, 60, 1), "size_in_bytes": 27},
+                     {**artifact(7, 30, 2), "size_in_bytes": True},
+                     {**artifact(8, 5, 3), "size_in_bytes": -1},
+                     {**artifact(9, 2, 3), "created_at": None}]
+        snapshot = {"now": ago(0), "runs": runs, "artifacts": artifacts}
+        fake = FakeGitHub()
+        with patch("sys.stdin", io.StringIO(json.dumps(snapshot))):
+            code, raw = Env(fake).main("--json", "--max-deletes", "2")
+        self.assertEqual(code, 0, raw)
+        self.assertFalse(fake.calls)
+        self.assertNotIn(TOKEN, raw)
+        plan = json.loads(raw)
+        impact = plan["impact"]
+        self.assertEqual(impact["totals"]["would_delete"],
+                         {"runs": 0, "artifacts": 2, "artifact_bytes": 1024, "unknown_size_artifacts": 0})
+        self.assertEqual(impact["totals"]["deferred"]["artifact_bytes"], 27)
+        self.assertEqual(impact["totals"]["kept"]["unknown_size_artifacts"], 3)
+        groups = impact["by_workflow"]
+        self.assertEqual(groups["50"][">90d"]["would_delete"]["artifact_bytes"], 1024)
+        self.assertEqual(groups["50"]["30-90d"]["would_delete"]["artifacts"], 1)
+        self.assertEqual(groups["50"]["7-30d"]["kept"]["runs"], 1)
+        self.assertEqual(groups["51"]["<=7d"]["kept"]["runs"], 1)
+        self.assertEqual(groups["51"]["unknown"]["kept"]["artifacts"], 1)
+        self.assertEqual(plan["runs"]["decisions"][0]["reason"], "artifact-protected")
+
+    def test_missing_dates_and_unknown_parent_never_allow_indirect_removal(self):
+        runs = [{**verified(1, 40, 8), "created_at": None}, verified(2, 50, 8), run_(3, 60)]
+        artifacts = [artifact(1, 40, 1), {**artifact(2, 60, 3), "created_at": None},
+                     artifact(3, 50, 404)]
+        fake = FakeGitHub(runs, artifacts)
+        code, out = Env(fake).main()
+        self.assertEqual(code, 0, out)
+        self.assertFalse(any(method == "DELETE" for method, _ in fake.calls))
+
+    def test_deferred_or_failed_artifact_delete_cannot_be_bypassed_by_run_delete(self):
+        fake = FakeGitHub([run_(1, 60), run_(2, 70)], [artifact(4, 70, 2), artifact(3, 60, 1)])
+        fake.canned[("DELETE", f"/repos/{REPO}/actions/artifacts/3")] = [(422, {}, b"{}")]
+        code, out = Env(fake).main("--max-deletes", "1")
+        self.assertEqual(code, 1, out)
+        self.assertEqual(set(fake.runs), {1, 2})
+        self.assertEqual(set(fake.artifacts), {3, 4})
+
     def test_malformed_timestamps_and_cache_refs_are_kept(self):
         module = load()
         for value in ("", "2020-04-31T10:00:00Z", "2020-01-01", "2020-01-01T00:00:00+01:75", 17):
@@ -255,6 +337,30 @@ class ActionsRetention(unittest.TestCase):
         code, out = Env(fake).main()
         self.assertEqual(code, 0, out)
         self.assertEqual(fake.runs, {})
+
+    def test_floor_uses_all_pages_including_recent_runs_beyond_filtered_search_limit(self):
+        runs = [verified(1, 60, 78)] + [verified(i, 90, 77) for i in range(2, 1001)]
+        runs.extend([verified(1001, 31, 77), verified(1002, 1, 78)])
+        artifacts = [artifact(i, 90, i) for i in range(1, 1001)]
+        artifacts.extend([artifact(1001, 31, 1001), artifact(1002, 1, 1002)])
+        fake = FakeGitHub(runs, artifacts)
+        code, out = Env(fake).main("--max-rounds", "1")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(set(fake.runs), {1001, 1002})
+        self.assertEqual(set(fake.artifacts), {1001, 1002})
+
+    def test_incomplete_or_inconsistent_second_page_stops_before_any_delete(self):
+        module = load()
+        for kind, key in (("runs", "workflow_runs"), ("artifacts", "artifacts")):
+            for count, ids in ((3, []), (4, [3]), (3, [1]), (3, [3, 4])):
+                with self.subTest(kind=kind, count=count, ids=ids), patch.object(module, "PER_PAGE", 2):
+                    fake = FakeGitHub([run_(8, 70)], [artifact(9, 70, 8)])
+                    fake.canned[("GET", f"/repos/{REPO}/actions/{kind}")] = [
+                        (200, {}, json.dumps({"total_count": total, key: [{"id": i} for i in page]}).encode())
+                        for total, page in ((3, [1, 2]), (count, ids))]
+                    code, out = Env(fake).main(module=module)
+                    self.assertEqual(code, 1, out)
+                    self.assertFalse(any(method == "DELETE" for method, _ in fake.calls))
 
     def test_dry_run_deletes_nothing(self):
         fake = FakeGitHub(runs=[run_(1, 90)], artifacts=[artifact(2, 90, 1)], caches=[cache(3, 30)])
