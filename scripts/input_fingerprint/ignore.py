@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import re
 
+from .constants import Unknown
+
+
 def _clean(pattern: str) -> str:
     """filepath.Clean + ToSlash + strip one leading '/', like moby/patternmatcher."""
     absolute = pattern.startswith("/")
@@ -21,14 +24,19 @@ def _clean(pattern: str) -> str:
     return "/".join(parts) or "."
 
 
-def _pattern_regex(pattern: str) -> re.Pattern[str]:
-    """Port of moby/patternmatcher Pattern.compile (unix separator)."""
+def _pattern_regex(pattern: str, *, recursive: bool = True) -> re.Pattern[str]:
+    """Translate Unix globs. Only ignore rules give ** recursive semantics."""
+    # Moby matches a leading ** followed by a literal suffix at any depth.
+    if recursive and pattern.startswith("**") and not pattern.startswith("**/") and not any(
+        ch in pattern[2:] for ch in "*?[\\"
+    ):
+        return re.compile(".*" + re.escape(pattern[2:]) + r"\Z", re.DOTALL)
     out = "^"
     i = 0
     while i < len(pattern):
         ch = pattern[i]
         if ch == "*":
-            if i + 1 < len(pattern) and pattern[i + 1] == "*":
+            if recursive and pattern.startswith("**", i):
                 i += 1
                 if i + 1 < len(pattern) and pattern[i + 1] == "/":
                     i += 1
@@ -40,22 +48,41 @@ def _pattern_regex(pattern: str) -> re.Pattern[str]:
                 out += "[^/]*"
         elif ch == "?":
             out += "[^/]"
-        elif ch in ".+()|{}$":
-            out += "\\" + ch
         elif ch == "\\":
-            if i + 1 < len(pattern):
+            i += 1
+            if i == len(pattern):
+                raise Unknown("trailing escape in glob pattern")
+            out += re.escape(pattern[i])
+        elif ch == "[":
+            i += 1
+            out += "["
+            if pattern.startswith("^", i):
+                out += "^"
                 i += 1
-                out += "\\" + pattern[i]
-            else:
-                out += "\\\\"
-        elif ch in "[]":
-            out += ch
-        elif ch == "^":
-            out += "\\^"
+            start = i
+            while i < len(pattern) and pattern[i] != "]":
+                if pattern[i] == "\\":
+                    i += 1
+                    if i == len(pattern):
+                        raise Unknown("trailing escape in character class")
+                    out += re.escape(pattern[i])
+                elif pattern[i] == "-":
+                    if i == start or pattern.startswith("]", i + 1):
+                        raise Unknown("invalid glob range")
+                    out += "-"
+                else:
+                    out += re.escape(pattern[i])
+                i += 1
+            if i == start or i == len(pattern):
+                raise Unknown("empty or unterminated glob character class")
+            out += "]"
         else:
-            out += ch
+            out += re.escape(ch)
         i += 1
-    return re.compile(out + "$")
+    try:
+        return re.compile(out + r"\Z", re.DOTALL)
+    except re.error as exc:
+        raise Unknown("invalid glob pattern") from exc
 
 
 class IgnoreRules:
@@ -65,19 +92,28 @@ class IgnoreRules:
         self.patterns: list[tuple[bool, re.Pattern[str]]] = []
 
     @classmethod
-    def parse(cls, text: str) -> "IgnoreRules":
+    def parse(cls, text: str) -> IgnoreRules:
         rules = cls()
-        for raw in text.splitlines():
+        for number, raw in enumerate(text.removeprefix("\ufeff").split("\n"), 1):
+            if "\x00" in raw:
+                raise Unknown(f"ignore line {number}: NUL byte")
+            if raw.startswith("#"):
+                continue
             line = raw.strip()
-            if not line or line.startswith("#"):
+            if not line:
                 continue
             negate = line.startswith("!")
             if negate:
                 line = line[1:].strip()
+                if not line:
+                    raise Unknown(f"ignore line {number}: empty negation")
             cleaned = _clean(line)
             if cleaned == ".":
                 continue
-            rules.patterns.append((negate, _pattern_regex(cleaned)))
+            try:
+                rules.patterns.append((negate, _pattern_regex(cleaned)))
+            except Unknown as exc:
+                raise Unknown(f"ignore line {number}: {exc}") from exc
         return rules
 
     def ignored(self, path: str) -> bool:

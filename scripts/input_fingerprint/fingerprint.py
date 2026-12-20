@@ -29,6 +29,7 @@ from .dockerfile import parse_dockerfile, selected
 from .ignore import IgnoreRules, _clean
 from .tree import GitHubTree, LocalGit
 
+
 def _digest(payload: object) -> str:
     raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     return "sha256:" + hashlib.sha256(raw.encode()).hexdigest()
@@ -75,8 +76,22 @@ def _ui_scope(entry: dict) -> str | None:
         raise Unknown(str(exc)) from exc
 
 
-def compute(source, rev: str, entry: dict) -> dict:
-    """Return {"fingerprint", "files", ...} or {"unknown": reason, ...}."""
+def _control_blob(source, tree: dict, path: str) -> bytes:
+    # A symlink blob contains its target name, never the bytes of that file.
+    mode, kind, oid = tree[path]
+    if mode == "120000":
+        raise Unknown(f"{path} is a symlink")
+    if kind != "blob" or mode not in ("100644", "100755"):
+        raise Unknown(f"{path} is not a regular file")
+    return source.blob(oid)
+
+
+def compute(source, rev: str, entry: dict, *, details: bool = False) -> dict:
+    """Return the input fingerprint or an unknown reason.
+
+    Set details for diff() to retain control object IDs and context rows.
+    These are never added to either hash or the default result.
+    """
     result: dict = {"schema": SCHEMA, "service": entry["service"], "revision": rev}
     try:
         if entry.get("context", ".") != ".":
@@ -85,13 +100,15 @@ def compute(source, rev: str, entry: dict) -> dict:
         tree = source.entries(rev)
         if dockerfile not in tree:
             raise Unknown(f"{dockerfile} not present at {rev[:12]}")
-        facts = parse_dockerfile(source.blob(tree[dockerfile][2]).decode("utf-8"))
+        facts = parse_dockerfile(_control_blob(source, tree, dockerfile).decode("utf-8"))
         result["caveats"] = facts.caveats
         if facts.problems:
             raise Unknown("; ".join(facts.problems))
         specific = dockerfile + ".dockerignore"
         ignore_path = specific if specific in tree else (".dockerignore" if ".dockerignore" in tree else "")
-        rules = IgnoreRules.parse(source.blob(tree[ignore_path][2]).decode("utf-8")) if ignore_path else IgnoreRules()
+        rules = IgnoreRules()
+        if ignore_path:
+            rules = IgnoreRules.parse(_control_blob(source, tree, ignore_path).decode("utf-8"))
         docker_dir = dockerfile.rpartition("/")[0]
         dead = sorted(
             p for p in tree
@@ -100,8 +117,15 @@ def compute(source, rev: str, entry: dict) -> dict:
         )
         attributes = sorted(p for p in tree if p.rsplit("/", 1)[-1] == ".gitattributes")
         for attr in attributes:
-            if re.search(rb"(^|\s)filter=", source.blob(tree[attr][2])):
+            if re.search(rb"(^|\s)filter=", _control_blob(source, tree, attr)):
                 raise Unknown(f"{attr} declares a checkout filter")
+        # Git records the link itself, but never lists its target's children
+        # under the link path. A second valid COPY could mask that omission.
+        for src in facts.sources:
+            for parent in PurePosixPath(src).parents:
+                path = str(parent)
+                if path in tree and tree[path][0] == "120000" and not rules.ignored(path):
+                    raise Unknown(f"build source traverses symlink {path}")
         files = sorted(
             [path, tree[path][0], tree[path][2]]
             for path in tree
@@ -156,8 +180,13 @@ def compute(source, rev: str, entry: dict) -> dict:
             file_count=len(files),
             files=files,
         )
+        if details:
+            result["metadata"] = {k: payload[k] for k in ("dockerfile", "ignore", "gitattributes")}
+            result["context_files"] = context_rows
     except Unknown as exc:
         result["unknown"] = str(exc)
+    except UnicodeError:
+        result["unknown"] = "invalid UTF-8 in a build input path, Dockerfile or ignore file"
     return result
 
 
@@ -247,6 +276,64 @@ def changed_paths(base: dict, head: dict) -> list[str]:
     a = {p: (m, o) for p, m, o in base.get("files", [])}
     b = {p: (m, o) for p, m, o in head.get("files", [])}
     return sorted(p for p in a.keys() | b.keys() if a.get(p) != b.get(p))
+
+
+def explain(snapshot: dict) -> dict:
+    """Summarize a compute() result without file contents or ARG defaults."""
+    fields = (
+        "schema", "service", "revision", "fingerprint", "context_tree", "unknown",
+        "file_count", "context_count", "dockerfile", "ignore_file", "metadata",
+        "sources", "base_images",
+    )
+    summary = {key: snapshot[key] for key in fields if key in snapshot}
+    if "build_args" in snapshot:
+        summary["build_arg_names"] = [name for name, _ in snapshot["build_args"]]
+    return summary
+
+
+def _file_diff(before: list, after: list) -> dict:
+    a = {p: (mode, oid) for p, mode, oid in before}
+    b = {p: (mode, oid) for p, mode, oid in after}
+    common = sorted(a.keys() & b.keys())
+    return {
+        "added": sorted(b.keys() - a.keys()),
+        "removed": sorted(a.keys() - b.keys()),
+        "modified": [p for p in common if a[p][1] != b[p][1]],
+        "mode_changed": [p for p in common if a[p][0] != b[p][0]],
+    }
+
+
+def diff(base: dict, head: dict) -> dict:
+    """Explain both COPY-scoped comparison and context-only reuse misses."""
+    inputs = compare(base, head)
+    reasons = []
+    result = {
+        "inputs": inputs, "context": "unknown", "reasons": reasons,
+        "base": explain(base), "head": explain(head),
+    }
+    if inputs == "unknown":
+        reasons.append("unknown")
+        return result
+    if inputs == "changed":
+        if "metadata" in base and "metadata" in head:
+            for key in ("dockerfile", "ignore", "gitattributes"):
+                if base["metadata"][key] != head["metadata"][key]:
+                    reasons.append(key)
+        for key in ("sources", "base_images", "build_args", "files"):
+            if base.get(key) != head.get(key):
+                reasons.append(key)
+        if not reasons:
+            reasons.append("fingerprint")
+    if "context_tree" in base and "context_tree" in head:
+        if base["context_tree"] != head["context_tree"]:
+            reasons.append("context_tree")
+            result["context"] = "changed"
+        else:
+            result["context"] = "unchanged"
+    for key in ("files", "context_files"):
+        if key in base and key in head:
+            result[key] = _file_diff(base[key], head[key])
+    return result
 
 
 def verdict(inputs: str, recipe_state: str) -> str:
@@ -455,3 +542,62 @@ def feedback_command(args: argparse.Namespace) -> int:
         handle.write("\n")
     print(f"affected-feedback: {value['status']}; preliminary only; full gate required")
     return 3 if value["status"] == "UNKNOWN" else 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Local diagnostics, independent of the CI and release CLI contracts."""
+    parser = argparse.ArgumentParser(
+        description="Explain a build input fingerprint or diff it against --base.",
+        epilog="Exit 0 for success or no change, 1 for input or context changes, 3 for unknown.",
+    )
+    parser.add_argument("--repo", default=".", help="local Git checkout")
+    parser.add_argument("--service", required=True)
+    parser.add_argument("--services", type=Path, help="alternate services.json")
+    parser.add_argument("--head", "--rev", default="HEAD", help="revision to explain (default HEAD)")
+    parser.add_argument("--base", help="compare this revision with --head")
+    parser.add_argument("--json", action="store_true", help="emit one JSON object")
+    args = parser.parse_args(argv)
+    try:
+        entry = load_services(args.services)[args.service]
+    except KeyError:
+        parser.error(f"unknown service {args.service}")
+    except (OSError, ValueError, TypeError) as exc:
+        parser.error(f"cannot load services file: {exc}")
+    if not isinstance(entry.get("dockerfile"), str) or not entry["dockerfile"].strip():
+        parser.error(f"missing Dockerfile path for service {args.service}")
+    git = LocalGit(args.repo)
+
+    def snapshot(rev: str) -> dict:
+        try:
+            return compute(git, git.resolve(rev), entry, details=True)
+        except Unknown as exc:
+            return {"service": args.service, "revision": rev, "unknown": str(exc)}
+
+    head = snapshot(args.head)
+    if args.base is None:
+        report = explain(head)
+        code = 3 if "unknown" in report else 0
+    else:
+        report = diff(snapshot(args.base), head)
+        code = 3 if report["inputs"] == "unknown" else int(bool(report["reasons"]))
+    if args.json:
+        print(json.dumps(report, indent=2, sort_keys=True))
+    elif args.base is None:
+        for key, value in report.items():
+            print(f"{key}: {value}")
+    else:
+        print(f"{args.service} inputs: {report['inputs']}, context: {report['context']}")
+        for side in ("base", "head"):
+            if "unknown" in report[side]:
+                print(f"{side}: {report[side]['unknown']}")
+        for reason in report["reasons"]:
+            print(f"  {reason}")
+        for key in ("files", "context_files"):
+            for change, paths in report.get(key, {}).items():
+                for path in paths:
+                    print(f"  {key} {change}: {path!r}")
+    return code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
