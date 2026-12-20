@@ -14,7 +14,7 @@ def load_artifact(path, status=None, *, key="load"):
     require(not path.is_symlink(), "symlink artifact")
     if not path.exists():
         status[key] = "missing"
-        raise ValueError("missing artifact")
+        raise ValueError(f"missing artifact: {path.name}")
     require(path.is_file(), "invalid artifact")
     try:
         value = source_evidence.decode_json(path.read_bytes())
