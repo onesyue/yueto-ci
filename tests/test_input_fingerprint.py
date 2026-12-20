@@ -92,6 +92,66 @@ class FingerprintTest(unittest.TestCase):
         self.assertEqual(proc.stderr, "")
         return json.loads(proc.stdout)
 
+    def local_cli(self, command: str, *args: str, code: int = 0, entries=None, seed="1") -> str:
+        services = self.repo / "private-services.json"
+        services.write_text(json.dumps([ENTRY] if entries is None else entries), encoding="utf-8")
+        proc = subprocess.run(
+            [sys.executable, str(ROOT / "scripts/input-fingerprint.py"), command,
+             "--repo", str(self.repo), "--service", "app", "--services", str(services), *args],
+            env={**self.env, "PYTHONHASHSEED": seed}, cwd=ROOT, capture_output=True,
+            check=False, text=True, timeout=30,
+        )
+        self.assertEqual(proc.returncode, code, (proc.stdout, proc.stderr))
+        if "--summary" in args or proc.stdout:
+            self.assertEqual(proc.stderr, "")
+        if "--summary" in args:
+            self.assertEqual(len(proc.stdout.splitlines()), 1)
+            for private in ("app", self.base, str(self.repo), "private", "sha256:", "Dockerfile", "src/"):
+                self.assertNotIn(private, proc.stdout)
+        return proc.stdout
+
+    def test_local_compute_summary_is_deterministic_and_omits_build_inputs(self) -> None:
+        self.write("Dockerfile", "FROM scratch\nARG KEY=private-default\nCOPY src/ /app/\n")
+        self.write("src/private-name\n新", "secret")
+        self.commit()
+        args = ("compute", "--rev", "HEAD", "--files")
+        original = json.loads(self.local_cli(*args))
+        self.assertIn("private-default", str(original["build_args"]))
+        summary = self.local_cli(*args, "--summary", "json")
+        self.assertEqual(json.loads(summary), {"inputs": "known", "file_count": 3,
+                                              "context_count": original["context_count"]})
+        self.write("src/file", "uncommitted")
+        reordered = [dict(reversed(list(ENTRY.items())))]
+        self.assertEqual(summary, self.local_cli(*args, "--summary", "json", entries=reordered, seed="222"))
+        self.assertEqual(original, json.loads(self.local_cli(*args, seed="333")))
+
+    def test_local_compare_summary_distinguishes_empty_diff_mode_and_unknown(self) -> None:
+        args = ("compare", "--base", self.base, "--head", "HEAD", "--summary", "json")
+        unchanged = json.loads(self.local_cli(*args))
+        self.assertEqual((unchanged["inputs"], unchanged["changed_path_count"]), ("unchanged", 0))
+        self.git("update-index", "--chmod=+x", "src/file")
+        self.commit()
+        changed = json.loads(self.local_cli(*args, code=1))
+        self.assertEqual((changed["inputs"], changed["changed_path_count"]), ("changed", 1))
+        legacy = json.loads(self.local_cli(*args[:-2], code=1))
+        self.assertEqual(legacy["changed_paths"], ["src/file"])
+        self.write(".dockerignore", "src/\n")
+        self.commit()
+        unknown = json.loads(self.local_cli(*args, code=3))
+        self.assertEqual((unknown["inputs"], unknown["changed_path_count"]), ("unknown", None))
+        self.assertEqual(unknown["head"], {"inputs": "unknown"})
+        invalid = ("compare", "--base", "private-ref", "--head", "private-ref", "--summary", "json")
+        self.assertEqual(json.loads(self.local_cli(*invalid, code=3))["inputs"], "unknown")
+        self.assertEqual(self.local_cli(*invalid[:-2], code=1), "")
+
+    def test_local_summary_rejects_missing_or_ambiguous_service_metadata(self) -> None:
+        other = {**ENTRY, "dockerfile": "private"}
+        self.assertEqual(self.local_cli("compute", "--rev", "HEAD", entries=[{}], code=1), "")
+        for entries in ([], [{}], [None], [{"service": "app"}], [ENTRY, other], [other, ENTRY]):
+            with self.subTest(entries=entries):
+                raw = self.local_cli("compute", "--rev", "HEAD", "--summary", "json", code=2, entries=entries)
+                self.assertEqual(json.loads(raw), {"ok": False, "reason": "configuration"})
+
     def test_explain_and_diff_separate_context_from_selected_files(self) -> None:
         base = fp.compute(self.source, self.base, ENTRY)
         self.assertNotIn("context_files", base)

@@ -85,21 +85,82 @@ from input_fingerprint.shadow import (
 from input_fingerprint.tree import GitHubTree, LocalGit
 from input_fingerprint.reuse import confirm_provenance_command, reuse_plan_command
 
+
+def _summary_entry(path: Path | None, service: str) -> dict:
+    # A repeated service must not silently select a different Dockerfile when
+    # the same catalogue is reordered.
+    entries = json.loads((path or ROOT / "services.json").read_text(encoding="utf-8"))
+    if not isinstance(entries, list):
+        raise TypeError("invalid services file")
+    matches = []
+    for entry in entries:
+        if not isinstance(entry, dict) or not isinstance(entry.get("service"), str):
+            raise TypeError("invalid service entry")
+        if entry["service"] == service:
+            matches.append(entry)
+    if len(matches) != 1:
+        raise ValueError("missing or duplicate service")
+    dockerfile = matches[0].get("dockerfile")
+    if not isinstance(dockerfile, str) or not dockerfile.strip():
+        raise ValueError("missing Dockerfile path")
+    return matches[0]
+
+
+def _counts(snapshot: dict) -> dict:
+    if "unknown" in snapshot:
+        return {"inputs": "unknown"}
+    return {"inputs": "known", "file_count": snapshot["file_count"], "context_count": snapshot["context_count"]}
+
+
+def _local_summary(args: argparse.Namespace) -> int:
+    try:
+        entry = _summary_entry(args.services, args.service)
+    except (OSError, TypeError, ValueError, RecursionError):
+        print(json.dumps({"ok": False, "reason": "configuration"}, sort_keys=True))
+        return 2
+    git = LocalGit(args.repo)
+
+    def snapshot(rev: str) -> dict:
+        try:
+            return compute(git, git.resolve(rev), entry)
+        except (Unknown, OSError, ValueError):
+            return {"unknown": "cannot read local revision"}
+
+    if args.cmd == "compute":
+        out = snapshot(args.rev)
+        print(json.dumps(_counts(out), sort_keys=True))
+        return 3 if "unknown" in out else 0
+
+    base = snapshot(args.base)
+    head = base if args.head == args.base else snapshot(args.head)
+    state = compare(base, head)
+    print(json.dumps({
+        "inputs": state, "base": _counts(base), "head": _counts(head),
+        "changed_path_count": len(changed_paths(base, head)) if state != "unknown" else None,
+    }, sort_keys=True))
+    return {"unchanged": 0, "changed": 1}.get(state, 3)
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    argv = sys.argv[1:] if argv is None else argv
+    summary = any(arg.partition("=")[0] == "--summary" for arg in argv)
+    parser = argparse.ArgumentParser(description=(__doc__ or "").split("\n\n")[0], exit_on_error=not summary)
     sub = parser.add_subparsers(dest="cmd", required=True)
-    c = sub.add_parser("compute", help="fingerprint one image at one local revision")
+    c = sub.add_parser("compute", help="fingerprint one image at one local revision", exit_on_error=not summary)
     c.add_argument("--repo", required=True)
     c.add_argument("--rev", required=True)
     c.add_argument("--service", required=True)
     c.add_argument("--services", type=Path)
     c.add_argument("--files", action="store_true", help="include the per-file list")
-    d = sub.add_parser("compare", help="compare two local revisions of one image")
+    d = sub.add_parser("compare", help="compare two local revisions of one image", exit_on_error=not summary)
     d.add_argument("--repo", required=True)
     d.add_argument("--base", required=True)
     d.add_argument("--head", required=True)
     d.add_argument("--service", required=True)
     d.add_argument("--services", type=Path)
+    for command in (c, d):
+        command.add_argument("--summary", choices=("json",),
+                             help="only print input status and counts, without paths, identifiers or build arguments")
     h = sub.add_parser("history", help="shadow verdicts for the last N first-parent commits")
     h.add_argument("--repo", required=True)
     h.add_argument("--group", required=True, help="services.json group (yueops, yueboard, yue-node)")
@@ -127,7 +188,11 @@ def main(argv: list[str] | None = None) -> int:
     v = sub.add_parser("confirm-provenance", help="exit 0 when verified provenance names the builder")
     v.add_argument("--digest", required=True)
     v.add_argument("--builder", required=True)
-    args = parser.parse_args(argv)
+    try:
+        args = parser.parse_args(argv)
+    except argparse.ArgumentError:
+        print(json.dumps({"ok": False, "reason": "configuration"}, sort_keys=True))
+        return 2
 
     if args.cmd == "feedback":
         return feedback_command(args)
@@ -137,6 +202,8 @@ def main(argv: list[str] | None = None) -> int:
         return reuse_plan_command(args)
     if args.cmd == "confirm-provenance":
         return confirm_provenance_command(args)
+    if args.cmd in ("compute", "compare") and args.summary:
+        return _local_summary(args)
     services = load_services(args.services)
     if args.cmd == "history":
         return history(args, services)

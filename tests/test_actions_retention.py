@@ -7,7 +7,7 @@ import subprocess
 import sys
 import time
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
@@ -98,6 +98,72 @@ class Env:
 
 
 class ActionsRetention(unittest.TestCase):
+    def test_summary_is_one_redacted_object_for_prune_preview_and_snapshot(self):
+        run = run_(654321, 60, sha=SHA_A)
+        fake = FakeGitHub(runs=[run])
+        env = Env(fake)
+        with patch("sys.stdin", io.StringIO(json.dumps({"now": ago(0), "runs": [run]}))):
+            code, offline = env.main("--summary", "json", "--json")
+        self.assertFalse(fake.calls)
+        self.assertEqual(code, 0)
+        code, preview = env.main("--dry-run", "--summary", "json")
+        self.assertEqual(code, 0)
+        self.assertFalse(fake.deleted("runs"))
+        code, actual = env.main("--summary", "json")
+        self.assertEqual(code, 0)
+        self.assertEqual(len(fake.deleted("runs")), 1)
+        for raw in (offline, preview, actual):
+            self.assertEqual(len(raw.splitlines()), 1)
+            obj = json.loads(raw)
+            self.assertTrue(obj["ok"])
+            self.assertEqual(obj["would_delete" if obj["dry_run"] else "deleted"]["runs"], 1)
+            for private in (TOKEN, REPO, SHA_A, "654321", ago(0)):
+                self.assertNotIn(private, raw)
+
+    def test_summary_redacts_configuration_errors_and_remote_messages(self):
+        for status, code in ((403, 1), (429, 3)):
+            fake = FakeGitHub()
+            fake.canned[("GET", f"/repos/{REPO}/actions/runs")] = [
+                (status, {"Retry-After": "99999"} if status == 429 else {}, json.dumps({"message": TOKEN}).encode())
+            ]
+            result, raw = Env(fake).main("--summary", "json")
+            self.assertEqual(result, code)
+            self.assertEqual(json.loads(raw)["reason"], "error" if code == 1 else "rate-limited")
+            self.assertNotIn(TOKEN, raw)
+        for args in (("--max-deletes", TOKEN), ("--repo", TOKEN)):
+            with redirect_stderr(io.StringIO()) as err:
+                result, raw = Env(FakeGitHub()).main("--summary", "json", *args)
+            self.assertEqual((result, err.getvalue()), (2, ""))
+            self.assertEqual(json.loads(raw), {"ok": False, "reason": "configuration"})
+        fake = FakeGitHub()
+        code, raw = Env(fake, GITHUB_TOKEN=TOKEN + "\n").main("--summary", "json")
+        self.assertEqual((code, json.loads(raw)["reason"]), (2, "configuration"))
+        self.assertFalse(fake.calls)
+
+    def test_corrupt_run_listing_never_authorizes_artifact_deletion(self):
+        for body in (b"", b"{", b"null", b"[]", b"{}", b'{"workflow_runs":null}',
+                     b'{"workflow_runs":{}}', b'{"workflow_runs":[null]}', b'{"workflow_runs":[{}]}',
+                     b'{"workflow_runs":[{"id":true}]}', b'{"workflow_runs":[{"id":1},{"id":1}]}',
+                     b'{"workflow_runs":[],"total_count":1}'):
+            with self.subTest(body=body):
+                fake = FakeGitHub(artifacts=[artifact(1, 90, 10)])
+                fake.canned[("GET", f"/repos/{REPO}/actions/runs")] = [(200, {}, body)]
+                code, out = Env(fake).main()
+                self.assertEqual(code, 1, out)
+                self.assertEqual(len(fake.calls), 1)
+        code, out = Env(FakeGitHub()).main("--summary", "json")
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)["errors"], 0)
+
+    def test_missing_protection_metadata_is_conservative(self):
+        run = run_(10, 90)
+        del run["head_sha"]
+        fake = FakeGitHub(runs=[run], artifacts=[{**artifact(1, 90), "workflow_run": []},
+                                                {**artifact(2, 90, 10), "workflow_run": {"id": 10}}])
+        code, raw = Env(fake, KEEP_SHAS=SHA_A).main("--summary", "json")
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(raw)["kept"], {"artifacts": 2, "runs": 1, "caches": 0})
+
     def test_json_snapshot_is_offline_sorted_and_budgeted(self):
         fake = FakeGitHub()
         env = Env(fake, GITHUB_TOKEN="", KEEP_SHAS=SHA_A[:7])

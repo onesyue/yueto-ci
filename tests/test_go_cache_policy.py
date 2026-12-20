@@ -111,6 +111,36 @@ class GoCachePolicyTest(unittest.TestCase):
         self.assertIn("enabled", values, "planner entry point must actually execute")
         return values
 
+    def test_cache_plan_summary_redacts_paths_keys_and_incomplete_metadata(self):
+        output = Path(self.env["GITHUB_OUTPUT"])
+        output.write_text("untouched\n")
+
+        def summary(raw, **changes):
+            env = dict(self.env, FIXTURE_GO_ENV=raw, **changes)
+            proc = subprocess.run(
+                [sys.executable, str(ROOT / "scripts/go-cache-plan.py"), "--summary", "json"],
+                cwd=self.source, env=env, text=True, capture_output=True, timeout=30, check=True,
+            )
+            self.assertEqual(proc.stderr, "")
+            self.assertEqual(len(proc.stdout.splitlines()), 1)
+            self.assertEqual(output.read_text(), "untouched\n")
+            return json.loads(proc.stdout)
+
+        raw = json.dumps(self.go_env)
+        self.assertEqual(summary(raw), {"dry_run": True, "enabled": True, "reason": "eligible"})
+        self.assertEqual(summary(raw, ImageVersion=""),
+                         {"dry_run": True, "enabled": False, "reason": "missing-runner-metadata"})
+        disabled = {"dry_run": True, "enabled": False, "reason": "metadata-unavailable"}
+        for key in self.go_env:
+            with self.subTest(missing=key):
+                self.assertEqual(summary(json.dumps({k: v for k, v in self.go_env.items() if k != key})), disabled)
+        for malformed in ("", "[", "[]", "null", json.dumps({**self.go_env, "GOARCH": " "}),
+                          json.dumps({**self.go_env, "GOFLAGS": ["private"]})):
+            with self.subTest(malformed=malformed):
+                self.assertEqual(summary(malformed), disabled)
+        del self.go_env["GOVERSION"]
+        self.assertEqual(self.plan(), {"enabled": "false"})
+
     def test_json_explains_cache_policy_without_writing_workflow_outputs(self):
         expected = self.plan()
         output = Path(self.env["GITHUB_OUTPUT"])
