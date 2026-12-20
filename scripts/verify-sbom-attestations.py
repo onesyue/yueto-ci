@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import json
 import re
 import sys
 from typing import Any
@@ -20,6 +21,7 @@ from pathlib import Path
 _SCRIPTS = str(Path(__file__).resolve().parent)
 if _SCRIPTS not in sys.path:
     sys.path.insert(0, _SCRIPTS)
+import release_pr
 from source_evidence import decode_json, evidence_decoder
 
 _CI_LIB = str(Path(__file__).resolve().parent / "lib")
@@ -40,7 +42,7 @@ def _json_documents(raw: str) -> list[Any]:
     documents: list[Any] = []
     offset = 0
     while True:
-        while offset < len(raw) and raw[offset].isspace():
+        while offset < len(raw) and raw[offset] in " \r\n\t":
             offset += 1
         if offset == len(raw):
             return documents
@@ -54,6 +56,8 @@ def _json_documents(raw: str) -> list[Any]:
 def _decode_statement(document: Any) -> dict[str, Any]:
     if not isinstance(document, dict) or not isinstance(document.get("payload"), str):
         raise ValueError("cosign output document is not a DSSE object with payload")
+    if document.get("payloadType", "application/vnd.in-toto+json") != "application/vnd.in-toto+json":
+        raise ValueError("unexpected DSSE payload type")
     try:
         payload = base64.b64decode(document["payload"], validate=True)
         statement = decode_json(payload)
@@ -84,44 +88,53 @@ def _statement_platform(
     if not isinstance(predicate, dict):
         return None
     if sbom_format == "cyclonedx":
-        if predicate.get("bomFormat") != "CycloneDX":
-            return None
-        if not isinstance(predicate.get("specVersion"), str) or not predicate["specVersion"].strip():
-            return None
-        metadata = predicate.get("metadata")
-        component = metadata.get("component") if isinstance(metadata, dict) else None
-        if not isinstance(component, dict):
-            return None
-        platform_digest = component.get("version")
-        if (
-            component.get("type") != "container"
-            or component.get("name") != image
-            or not isinstance(platform_digest, str)
-            or re.fullmatch(r"sha256:[0-9a-f]{64}", platform_digest) is None
-        ):
-            return None
+        return _cyclonedx_platform(predicate, image, digest)
+    return _spdx_platform(predicate, digest)
 
-        properties = component.get("properties")
-        if not isinstance(properties, list):
-            return {}
-        subject_digests, architectures = set(), set()
-        for prop in properties:
-            if not isinstance(prop, dict) or not isinstance(prop.get("value"), str):
-                return {}
-            if prop.get("name") == "onesyue:sbom:subject:digest":
-                subject_digests.add(prop["value"])
-            if prop.get("name") == "onesyue:sbom:platform:architecture":
-                architectures.add(prop["value"])
-        if subject_digests != {digest} or len(architectures) != 1 or not architectures <= ALLOWED_ARCHITECTURES:
-            return {}
-        return {next(iter(architectures)): platform_digest}
 
+def _cyclonedx_platform(predicate: dict, image: str, digest: str) -> dict[str, str] | None:
+    if predicate.get("bomFormat") != "CycloneDX":
+        return None
+    if not isinstance(predicate.get("specVersion"), str) or not predicate["specVersion"].strip():
+        return None
+    metadata = predicate.get("metadata")
+    component = metadata.get("component") if isinstance(metadata, dict) else None
+    if not isinstance(component, dict):
+        return None
+    platform_digest = component.get("version")
+    if (
+        component.get("type") != "container"
+        or component.get("name") != image
+        or not isinstance(platform_digest, str)
+        or re.fullmatch(r"sha256:[0-9a-f]{64}", platform_digest) is None
+    ):
+        return None
+    properties = component.get("properties")
+    if not isinstance(properties, list):
+        return {}
+    subject_digests, architectures = [], []
+    for prop in properties:
+        if not isinstance(prop, dict) or not isinstance(prop.get("value"), str):
+            return {}
+        if prop.get("name") == "onesyue:sbom:subject:digest":
+            subject_digests.append(prop["value"])
+        if prop.get("name") == "onesyue:sbom:platform:architecture":
+            architectures.append(prop["value"])
+    if subject_digests != [digest] or len(architectures) != 1 or architectures[0] not in ALLOWED_ARCHITECTURES:
+        return {}
+    return {architectures[0]: platform_digest}
+
+
+def _spdx_platform(predicate: dict, digest: str) -> dict[str, str] | None:
     if (
         not isinstance(predicate.get("spdxVersion"), str)
         or not predicate["spdxVersion"].startswith("SPDX-")
         or not predicate["spdxVersion"][5:].strip()
         or predicate.get("SPDXID") != "SPDXRef-DOCUMENT"
         or predicate.get("dataLicense") != "CC0-1.0"
+        or not isinstance(predicate.get("name"), str)
+        or not predicate["name"].strip()
+        or not isinstance(predicate.get("packages"), list)
         or not isinstance(predicate.get("documentNamespace"), str)
         or not predicate["documentNamespace"].strip()
     ):
@@ -129,23 +142,31 @@ def _statement_platform(
     comment = predicate.get("documentComment")
     if not isinstance(comment, str):
         return {}
-    markers: dict[str, set[str]] = {}
+    markers: dict[str, str] = {}
     for line in comment.splitlines():
-        if not line.startswith("onesyue:sbom:") or "=" not in line:
+        if not line.startswith("onesyue:sbom:"):
             continue
-        key, value = line.split("=", 1)
-        markers.setdefault(key, set()).add(value)
-    if markers.get("onesyue:sbom:subject:digest") != {digest}:
+        key, separator, value = line.partition("=")
+        if not separator or key in markers:
+            return {}
+        markers[key] = value
+    if markers.get("onesyue:sbom:subject:digest") != digest:
         return {}
-    platform_digests = markers.get("onesyue:sbom:platform:digest", set())
-    if len(platform_digests) != 1 or re.fullmatch(
-        r"sha256:[0-9a-f]{64}", next(iter(platform_digests))
-    ) is None:
+    platform_digest = markers.get("onesyue:sbom:platform:digest", "")
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", platform_digest):
         return {}
-    architectures = markers.get("onesyue:sbom:platform:architecture", set())
-    if len(architectures) != 1 or not architectures <= ALLOWED_ARCHITECTURES:
+    architecture = markers.get("onesyue:sbom:platform:architecture", "")
+    if architecture not in ALLOWED_ARCHITECTURES:
         return {}
-    return {next(iter(architectures)): next(iter(platform_digests))}
+    return {architecture: platform_digest}
+
+
+def _bind_platform(manifests: dict[str, str], platform: dict[str, str]) -> None:
+    (arch, manifest), = platform.items()
+    if manifests.setdefault(arch, manifest) != manifest:
+        raise ValueError(f"{arch} 平台镜像摘要不一致")
+    if len(set(manifests.values())) != len(manifests):
+        raise ValueError("不同架构使用了同一平台镜像摘要")
 
 
 def verify(
@@ -154,7 +175,7 @@ def verify(
     digest: str,
     expected: frozenset[str],
     sbom_format: str = "cyclonedx",
-) -> None:
+) -> tuple[dict[str, str], int, int]:
     if not re.fullmatch(r"ghcr\.io/onesyue/[a-z0-9][a-z0-9._-]*", image):
         raise ValueError("image must be an exact onesyue GHCR repository")
     if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
@@ -167,19 +188,18 @@ def verify(
     documents = _json_documents(raw)
     if not documents:
         raise ValueError("cosign returned no attestation documents")
-    observed: set[str] = set()
+    manifests: dict[str, str] = {}
     matched = 0
     for document in documents:
         platform = _statement_platform(
             _decode_statement(document), image, digest, sbom_format
         )
-        if platform is None:
+        if not platform:
             continue
+        _bind_platform(manifests, platform)
         matched += 1
-        # A platform scan must describe one native architecture. A combined
-        # or empty predicate cannot satisfy either platform requirement.
-        observed.update(platform)
 
+    observed = set(manifests)
     missing = sorted(expected - observed)
     unexpected = sorted(observed - expected)
     if missing or unexpected:
@@ -188,10 +208,7 @@ def verify(
             f" (missing={','.join(missing) or '-'};"
             f" unexpected={','.join(unexpected) or '-'})"
         )
-    print(
-        f"verified {sbom_format} architectures: "
-        f"{','.join(sorted(expected))} ({matched}/{len(documents)} matching statements)"
-    )
+    return manifests, matched, len(documents)
 
 
 def diagnose_bundle(bundle: Any) -> None:
@@ -201,8 +218,6 @@ def diagnose_bundle(bundle: Any) -> None:
     and sbom maps both format names to arrays of base64 DSSE payload envelopes.
     Each document in this snapshot must agree, including repeated attestations.
     """
-    import release_pr
-
     if (not isinstance(bundle, dict) or set(bundle) != {"schema", "receipt", "provenance", "sbom"}
             or type(bundle["schema"]) is not int or bundle["schema"] != 1):
         raise ValueError("证据包字段或版本无效")
@@ -211,7 +226,7 @@ def diagnose_bundle(bundle: Any) -> None:
     except release_pr.ReleasePrError:
         raise ValueError("发布回执无效") from None
     try:
-        release_pr.check_provenance(bundle["provenance"], receipt, strict_subject=True)
+        release_pr.check_provenance(bundle["provenance"], receipt)
     except release_pr.ReleasePrError:
         raise ValueError("构建来源无效或与发布回执不一致") from None
 
@@ -233,41 +248,57 @@ def diagnose_bundle(bundle: Any) -> None:
             platform = _statement_platform(statement, receipt["image"], receipt["digest"], format_name)
             if not platform:
                 raise ValueError(f"{format_name} 第 {index} 份证明无效或与回执不一致")
-            (arch, manifest), = platform.items()
-            if manifests.setdefault(arch, manifest) != manifest:
-                raise ValueError(f"{arch} 平台镜像摘要不一致")
-            observed.add(arch)
+            _bind_platform(manifests, platform)
+            observed.update(platform)
         if observed != expected:
             raise ValueError(f"{format_name} 架构集合与发布回执不一致")
-    if len(set(manifests.values())) != len(manifests):
-        raise ValueError("不同架构使用了同一平台镜像摘要")
 
 
-def _diagnose_file(args: list[str]) -> int:
+def _diagnose_file(args: list[str]) -> None:
     if len(args) != 1 or not args[0].strip() or "\0" in args[0]:
-        print("请提供一个证据包文件路径", file=sys.stderr)
-        return 1
+        raise ValueError("请提供一个证据包文件路径")
     try:
         path = Path(args[0])
         if not path.is_file():
             raise ValueError
         bundle = decode_json(path.read_bytes())
     except (OSError, ValueError):
-        print("无法读取证据包或 JSON 无效", file=sys.stderr)
-        return 1
+        raise ValueError("无法读取证据包或 JSON 无效") from None
     try:
         diagnose_bundle(bundle)
     except ValueError as exc:
-        print(f"证据包诊断失败：{exc}", file=sys.stderr)
-        return 1
-    print("离线证据包一致性检查通过，未验证签名")
-    return 0
+        raise ValueError(f"证据包诊断失败：{exc}") from None
+
+
+def _verify_stream(args: argparse.Namespace) -> None:
+    parts = [arch.strip() for arch in args.expected_architectures.split(",")]
+    expected = frozenset(parts)
+    if len(parts) != len(expected):
+        raise ValueError("duplicate expected architecture")
+    try:
+        raw = sys.stdin.buffer.read().decode("utf-8") if hasattr(sys.stdin, "buffer") else sys.stdin.read()
+    except (OSError, ValueError):
+        raise ValueError("cannot read attestation input") from None
+    manifests, matched, total = verify(raw, args.image, args.digest, expected, args.format)
+    if args.print_manifests:
+        print(json.dumps(manifests, sort_keys=True))
+    elif not args.json:
+        print(f"verified {args.format} architectures: "
+              f"{','.join(sorted(expected))} ({matched}/{total} matching statements)")
 
 
 def main() -> int:
-    if sys.argv[1:2] == ["diagnose-bundle"]:
-        return _diagnose_file(sys.argv[2:])
-    parser = argparse.ArgumentParser(epilog="离线诊断：diagnose-bundle <证据包.json>，仅检查一致性，不验证签名。")
+    argv = sys.argv[1:]
+    diagnostics = "--json" in argv
+    bundle = argv[:1] == ["diagnose-bundle"]
+    check = "bundle" if bundle else "sbom"
+    parser = argparse.ArgumentParser(
+        allow_abbrev=False, add_help=not diagnostics, exit_on_error=not diagnostics,
+        epilog="离线诊断：diagnose-bundle <证据包.json> [--json]，仅检查一致性，不验证签名。",
+    )
+    output = parser.add_mutually_exclusive_group()
+    output.add_argument("--json", action="store_true", help="输出一条脱敏的一致性检查结果")
+    output.add_argument("--print-manifests", action="store_true", help="输出各架构的镜像摘要以核对两种格式")
     parser.add_argument("--image", required=True)
     parser.add_argument("--digest", required=True)
     parser.add_argument("--expected-architectures", required=True)
@@ -276,14 +307,21 @@ def main() -> int:
         choices=tuple(PREDICATE_TYPES),
         default="cyclonedx",
     )
-    args = parser.parse_args()
-    expected = frozenset(architecture.strip() for architecture in args.expected_architectures.split(","))
     try:
-        verify(sys.stdin.read(), args.image, args.digest, expected, args.format)
+        if bundle:
+            _diagnose_file([arg for arg in argv[1:] if arg != "--json"])
+            if not diagnostics:
+                print("离线证据包一致性检查通过，未验证签名")
+        else:
+            _verify_stream(parser.parse_args(argv))
+    except argparse.ArgumentError:
+        return release_pr.verification_report(check, 2, "invalid arguments")
     except ValueError as exc:
-        print(f"SBOM attestation policy rejected input: {exc}", file=sys.stderr)
+        if diagnostics:
+            return release_pr.verification_report(check, 1, str(exc))
+        print(str(exc) if bundle else f"SBOM attestation policy rejected input: {exc}", file=sys.stderr)
         return 1
-    return 0
+    return release_pr.verification_report(check, 0) if diagnostics else 0
 
 
 if __name__ == "__main__":

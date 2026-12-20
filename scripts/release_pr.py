@@ -174,11 +174,11 @@ def load_receipt(path: str | Path) -> dict[str, str]:
     return build_receipt(_read_json(path, "promoted receipt is unreadable"))
 
 
-def check_provenance(results, receipt: dict[str, str], *, strict_subject: bool = False) -> None:
+def check_provenance(results, receipt: dict[str, str]) -> None:
     if not isinstance(results, list) or not results:
         raise ReleasePrError("provenance results are missing")
     receipt = build_receipt(receipt)
-    digest_hex = receipt["digest"][7:]
+    subject = {"name": receipt["image"], "digest": {"sha256": receipt["digest"][7:]}}
     for item in results:
         if not isinstance(item, dict):
             raise ReleasePrError("provenance result is not an object")
@@ -196,19 +196,10 @@ def check_provenance(results, receipt: dict[str, str], *, strict_subject: bool =
             raise ReleasePrError("provenance signer is not this workflow on master")
         if certificate.get("sourceRepositoryRef") != "refs/heads/master":
             raise ReleasePrError("provenance source ref is not master")
-        subjects = statement.get("subject")
-        if not isinstance(subjects, list) or not any(
-            isinstance(subject, dict)
-            and isinstance(subject.get("digest"), dict)
-            and subject["digest"].get("sha256") == digest_hex
-            for subject in subjects
-        ):
-            raise ReleasePrError("provenance subject digest differs")
-        if strict_subject and (
-            statement.get("predicateType") != PROVENANCE_PREDICATE
-            or subjects != [{"name": receipt["image"], "digest": {"sha256": digest_hex}}]
-        ):
-            raise ReleasePrError("构建来源的类型或镜像主体不匹配")
+        if statement.get("predicateType") != PROVENANCE_PREDICATE:
+            raise ReleasePrError("provenance predicate type differs")
+        if statement.get("subject") != [subject]:
+            raise ReleasePrError("provenance subject image or digest differs")
         uri = certificate.get("runInvocationURI")
         invocation = INVOCATION_RE.fullmatch(uri) if isinstance(uri, str) else None
         if invocation is None:
@@ -275,8 +266,18 @@ def cmd_check_provenance(args: argparse.Namespace) -> int:
     return 0
 
 
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="release_pr")
+def verification_report(check: str, code: int, error: str | None = None) -> int:
+    """Only pass policy messages here, never input, paths or parser exceptions."""
+    print(json.dumps({
+        "schema": 1, "check": check, "exit_code": code,
+        "status": ("consistent", "rejected", "error")[code],
+        "error": error, "release_acceptance": False, "signature_verified": False,
+    }, sort_keys=True))
+    return code
+
+
+def build_parser(*, diagnostics: bool = False) -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="release_pr", exit_on_error=not diagnostics)
     sub = parser.add_subparsers(dest="command", required=True)
 
     record = sub.add_parser("record-promoted")
@@ -302,21 +303,30 @@ def build_parser() -> argparse.ArgumentParser:
     attestation.add_argument("--digest", required=True)
     attestation.set_defaults(func=cmd_attestation)
 
-    check = sub.add_parser("check-provenance")
+    check = sub.add_parser("check-provenance", add_help=not diagnostics,
+                           allow_abbrev=False, exit_on_error=not diagnostics)
     check.add_argument("--receipt", required=True)
     check.add_argument("--attestation", required=True)
+    check.add_argument("--json", action="store_true", help="输出一条脱敏的一致性检查结果")
     check.set_defaults(func=cmd_check_provenance)
 
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    argv = sys.argv[1:] if argv is None else argv
+    diagnostics = argv[:1] == ["check-provenance"] and "--json" in argv
     try:
-        return args.func(args)
+        args = build_parser(diagnostics=diagnostics).parse_args(argv)
+        result = args.func(args)
+    except argparse.ArgumentError:
+        return verification_report("provenance", 2, "invalid arguments")
     except ReleasePrError as exc:
+        if diagnostics:
+            return verification_report("provenance", 1, str(exc))
         print(f"release-pr: {exc}", file=sys.stderr)
         return 1
+    return verification_report("provenance", result) if diagnostics else result
 
 
 if __name__ == "__main__":
