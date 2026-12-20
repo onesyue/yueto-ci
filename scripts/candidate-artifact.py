@@ -10,16 +10,21 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
+import stat
 import subprocess
+import sys
 import time
 from pathlib import Path
-import sys
 
 _CI_LIB = str(Path(__file__).resolve().parent / "lib")
 if _CI_LIB not in sys.path:
     sys.path.insert(0, _CI_LIB)
-from ci_constants import ARTIFACT_RETRY_DELAY_SECONDS, GITHUB_HTTP_TIMEOUT_SECONDS
+from ci_constants import (
+    ARTIFACT_RETRY_DELAY_SECONDS,
+    GITHUB_HTTP_TIMEOUT_SECONDS,
+)
 
 REPOSITORY = "onesyue/yueto-ci"
 RUN_ID = re.compile(r"[1-9][0-9]*")
@@ -28,9 +33,24 @@ SAFE_OUTPUT = re.compile(r"[A-Za-z0-9_.:*-]+")
 RETRYABLE = {"no handoff artifact for this run", "artifact list is unreadable"}
 
 
+def unique_object(pairs: list[tuple[str, object]]) -> dict:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate artifact JSON field")
+    return result
+
+
+def invalid_constant(_value: str) -> None:
+    raise ValueError("invalid artifact JSON number")
+
+
 def load_artifacts(path: Path | None, run_id: str) -> list:
     if path is not None:
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, encoding="utf-8") as stream:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ValueError("artifact input must be a regular file")
+            raw = json.load(stream, object_pairs_hook=unique_object, parse_constant=invalid_constant)
         if isinstance(raw, dict):
             raw = raw.get("artifacts")
         if not isinstance(raw, list):
@@ -49,18 +69,16 @@ def load_artifacts(path: Path | None, run_id: str) -> list:
     for line in proc.stdout.splitlines():
         if not line.strip():
             continue
-        page = json.loads(line)
-        if not isinstance(page, list):
+        page = json.loads(line, object_pairs_hook=unique_object, parse_constant=invalid_constant)
+        if type(page) is not list:
             raise ValueError("artifact page is not a list")
         items.extend(page)
     return items
 
 
 def _name(item: object) -> str | None:
-    if not isinstance(item, dict):
+    if type(item) is not dict:
         raise ValueError("artifact entry is not an object")
-    if item.get("expired") is True:
-        return None
     name = item.get("name")
     if not isinstance(name, str) or "\n" in name or "\r" in name:
         return None
@@ -106,6 +124,10 @@ def select(artifacts: list, *, family: str, run_id: str,
         attempt = _attempt(name, family=family, run_id=run_id, service=service)
         if attempt is None:
             continue
+        if type(item.get("expired")) is not bool:
+            raise ValueError("artifact expired flag must be a boolean")
+        if item["expired"]:
+            continue
         if name in seen:
             raise ValueError("duplicate handoff artifact")
         seen.add(name)
@@ -131,38 +153,60 @@ def emit(selected: dict[str, str]) -> None:
         print(f"{key}={value}")
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
+def resolve(args: argparse.Namespace) -> dict[str, str]:
+    if RUN_ID.fullmatch(args.run_attempt) is None:
+        raise ValueError("invalid run attempt")
+    run_attempt = int(args.run_attempt)
+    retries = 2 if args.artifacts is None else 0
+    while True:
+        try:
+            return select(load_artifacts(args.artifacts, args.run_id), family=args.family,
+                          run_id=args.run_id, run_attempt=run_attempt, service=args.service)
+        except ValueError as error:
+            if not retries or str(error) not in RETRYABLE:
+                raise
+            retries -= 1
+            time.sleep(ARTIFACT_RETRY_DELAY_SECONDS)
+
+
+def diagnostic(stage: str, code: int, **details: str) -> int:
+    print(json.dumps({"check": "candidate-artifact", "stage": stage, "ok": code == 0,
+                      "exit_code": code, "details": details}, sort_keys=True))
+    return code
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__, exit_on_error="--json" not in sys.argv[1:])
     parser.add_argument("operation", choices=("select",))
     parser.add_argument("--family", required=True, choices=("admission", "candidate"))
     parser.add_argument("--run-id", required=True)
     parser.add_argument("--run-attempt", required=True)
     parser.add_argument("--service", default=None)
     parser.add_argument("--artifacts", type=Path)
-    args = parser.parse_args()
-    if RUN_ID.fullmatch(args.run_attempt) is None:
-        raise ValueError("invalid run attempt")
-    run_attempt = int(args.run_attempt)
-    if args.artifacts is not None:
-        emit(select(load_artifacts(args.artifacts, args.run_id), family=args.family,
-                    run_id=args.run_id, run_attempt=run_attempt, service=args.service))
-        return
-    last: Exception | None = None
-    for attempt in range(1, 4):
-        try:
-            emit(select(load_artifacts(None, args.run_id), family=args.family,
-                        run_id=args.run_id, run_attempt=run_attempt, service=args.service))
-            return
-        except ValueError as error:
-            last = error
-            if str(error) not in RETRYABLE or attempt == 3:
-                break
-            time.sleep(ARTIFACT_RETRY_DELAY_SECONDS)
-    raise ValueError(str(last) if last else "no handoff artifact for this run")
+    parser.add_argument("--json", action="store_true", help="Report the selection as JSON")
+    try:
+        args = parser.parse_args()
+    except argparse.ArgumentError:
+        return diagnostic("arguments", 2, error="invalid arguments")
+    try:
+        selected = resolve(args)
+        if args.json:
+            return diagnostic(args.operation, 0, **selected)
+        emit(selected)
+        return 0
+    except (ValueError, OSError, RecursionError, subprocess.TimeoutExpired) as error:
+        if args.json:
+            if isinstance(error, (json.JSONDecodeError, UnicodeError, RecursionError)):
+                reason = "invalid artifact JSON"
+            elif isinstance(error, OSError):
+                reason = error.strerror or "artifact list is unreadable"
+            elif isinstance(error, subprocess.TimeoutExpired):
+                reason = "artifact request timed out"
+            else:
+                reason = str(error)
+            return diagnostic(args.operation, 1, error=reason)
+        raise SystemExit(f"handoff artifact refused: {error}") from error
 
 
 if __name__ == "__main__":
-    try:
-        main()
-    except (ValueError, OSError, json.JSONDecodeError) as error:
-        raise SystemExit(f"handoff artifact refused: {error}") from error
+    raise SystemExit(main())
