@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import math
 import os
 import sys
 from pathlib import Path
@@ -34,6 +35,46 @@ _CANONICAL = Path(__file__).resolve().parents[1]
 CONTRACT = _CANONICAL / "config" / "alert-chain-deadman-observer-contract.json"
 
 
+def _unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    fields = {}
+    for key, value in pairs:
+        if key in fields:
+            raise ValueError("duplicate JSON field")
+        fields[key] = value
+    return fields
+
+
+def _finite_number(raw: str) -> float:
+    number = float(raw)
+    if not math.isfinite(number):
+        raise ValueError("non-finite JSON number")
+    return number
+
+
+def parse_json_object(raw: str) -> dict:
+    """Decode deadman inputs without silently accepting ambiguous fields or infinities."""
+    payload = json.loads(
+        raw,
+        object_pairs_hook=_unique_fields,
+        parse_float=_finite_number,
+        parse_constant=_finite_number,
+    )
+    if not isinstance(payload, dict):
+        raise json.JSONDecodeError("expected a JSON object", raw, 0)
+    return payload
+
+
+def _read_config(path: Path, label: str) -> dict:
+    try:
+        payload = parse_json_object(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError) as exc:
+        raise SystemExit(f"invalid {label}") from exc
+    version = payload.get("schema_version", 1)
+    if type(version) is not int or version != 1:
+        raise SystemExit(f"invalid {label} schema version")
+    return payload
+
+
 def _ipv4(value: str) -> str:
     try:
         address = ipaddress.IPv4Address(value.strip())
@@ -45,12 +86,12 @@ def _ipv4(value: str) -> str:
 def _role_current(inventory: Path) -> str:
     if not inventory.is_file():
         raise SystemExit(f"{ENV_NAME} is unset and the host inventory is absent")
-    payload = json.loads(inventory.read_text(encoding="utf-8"))
-    if (
-        not isinstance(payload, dict)
-        or payload.get("schema_version") != 1
-        or set(payload) - {"schema_version", "roles", "anchors"}
-    ):
+    payload = _read_config(inventory, "host inventory")
+    if "schema_version" not in payload or set(payload) - {
+        "schema_version",
+        "roles",
+        "anchors",
+    }:
         raise SystemExit("historic host inventory")
     roles = payload.get("roles")
     if not isinstance(roles, list):
@@ -62,6 +103,8 @@ def _role_current(inventory: Path) -> str:
         if keys != _ROW_KEYS and keys != _ROW_KEYS_INCOMING:
             raise SystemExit("historic host inventory")
         name = row.get("name")
+        if not isinstance(name, str) or not name:
+            raise SystemExit("historic host inventory")
         if name in HISTORIC_NAMES:
             raise SystemExit("historic host name")
     matches = [row for row in roles if row.get("name") == ROLE]
@@ -82,17 +125,17 @@ def _contract_role_and_host(contract: Path) -> tuple[str | None, str | None]:
     """
     if not contract.is_file():
         return None, None
-    payload = json.loads(contract.read_text(encoding="utf-8"))
+    payload = _read_config(contract, "observer contract")
     transport = payload.get("transport")
     if not isinstance(transport, dict) or "host_name" in transport:
         raise SystemExit("deadman transport uses a historic host name")
     role = transport.get("host_role")
-    if role is not None and role != ROLE:
+    if "host_role" in transport and role != ROLE:
         raise SystemExit(f"observer contract drifted from {ROLE}")
     host = transport.get("host")
     if host is None and role is None:
         raise SystemExit(f"deadman transport.host is not {ROLE}")
-    if host is not None and not isinstance(host, str):
+    if "host" in transport and not isinstance(host, str):
         raise SystemExit(f"deadman transport.host is not {ROLE}")
     return (role if isinstance(role, str) else None, _ipv4(host) if isinstance(host, str) else None)
 
