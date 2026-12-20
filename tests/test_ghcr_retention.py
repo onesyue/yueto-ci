@@ -104,6 +104,10 @@ class FakeGhcr:
 INDEX_MEDIA = "application/vnd.oci.image.index.v1+json"
 
 
+def leaves(*ids):
+    return {digest(vid): {"schemaVersion": 2, "config": {}, "layers": []} for vid in ids}
+
+
 def index(*children, nested=()):
     """Index manifest; digests listed in ``nested`` are themselves indexes."""
     return {"mediaType": INDEX_MEDIA, "manifests": [
@@ -128,11 +132,99 @@ def deletes(fake):
 
 
 class GhcrRetention(unittest.TestCase):
+    def test_json_protects_tagged_parent_on_later_page_and_breaks_ties_by_id(self):
+        module = load()
+        module._shared.PER_PAGE = 2
+        fake = FakeGhcr({TOOLCHAIN: [version(9, 40), version(7, 40), version(5, 40),
+                                    version(1, 90, tags=[TOKEN])]},
+                        manifests={digest(1): index(digest(5))})
+        args = ("--package", TOOLCHAIN, "--package", TOOLCHAIN, "--max-deletes", "1")
+        code, out = Harness(fake).main("--json", *args, module=module)
+        self.assertEqual(code, 0, out)
+        self.assertNotIn(TOKEN, out)
+        self.assertNotIn("registry-token", out)
+        self.assertEqual(deletes(fake), [])
+        self.assertEqual(sum(path.endswith("/versions") for _, _, path, _ in fake.calls), 3)
+        self.assertEqual(json.loads(out)["decisions"][TOOLCHAIN], {
+            "kept": {"1": "tagged", "5": "child-of-kept-manifest"},
+            "would_delete": [7], "deferred": [9],
+        })
+        self.assertEqual(Harness(fake).main(*args, module=module)[0], 0)
+        self.assertEqual(deletes(fake), ["7"])
+
+    def test_keep_digest_only_requires_manifests_in_its_own_package(self):
+        fake = FakeGhcr({TOOLCHAIN: [version(1, 45)], LOCALE: [version(2, 45)]})
+        code, out = Harness(fake, KEEP_DIGESTS=digest(1)).main()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(deletes(fake), ["2"])
+        self.assertFalse(any(host == "ghcr.io" for _, host, _, _ in fake.calls))
+
+    def test_empty_and_malformed_responses_never_expose_credentials(self):
+        code, out = Harness(FakeGhcr()).main("--json")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(json.loads(out)["decisions"][LOCALE]["would_delete"], [])
+        for path, response in (
+            (f"/users/{OWNER}", (200, {}, b"[]")),
+            (f"/users/{OWNER}/packages/container/{TOOLCHAIN}", (200, {}, b'{"repository":1}')),
+            ("/token", (200, {}, b"[]")),
+            ("/token", (200, {}, b'{"token":"registry-token\\n"}')),
+            (f"/v2/{OWNER}/{TOOLCHAIN}/manifests/{digest(1)}",
+             (403, {}, json.dumps({"message": f"{TOKEN} Bearer registry-token"}).encode())),
+        ):
+            fake = FakeGhcr({TOOLCHAIN: [version(1, 45, tags=["t"]), version(2, 45)]})
+            fake.canned[("GET", path)] = [response]
+            code, out = Harness(fake).main("--json", "--package", TOOLCHAIN)
+            self.assertEqual((code, json.loads(out)["errors"]), (1, 1))
+            self.assertNotIn(TOKEN, out)
+            self.assertNotIn("registry-token", out)
+            self.assertEqual(deletes(fake), [])
+
+    def test_age_requires_valid_timestamps_and_strictly_more_than_seven_days(self):
+        edge = (NOW - timedelta(days=7)).astimezone(timezone(-timedelta(hours=5)))
+        fake = FakeGhcr({TOOLCHAIN: [
+            dict(version(1, 40), updated_at=edge.isoformat()),
+            dict(version(2, 40), updated_at=(edge - timedelta(microseconds=1)).isoformat()),
+            dict(version(3, 40), updated_at="bad"),
+            dict(version(4, 40), created_at=None),
+            dict(version(5, 40), updated_at=(edge + timedelta(microseconds=1)).isoformat()),
+        ]})
+        self.assertEqual(Harness(fake).main("--package", TOOLCHAIN)[0], 0)
+        self.assertEqual(deletes(fake), ["2"])
+
+    def test_incomplete_listing_or_metadata_blocks_the_package(self):
+        for items in (None, {}, [None], [dict(version(1, 40), metadata=[1]), version(2, 40)],
+                      [version(1, 40, tags=["keep"]), version(1, 40)],
+                      [version(1, 40, name="bad"), version(2, 40)]):
+            fake = FakeGhcr({TOOLCHAIN: []})
+            path = f"/users/{OWNER}/packages/container/{TOOLCHAIN}/versions"
+            fake.canned[("GET", path)] = [fake.reply(200, items)]
+            self.assertEqual(Harness(fake).main("--package", TOOLCHAIN)[0], 1)
+            self.assertEqual(deletes(fake), [])
+        module = load()
+        module._shared.PAGE_CAP = 1
+        fake = FakeGhcr({TOOLCHAIN: [version(i, 40) for i in range(1, 101)]})
+        self.assertEqual(Harness(fake).main("--package", TOOLCHAIN, module=module)[0], 1)
+        self.assertEqual(deletes(fake), [])
+
+    def test_missing_malformed_or_too_deep_manifest_blocks_deletion(self):
+        conflict = index(digest(2))["manifests"] + index(digest(2), nested=[digest(2)])["manifests"]
+        for manifests in ({}, {digest(1): ["bad"]}, {digest(1): {"errors": []}},
+                          {digest(1): {"mediaType": INDEX_MEDIA, "config": {}, "layers": []}},
+                          {digest(1): index(digest(2), nested=[digest(2)]), **leaves(2)},
+                          {digest(1): {"manifests": [{"digest": digest(2)}]}},
+                          {digest(1): {"manifests": conflict}}, {digest(1): {"manifests": conflict[::-1]}},
+                          {digest(1): {"manifests": [None]}}, {digest(1): index("bad")},
+                          {digest(i): index(digest(i + 1), nested=[digest(i + 1)]) for i in range(1, 4)}):
+            fake = FakeGhcr({TOOLCHAIN: [version(1, 40, tags=["keep"]), version(9, 40)]},
+                            manifests=manifests)
+            self.assertEqual(Harness(fake).main("--package", TOOLCHAIN)[0], 1)
+            self.assertEqual(deletes(fake), [])
+
     def test_old_untagged_deleted_everything_else_kept(self):
         fake = FakeGhcr({TOOLCHAIN: [
             version(1, 30, tags=["abc123"]), version(2, 400, tags=["old-but-tagged"]), version(3, 30),
             version(4, 8), version(5, 6), version(6, 0), version(7, 30, name=digest(7))],
-            LOCALE: [version(11, 30), version(12, 2, tags=["x"])]})
+            LOCALE: [version(11, 30), version(12, 2, tags=["x"])]}, manifests=leaves(1, 2, 12))
         code, out = Harness(fake).main()
         self.assertEqual(code, 0, out)
         self.assertEqual(fake.ids(TOOLCHAIN), {1, 2, 5, 6})
@@ -140,7 +232,8 @@ class GhcrRetention(unittest.TestCase):
         self.assertIn("version_count", out)
 
     def test_keep_digests_are_not_deleted(self):
-        fake = FakeGhcr({TOOLCHAIN: [version(1, 60), version(2, 60), version(3, 60)], LOCALE: []})
+        fake = FakeGhcr({TOOLCHAIN: [version(1, 60), version(2, 60), version(3, 60)], LOCALE: []},
+                        manifests=leaves(1, 3))
         kept = f"{digest(1)}, {digest(3).removeprefix('sha256:').upper()}"
         code, out = Harness(fake, KEEP_DIGESTS=kept).main()
         self.assertEqual(code, 0, out)
@@ -229,7 +322,8 @@ class GhcrRetention(unittest.TestCase):
         self.assertIn("verification failed", out)
 
     def test_final_count_check_detects_collateral_deletion_of_a_kept_version(self):
-        fake = FakeGhcr({TOOLCHAIN: [version(1, 30, tags=["keep-me"]), version(2, 30)], LOCALE: []})
+        fake = FakeGhcr({TOOLCHAIN: [version(1, 30, tags=["keep-me"]), version(2, 30)], LOCALE: []},
+                        manifests=leaves(1))
         fake.collateral = {2: 1}
         code, out = Harness(fake).main("--package", TOOLCHAIN, "--readback-every", "50")
         self.assertEqual(code, 1, out)
@@ -256,7 +350,8 @@ class GhcrRetention(unittest.TestCase):
         self.assertEqual(len(fake.ids(TOOLCHAIN)), 4)
 
     def test_pauses_precede_calls_token_stays_secret_and_registry_uses_its_own_credential(self):
-        fake = FakeGhcr({TOOLCHAIN: [version(1, 30, tags=["t"]), version(2, 30)], LOCALE: []})
+        fake = FakeGhcr({TOOLCHAIN: [version(1, 30, tags=["t"]), version(2, 30)], LOCALE: []},
+                        manifests=leaves(1))
         harness = Harness(fake)
         code, out = harness.main("--package", TOOLCHAIN)
         self.assertEqual(code, 0, out)
@@ -308,7 +403,7 @@ class MutationChecks(unittest.TestCase):
         module = load()
         real = module.version_keep_reason
         module.version_keep_reason = lambda v, now, keep, protected: real(v, now, frozenset(), protected)
-        fake = FakeGhcr({TOOLCHAIN: [version(1, 60)], LOCALE: []})
+        fake = FakeGhcr({TOOLCHAIN: [version(1, 60)], LOCALE: []}, manifests=leaves(1))
         Harness(fake, KEEP_DIGESTS=digest(1)).main("--package", TOOLCHAIN, module=module)
         self.assertEqual(fake.ids(TOOLCHAIN), set())
 

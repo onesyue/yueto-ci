@@ -48,11 +48,13 @@ import os
 import re
 import sys
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 
 _spec = importlib.util.spec_from_file_location("actions_retention_client",
                                                Path(__file__).with_name("actions-retention.py"))
+if _spec is None or _spec.loader is None:
+    raise ImportError("cannot load Actions retention client")
 _shared = importlib.util.module_from_spec(_spec)
 sys.modules[_spec.name] = _shared
 _spec.loader.exec_module(_shared)
@@ -69,10 +71,11 @@ AGE_DAYS = 7
 READBACK_EVERY = 20
 DELETE_CAP = 500
 REGISTRY_URL = GHCR_ORIGIN
-MANIFEST_ACCEPT = ", ".join((
-    "application/vnd.oci.image.index.v1+json", "application/vnd.oci.image.manifest.v1+json",
-    "application/vnd.docker.distribution.manifest.list.v2+json",
-    "application/vnd.docker.distribution.manifest.v2+json"))
+OCI_INDEX = "application/vnd.oci.image.index.v1+json"
+OCI_IMAGE = "application/vnd.oci.image.manifest.v1+json"
+DOCKER_INDEX = "application/vnd.docker.distribution.manifest.list.v2+json"
+DOCKER_IMAGE = "application/vnd.docker.distribution.manifest.v2+json"
+MANIFEST_ACCEPT = f"{OCI_INDEX}, {OCI_IMAGE}, {DOCKER_INDEX}, {DOCKER_IMAGE}"
 DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 INDEX_DEPTH = 3
 
@@ -96,7 +99,8 @@ def parse_keep_digests(text: str) -> frozenset:
 
 def version_tags(version):
     """None when the metadata is missing (fail closed: such a version is kept)."""
-    container = ((version.get("metadata") or {}).get("container"))
+    metadata = version.get("metadata")
+    container = metadata.get("container") if isinstance(metadata, dict) else None
     if not isinstance(container, dict) or not isinstance(container.get("tags"), list):
         return None
     return container["tags"]
@@ -110,6 +114,8 @@ def version_keep_reason(version, now, keep_digests, protected_digests) -> str:
     if tags:
         return "tagged"
     digest = str(version.get("name", "")).lower()
+    if not DIGEST_RE.fullmatch(digest):
+        return "no-digest"
     if digest in keep_digests:
         return "KEEP_DIGESTS"
     if digest in protected_digests:
@@ -117,7 +123,7 @@ def version_keep_reason(version, now, keep_digests, protected_digests) -> str:
     stamp = newest(version.get("created_at"), version.get("updated_at"))
     if stamp is None:
         return "no-timestamp"
-    if stamp >= now - timedelta(days=AGE_DAYS):
+    if stamp >= _shared.cutoff_utc(now, AGE_DAYS):
         return "young"
     return ""
 
@@ -136,23 +142,24 @@ class Registry:
         scope = f"repository:{self._owner}/{package}:pull"
         _, data = self._client.request("GET", "/token", {"service": "ghcr.io", "scope": scope},
                                        headers=self._basic)
-        token = (data or {}).get("token")
-        if not token:
+        token = data.get("token") if isinstance(data, dict) else None
+        if not _shared.valid_token(token):
             raise ApiError(401, "registry token endpoint returned no token")
         self._bearer[package] = {"Authorization": f"Bearer {token}", "Accept": MANIFEST_ACCEPT}
 
     def manifest(self, package, digest):
-        """Parsed manifest JSON, or None on 404."""
+        """A missing manifest cannot prove that a protected version has no children."""
         if package not in self._bearer:
             self._login(package)
         _, manifest = self._client.request("GET", f"/v2/{self._owner}/{package}/manifests/{digest}",
-                                           headers=self._bearer[package], allow=(404,))
+                                           headers=self._bearer[package])
         return manifest
 
 
 def protected_children(registry, package, roots):
     protected, queue = set(), [(root, 0) for root in sorted(roots)]
     seen = set(roots)
+    child_types = {}
     while queue:
         digest, depth = queue.pop()
         try:
@@ -162,23 +169,36 @@ def protected_children(registry, package, roots):
                 raise
             raise ProtectionError(f"manifest {digest} unreadable: {exc}") from exc
         if not isinstance(manifest, dict):
-            print(f"warning: {package} manifest {digest} not found (no children to protect)")
+            raise ProtectionError("invalid protected manifest")
+        if "manifests" not in manifest:
+            if (depth or manifest.get("mediaType") in (OCI_INDEX, DOCKER_INDEX)
+                    or not isinstance(manifest.get("config"), dict) or not isinstance(manifest.get("layers"), list)):
+                raise ProtectionError("incomplete protected manifest")
             continue
-        for child in manifest.get("manifests") or []:
-            child_digest = str(child.get("digest", "")).lower()
-            if not DIGEST_RE.match(child_digest) or child_digest in seen:
+        if not isinstance(manifest["manifests"], list):
+            raise ProtectionError("invalid manifest list")
+        for child in manifest["manifests"]:
+            child_digest = str(child.get("digest", "")).lower() if isinstance(child, dict) else ""
+            if not DIGEST_RE.fullmatch(child_digest):
+                raise ProtectionError("invalid child digest")
+            media_type = child.get("mediaType")
+            if (media_type not in (OCI_INDEX, DOCKER_INDEX, OCI_IMAGE, DOCKER_IMAGE)
+                    or child_types.setdefault(child_digest, media_type) != media_type):
+                raise ProtectionError("invalid or conflicting child media type")
+            if child_digest in seen:
                 continue
             seen.add(child_digest)
             protected.add(child_digest)
-            media_type = str(child.get("mediaType", ""))
-            if depth + 1 < INDEX_DEPTH and ("index" in media_type or "manifest.list" in media_type):
+            if media_type in (OCI_INDEX, DOCKER_INDEX):
+                if depth + 1 >= INDEX_DEPTH:
+                    raise ProtectionError("manifest index exceeds depth limit")
                 queue.append((child_digest, depth + 1))
     return protected
 
 
 def owner_base(client, owner) -> str:
     _, data = client.request("GET", f"/users/{owner}")
-    kind = (data or {}).get("type")
+    kind = data.get("type") if isinstance(data, dict) else None
     if kind == "Organization":
         return f"/orgs/{owner}"
     if kind == "User":
@@ -195,34 +215,46 @@ class Result:
         self.counts = {}
 
 
+def plan_versions(versions, registry, package, now, keep_digests, max_deletes, reports):
+    tagged = {str(v.get("name", "")).lower() for v in versions if version_tags(v)}
+    candidates = sum(not version_keep_reason(v, now, keep_digests, frozenset()) for v in versions)
+    protected = set()
+    if candidates:
+        present = {str(v.get("name", "")).lower() for v in versions}
+        if any(version_tags(v) is None for v in versions) or not all(map(DIGEST_RE.fullmatch, present)):
+            raise ProtectionError("incomplete version metadata, cannot verify child protection")
+        # KEEP_DIGESTS covers both packages. Only this package's roots
+        # can have child manifests here.
+        protected = protected_children(registry, package, tagged | (present & keep_digests))
+    doomed = _shared.select_expired(
+        versions, lambda v: version_keep_reason(v, now, keep_digests, protected),
+        ("created_at", "updated_at"), max_deletes, reports, package)
+    print(f"{package}: version_count={len(versions)} tagged={len(tagged)} candidates={candidates} "
+          f"protected_children={len(protected)} delete={len(doomed)}")
+    return doomed
+
+
 def prune_package(client, registry, base, package, repo, now, keep_digests, result,
-                  dry_run=False, readback_every=READBACK_EVERY, max_deletes=DELETE_CAP):
+                  dry_run=False, readback_every=READBACK_EVERY, max_deletes=DELETE_CAP, reports=None):
     if package not in PACKAGES:
         raise ConfigError(f"package {package!r} is outside the allowlist")
     path = f"{base}/packages/container/{package}"
     status, info = client.request("GET", path, allow=(404,))
-    linked = ((info or {}).get("repository") or {}).get("full_name")
+    repository = info.get("repository") if isinstance(info, dict) else None
+    linked = repository.get("full_name") if isinstance(repository, dict) else None
     if status == 404 or linked != repo:
         result.errors += 1
-        print(f"error: {package} is not accessible or not linked to {repo} (linked={linked}); skipped")
+        print(f"error: {package} is not accessible or not linked to {repo}; skipped")
         return
     versions = _versions(client, path)
-    before = {v["id"] for v in versions if v.get("id") is not None}
-    tagged = {str(v.get("name", "")).lower() for v in versions if version_tags(v)}
-    candidates = [v for v in versions if v.get("id") is not None
-                  and not version_keep_reason(v, now, keep_digests, frozenset())]
-    protected = set()
-    if candidates:
-        try:
-            protected = protected_children(registry, package, tagged | set(keep_digests))
-        except ProtectionError as exc:
-            result.errors += 1
-            print(f"error: {package}: {exc}; no versions deleted")
-            return
-    doomed = [v for v in candidates if not version_keep_reason(v, now, keep_digests, protected)]
+    before = {v["id"] for v in versions}
+    try:
+        doomed = plan_versions(versions, registry, package, now, keep_digests, max_deletes, reports)
+    except ProtectionError as exc:
+        result.errors += 1
+        print(f"error: {package}: {exc}; no versions deleted")
+        return
     result.kept += len(versions) - len(doomed)
-    print(f"{package}: version_count={len(versions)} tagged={len(tagged)} candidates={len(candidates)} "
-          f"protected_children={len(protected)} delete={len(doomed)}")
     deleted_ids = []
     for index, version in enumerate(doomed[:max_deletes], start=1):
         if dry_run:
@@ -247,9 +279,9 @@ def prune_package(client, registry, base, package, repo, now, keep_digests, resu
     result.deleted += len(deleted_ids) if not dry_run else len(doomed[:max_deletes])
     if dry_run or not deleted_ids:
         return
-    after = {v["id"] for v in _versions(client, path) if v.get("id") is not None}
+    after = {v["id"] for v in _versions(client, path)}
     if after & set(deleted_ids):  # listing may lag; one re-read
-        after = {v["id"] for v in _versions(client, path) if v.get("id") is not None}
+        after = {v["id"] for v in _versions(client, path)}
     lingering, lost = after & set(deleted_ids), (before - set(deleted_ids)) - after
     print(f"{package}: version_count before={len(before)} after={len(after)} "
           f"expected={len(before) - len(deleted_ids)} new={len(after - before)}")
@@ -259,14 +291,7 @@ def prune_package(client, registry, base, package, repo, now, keep_digests, resu
 
 
 def _versions(client, path):
-    versions = []
-    for page in range(1, _shared.PAGE_CAP + 1):
-        _, data = client.request("GET", f"{path}/versions", {"state": "active", "per_page": 100, "page": page})
-        batch = data or []
-        versions.extend(batch)
-        if len(batch) < 100:
-            break
-    return versions
+    return client.paginate(f"{path}/versions", params={"state": "active"})
 
 
 def _gone(client, path) -> bool:
@@ -300,7 +325,9 @@ def run(client, registry, owner, repo, packages, now, keep_digests, **options) -
 
 def main(argv=None, env=None, transport=urllib_transport, sleep=time.sleep, now=None) -> int:
     env = os.environ if env is None else env
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser = argparse.ArgumentParser(description=(__doc__ or "").partition("\n")[0])
+    parser.add_argument("--json", action="store_true",
+                        help="read-only JSON preview of kept, would-delete and deferred IDs")
     parser.add_argument("--repo", default=env.get("GITHUB_REPOSITORY", ""))
     parser.add_argument("--package", action="append", dest="packages",
                         help=f"repeatable; default both of {', '.join(PACKAGES)}")
@@ -311,28 +338,34 @@ def main(argv=None, env=None, transport=urllib_transport, sleep=time.sleep, now=
     args = parser.parse_args(argv)
     try:
         token = env.get("GITHUB_TOKEN", "")
-        if not token:
+        if not _shared.valid_token(token):
             raise ConfigError("GITHUB_TOKEN is required")
-        if not REPO_RE.match(args.repo):
+        if not REPO_RE.fullmatch(args.repo):
             raise ConfigError("--repo / GITHUB_REPOSITORY must be owner/name")
         owner = args.repo.split("/")[0]
         api_url = env.get("GITHUB_API_URL", _shared.DEFAULT_API_URL)
         if not api_url.startswith("https://"):
             raise ConfigError("GITHUB_API_URL must be https")
-        packages = args.packages or list(PACKAGES)
+        packages = list(dict.fromkeys(args.packages or PACKAGES))
         for package in packages:
             if package not in PACKAGES:
-                raise ConfigError(f"package {package!r} is outside the allowlist {PACKAGES}")
+                raise ConfigError(f"package is outside the allowlist {PACKAGES}")
         if args.readback_every < 1 or args.max_deletes < 1:
             raise ConfigError("--readback-every and --max-deletes must be positive")
         keep_digests = parse_keep_digests(env.get("KEEP_DIGESTS", ""))
     except ConfigError as exc:
+        if args.json:
+            print(json.dumps({"dry_run": True, "error": "invalid-configuration"}))
+            return 2
         print(f"config error: {exc}", file=sys.stderr)
         return 2
     client = Client(token, api_url, transport=transport, sleep=sleep)
     registry = Registry(Client(token, REGISTRY_URL, transport=transport, sleep=sleep), owner,
                         env.get("GITHUB_ACTOR") or owner, token)
     when = now or datetime.now(timezone.utc)
+    if args.json:
+        return _shared.preview(run, client, registry, owner, args.repo, packages, when, keep_digests,
+                               max_deletes=args.max_deletes)
     result = run(client, registry, owner, args.repo, packages, when, keep_digests,
                  dry_run=args.dry_run, readback_every=args.readback_every, max_deletes=args.max_deletes)
     print(json.dumps({"repo": args.repo, "packages": packages, "dry_run": args.dry_run,

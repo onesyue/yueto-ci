@@ -125,6 +125,42 @@ class PlanYueopsMasterValidateTest(unittest.TestCase):
             {"databaseId": 3, "displayTitle": title},
         ]))
 
+    def test_dispatch_json_counts_distinct_ids_across_pages_without_printing_titles(self) -> None:
+        token = "ghs_private_fixture"
+        old = {"databaseId": 1, "displayTitle": token}
+        new = {"databaseId": 2, "displayTitle": token}
+        other = {"databaseId": 3, "displayTitle": token}
+        with tempfile.TemporaryDirectory(prefix=token) as directory:
+            temp = Path(directory)
+            env = os.environ | {"RUNNER_TEMP": directory, "TITLE": token, "GH_TOKEN": token}
+            (temp / "before-runs.json").write_text(json.dumps([[], [old]]))
+
+            def lookup(pages, *args):
+                (temp / "after-runs.json").write_text(json.dumps(pages))
+                result = subprocess.run(
+                    [sys.executable, str(SCRIPTS / "find-dispatched-workflow-run.py"), *args],
+                    env=env, capture_output=True, text=True, timeout=30, check=False,
+                )
+                self.assertNotIn(token, result.stdout + result.stderr)
+                return result.returncode, result.stdout
+
+            pages = [[old], [], [new], [new]]
+            self.assertEqual(lookup(pages), (0, "2\n"))
+            code, out = lookup(pages, "--json")
+            self.assertEqual(code, 0)
+            self.assertEqual(json.loads(out), {
+                "before": 1, "after": 2, "matches": 1, "run_id": 2, "reason": "unique",
+            })
+            for rows, reason in (([], "no-match"), ([[], []], "no-match"),
+                                 ([[new], [other]], "ambiguous")):
+                self.assertEqual(lookup(rows), (0, ""))
+                code, out = lookup(rows, "--json")
+                self.assertEqual((code, json.loads(out)["reason"]), (0, reason))
+                self.assertIsNone(json.loads(out)["run_id"])
+            for rows in ([new, []], [[new], [None]], [[new], [{**new, "displayTitle": "conflict"}]]):
+                code, out = lookup(rows, "--json")
+                self.assertEqual((code, json.loads(out)), (2, {"error": "malformed-run-list"}))
+
     def test_dispatch_run_lookup_requires_runner_temp(self) -> None:
         title = "Build & publish images yueops " + "c" * 40
         env = os.environ | {"TITLE": title}

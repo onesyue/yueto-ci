@@ -35,6 +35,7 @@ never printed. ``--dry-run`` (or RETENTION_DRY_RUN=1) lists decisions without
 deleting.
 """
 import argparse
+import contextlib
 import json
 import os
 import re
@@ -64,6 +65,7 @@ PROTECTED_CACHE_REF = "refs/heads/master"
 DEFAULT_API_URL = GITHUB_API_ORIGIN
 PER_PAGE = MAX_VERSION_PAGES
 PAGE_CAP = MAX_VERSION_PAGES
+FILTERED_RUN_LIMIT = 1000
 READ_PAUSE = 0.25
 WRITE_PAUSE = 1.0
 ATTEMPTS = 4
@@ -74,10 +76,18 @@ HTTP_TIMEOUT_SECONDS = GH_API_TIMEOUT_SECONDS
 RUN_ID_RE = re.compile(r"^\d+$")
 SHA_RE = re.compile(r"^[0-9a-f]{7,40}$")
 REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+TIMESTAMP_RE = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:Z|[+-][0-9]{2}:[0-5][0-9])"
+)
 
 
 class ConfigError(Exception):
     pass
+
+
+def valid_token(value):
+    # http.client includes invalid header values in its exceptions.
+    return isinstance(value, str) and re.fullmatch(r"[!-~]+", value) is not None
 
 
 class ApiError(Exception):
@@ -139,25 +149,57 @@ class Client:
             if status == 429 or (status == 403 and _is_rate_limit(response_headers, message)):
                 wait = _rate_limit_wait(response_headers, attempt, self._clock())
                 if attempt == ATTEMPTS or wait > WAIT_CEILING_SECONDS:
-                    raise RateLimited(status, f"rate limited, stopping (wait {wait:.0f}s): {message}")
+                    raise RateLimited(status, f"rate limited, stopping (wait {wait:.0f}s)")
                 self._sleep(wait)
                 continue
             if (status == 0 or status >= 500) and attempt < ATTEMPTS:
                 self._sleep(min(2 ** (attempt + 1), 30))
                 continue
-            raise ApiError(status, message or "request failed")
+            # A server or proxy may echo credentials in its response.
+            raise ApiError(status, "request failed")
         raise ApiError(0, "retries exhausted")  # pragma: no cover
 
-    def paginate(self, path, key, params=None):
-        items = []
+    def paginate(self, path, key=None, params=None):
+        """Read keyed Actions pages or bare GHCR arrays before pruning."""
+        items, seen = [], set()
+        total = None
         for page in range(1, PAGE_CAP + 1):
             _, data = self.request("GET", path, {**(params or {}), "per_page": PER_PAGE, "page": page})
-            batch = (data or {}).get(key) or []
+            if key is not None:
+                if not isinstance(data, dict):
+                    raise ApiError(0, "invalid listing response")
+                if "total_count" in data:
+                    count = data["total_count"]
+                    if type(count) is not int or count < 0 or (total is not None and total != count):
+                        raise ApiError(0, "invalid or changing listing count")
+                    total = count
+                data = data.get(key)
+            batch = validate_page(data, seen)
             items.extend(batch)
-            if len(batch) < PER_PAGE:
+            if total is not None and len(items) > total:
+                raise ApiError(0, "listing exceeds reported count")
+            if len(items) == total:
                 return items
-        print(f"warning: {path} truncated at {PAGE_CAP} pages")
-        return items
+            # Filtered run searches end here even when total_count is larger.
+            # prune_runs re-lists after deleting, and unknown parents stay protected.
+            if key == "workflow_runs" and params and "created" in params and len(items) == FILTERED_RUN_LIMIT:
+                return items
+            if len(batch) < PER_PAGE:
+                if total is not None:
+                    raise ApiError(0, "incomplete listing")
+                return items
+        raise ApiError(0, "listing reached page limit")
+
+
+def validate_page(batch, seen):
+    if not isinstance(batch, list) or len(batch) > PER_PAGE:
+        raise ApiError(0, "invalid listing page")
+    for item in batch:
+        ident = item.get("id") if isinstance(item, dict) else None
+        if type(ident) is not int or ident <= 0 or ident in seen:
+            raise ApiError(0, "invalid or duplicate listing id")
+        seen.add(ident)
+    return batch
 
 
 def _json(body):
@@ -190,18 +232,28 @@ def _rate_limit_wait(headers, attempt, now) -> float:
 
 
 def parse_ts(value):
-    if not isinstance(value, str) or not value:
+    # A date or naive wall time cannot establish that the retention period elapsed.
+    if not isinstance(value, str) or not TIMESTAMP_RE.fullmatch(value):
         return None
     try:
-        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(timezone.utc)
+    except (ValueError, OverflowError):
         return None
-    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
 
 
 def newest(*values):
-    stamps = [stamp for stamp in map(parse_ts, values) if stamp is not None]
-    return max(stamps) if stamps else None
+    # A malformed update might be newer than every readable timestamp.
+    stamps = []
+    for value in values:
+        stamp = parse_ts(value)
+        if stamp is None:
+            return None
+        stamps.append(stamp)
+    return max(stamps, default=None)
+
+
+def cutoff_utc(now, days):
+    return now.astimezone(timezone.utc) - timedelta(days=days)
 
 
 @dataclass(frozen=True)
@@ -243,23 +295,30 @@ def run_keep_reason(run, now, keep: Keep) -> str:
     stamp = newest(run.get("created_at"), run.get("run_started_at"), run.get("updated_at"))
     if stamp is None:
         return "no-timestamp"
-    if stamp >= now - timedelta(days=RUN_RETENTION_DAYS):
+    if stamp >= cutoff_utc(now, RUN_RETENTION_DAYS):
         return "young"
     return ""
 
 
-def artifact_keep_reason(artifact, now, keep: Keep, protected_run_ids) -> str:
-    run = artifact.get("workflow_run") or {}
+def artifact_keep_reason(artifact, now, keep: Keep, protected_run_ids, listed_run_ids=None) -> str:
+    run = artifact.get("workflow_run")
+    if run is None:
+        run = {}
+    if not isinstance(run, dict):
+        return "run-unknown"
     run_id = run.get("id")
     kept = keep.run_kept(run_id, run.get("head_sha"))
     if kept:
         return kept
-    if run_id is not None and str(run_id) in protected_run_ids:
+    if run_id is not None and (type(run_id) is not int or str(run_id) in protected_run_ids):
         return "run-protected"
+    # A filtered listing can omit a parent. Its completion is then unknown.
+    if run_id is not None and listed_run_ids is not None and str(run_id) not in listed_run_ids:
+        return "run-unknown"
     stamp = newest(artifact.get("created_at"), artifact.get("updated_at"))
     if stamp is None:
         return "no-timestamp"
-    if stamp >= now - timedelta(days=RUN_RETENTION_DAYS):
+    if stamp >= cutoff_utc(now, RUN_RETENTION_DAYS):
         return "young"
     return ""
 
@@ -268,9 +327,39 @@ def cache_keep_reason(cache, now) -> str:
     stamp = parse_ts(cache.get("last_accessed_at"))
     if stamp is None:
         return "no-timestamp"
-    if stamp >= now - timedelta(days=CACHE_RETENTION_DAYS):
+    if stamp >= cutoff_utc(now, CACHE_RETENTION_DAYS):
         return "master-fresh" if cache.get("ref") == PROTECTED_CACHE_REF else "fresh"
     return ""
+
+
+def select_expired(items, reason, timestamps, budget, reports, category):
+    """Use the same oldest-first order and numeric tie-break for preview and deletion."""
+    kept, expired = {}, []
+    for item in items:
+        why = reason(item)
+        if why:
+            kept[item["id"]] = why
+        else:
+            expired.append(item)
+    expired.sort(key=lambda item: (newest(*(item.get(k) for k in timestamps)), item["id"]))
+    if reports is not None:
+        # Only validated numeric IDs and policy constants may enter a report.
+        reports[category] = {
+            "kept": kept,
+            "would_delete": [item["id"] for item in expired[:budget]],
+            "deferred": [item["id"] for item in expired[budget:]],
+        }
+    return expired
+
+
+def preview(execute, *args, **kwargs):
+    """Keep human logs out of the single JSON document, including on errors."""
+    reports = {}
+    with contextlib.redirect_stdout(None):
+        result = execute(*args, **kwargs, dry_run=True, reports=reports)
+    print(json.dumps({"dry_run": True, "decisions": reports, "errors": result.errors,
+                      "stopped": result.stopped}, sort_keys=True))
+    return 3 if result.stopped else int(bool(result.errors))
 
 
 @dataclass
@@ -300,17 +389,17 @@ def _delete(client, path, label, ident, summary, kind, dry_run) -> bool:
 
 
 def collect_old_runs(client, repo, now):
-    cutoff = (now - timedelta(days=RUN_RETENTION_DAYS)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    cutoff = cutoff_utc(now, RUN_RETENTION_DAYS).strftime("%Y-%m-%dT%H:%M:%SZ")
     return client.paginate(f"/repos/{repo}/actions/runs", "workflow_runs", {"created": f"<{cutoff}"})
 
 
-def prune_artifacts(client, repo, now, keep, protected_run_ids, summary, dry_run, budget):
-    for artifact in client.paginate(f"/repos/{repo}/actions/artifacts", "artifacts"):
-        if artifact.get("id") is None:
-            continue
-        if artifact_keep_reason(artifact, now, keep, protected_run_ids):
-            summary.kept["artifacts"] += 1
-            continue
+def prune_artifacts(client, repo, now, keep, protected_run_ids, summary, dry_run, budget, listed_run_ids, reports):
+    artifacts = client.paginate(f"/repos/{repo}/actions/artifacts", "artifacts")
+    doomed = select_expired(
+        artifacts, lambda a: artifact_keep_reason(a, now, keep, protected_run_ids, listed_run_ids),
+        ("created_at", "updated_at"), budget, reports, "artifacts")
+    summary.kept["artifacts"] = len(artifacts) - len(doomed)
+    for artifact in doomed:
         if summary.deleted["artifacts"] >= budget:
             print("artifact delete budget reached; remaining artifacts wait for the next run")
             return
@@ -318,40 +407,40 @@ def prune_artifacts(client, repo, now, keep, protected_run_ids, summary, dry_run
                 summary, "artifacts", dry_run)
 
 
-def prune_runs(client, repo, now, keep, summary, dry_run, budget, max_rounds):
+def prune_runs(client, repo, now, keep, summary, dry_run, budget, max_rounds, initial_runs, reports):
     """The run listing is capped by the API (1000 per filtered search), so re-list after each pass."""
-    failed = set()
+    attempted = set()
     for round_no in range(max_rounds):
-        runs = collect_old_runs(client, repo, now)
-        doomed = [run for run in runs if run.get("id") is not None and run["id"] not in failed
-                  and not run_keep_reason(run, now, keep)]
+        runs = initial_runs if dry_run else collect_old_runs(client, repo, now)
+        doomed = select_expired(
+            runs, lambda r: run_keep_reason(r, now, keep),
+            ("created_at", "run_started_at", "updated_at"), budget, reports, "runs")
         if round_no == 0:
-            summary.kept["runs"] = sum(1 for run in runs if run_keep_reason(run, now, keep))
+            summary.kept["runs"] = len(runs) - len(doomed)
         if not doomed:
             return
         progressed = False
         for run in doomed:
+            if run["id"] in attempted:
+                continue
+            attempted.add(run["id"])
             if summary.deleted["runs"] >= budget:
                 print("run delete budget reached; remaining runs wait for the next run")
                 return
             if _delete(client, f"/repos/{repo}/actions/runs/{run['id']}", "run", run["id"],
                        summary, "runs", dry_run):
                 progressed = True
-            else:
-                failed.add(run["id"])
         if dry_run or not progressed:
             return
 
 
-def prune_caches(client, repo, now, summary, dry_run, budget):
+def prune_caches(client, repo, now, summary, dry_run, budget, reports):
     caches = client.paginate(f"/repos/{repo}/actions/caches", "actions_caches",
                              {"sort": "last_accessed_at", "direction": "asc"})
-    for cache in caches:
-        if cache.get("id") is None:
-            continue
-        if cache_keep_reason(cache, now):
-            summary.kept["caches"] += 1
-            continue
+    doomed = select_expired(caches, lambda c: cache_keep_reason(c, now),
+                            ("last_accessed_at",), budget, reports, "caches")
+    summary.kept["caches"] = len(caches) - len(doomed)
+    for cache in doomed:
         if summary.deleted["caches"] >= budget:
             print("cache delete budget reached; remaining caches wait for the next run")
             return
@@ -360,15 +449,16 @@ def prune_caches(client, repo, now, summary, dry_run, budget):
 
 
 def run(client, repo, now, keep, dry_run=False, max_deletes=DELETE_CAP,
-        max_rounds=ROUND_CAP) -> Summary:
+        max_rounds=ROUND_CAP, reports=None) -> Summary:
     summary = Summary()
     try:
         runs = collect_old_runs(client, repo, now)
         protected = {str(item["id"]) for item in runs if item.get("id") is not None
                      and run_keep_reason(item, now, keep)}
-        prune_artifacts(client, repo, now, keep, protected, summary, dry_run, max_deletes)
-        prune_runs(client, repo, now, keep, summary, dry_run, max_deletes, max_rounds)
-        prune_caches(client, repo, now, summary, dry_run, max_deletes)
+        listed = {str(item["id"]) for item in runs if item.get("id") is not None}
+        prune_artifacts(client, repo, now, keep, protected, summary, dry_run, max_deletes, listed, reports)
+        prune_runs(client, repo, now, keep, summary, dry_run, max_deletes, max_rounds, runs, reports)
+        prune_caches(client, repo, now, summary, dry_run, max_deletes, reports)
     except RateLimited as exc:
         summary.stopped = True
         print(f"stopped: {exc}")
@@ -380,7 +470,9 @@ def run(client, repo, now, keep, dry_run=False, max_deletes=DELETE_CAP,
 
 def main(argv=None, env=None, transport=urllib_transport, sleep=time.sleep, now=None) -> int:
     env = os.environ if env is None else env
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser = argparse.ArgumentParser(description=(__doc__ or "").partition("\n")[0])
+    parser.add_argument("--json", action="store_true",
+                        help="read-only JSON preview of kept, would-delete and deferred IDs")
     parser.add_argument("--repo", default=env.get("GITHUB_REPOSITORY", ""))
     parser.add_argument("--dry-run", action="store_true",
                         default=env.get("RETENTION_DRY_RUN", "").lower() in ("1", "true", "yes"))
@@ -390,9 +482,9 @@ def main(argv=None, env=None, transport=urllib_transport, sleep=time.sleep, now=
     args = parser.parse_args(argv)
     try:
         token = env.get("GITHUB_TOKEN", "")
-        if not token:
+        if not valid_token(token):
             raise ConfigError("GITHUB_TOKEN is required")
-        if not REPO_RE.match(args.repo):
+        if not REPO_RE.fullmatch(args.repo):
             raise ConfigError("--repo / GITHUB_REPOSITORY must be owner/name")
         api_url = env.get("GITHUB_API_URL", DEFAULT_API_URL)
         if not api_url.startswith("https://"):
@@ -401,10 +493,15 @@ def main(argv=None, env=None, transport=urllib_transport, sleep=time.sleep, now=
             raise ConfigError("--max-deletes and --max-rounds must be positive")
         keep = parse_keep(env.get("KEEP_RUN_IDS", ""), env.get("KEEP_SHAS", ""))
     except ConfigError as exc:
+        if args.json:
+            print(json.dumps({"dry_run": True, "error": "invalid-configuration"}))
+            return 2
         print(f"config error: {exc}", file=sys.stderr)
         return 2
     client = Client(token, api_url, transport=transport, sleep=sleep)
     when = now or datetime.now(timezone.utc)
+    if args.json:
+        return preview(run, client, args.repo, when, keep, max_deletes=args.max_deletes, max_rounds=args.max_rounds)
     summary = run(client, args.repo, when, keep, args.dry_run, args.max_deletes, args.max_rounds)
     print(json.dumps({"repo": args.repo, "dry_run": args.dry_run, "deleted": summary.deleted,
                       "kept": summary.kept, "errors": summary.errors, "stopped": summary.stopped}))

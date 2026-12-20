@@ -97,6 +97,112 @@ class Env:
 
 
 class ActionsRetention(unittest.TestCase):
+    def test_json_previews_the_same_budget_and_never_deletes_or_exposes_inputs(self):
+        fake = FakeGitHub(
+            runs=[run_(8, 60), run_(2, 60), run_(9, 70), run_(3, 80, status="waiting")],
+            artifacts=[artifact(5, 50, 3), artifact(4, 50, 9)],
+            caches=[dict(cache(6, 7), key=TOKEN)])
+        env = Env(fake)
+        code, out = env.main("--json", "--max-deletes", "2")
+        self.assertEqual(code, 0, out)
+        self.assertNotIn(TOKEN, out)
+        report = json.loads(out)
+        self.assertIs(report["dry_run"], True)
+        self.assertEqual(report["decisions"], {
+            "runs": {"kept": {"3": "incomplete"}, "would_delete": [9, 2], "deferred": [8]},
+            "artifacts": {"kept": {"5": "run-protected"}, "would_delete": [4], "deferred": []},
+            "caches": {"kept": {"6": "fresh"}, "would_delete": [], "deferred": []},
+        })
+        self.assertTrue(all(method == "GET" for method, _ in fake.calls))
+        self.assertEqual(env.main("--max-deletes", "2")[0], 0)
+        self.assertEqual(list(fake.runs), [8, 3])
+
+    def test_empty_exact_page_and_incomplete_pagination(self):
+        module = load()
+        fake = FakeGitHub(caches=[cache(i, 30) for i in range(1, module.PER_PAGE + 1)])
+        code, out = Env(fake).main("--json", module=module)
+        self.assertEqual(code, 0, out)
+        plans = json.loads(out)["decisions"]
+        self.assertEqual(plans["runs"], {"kept": {}, "would_delete": [], "deferred": []})
+        self.assertEqual(len(plans["caches"]["would_delete"]), module.PER_PAGE)
+        self.assertEqual(fake.calls.count(("GET", f"/repos/{REPO}/actions/caches")), 1)
+
+        first = [run_(i, 45) for i in range(1, module.PER_PAGE + 1)]
+        for tail in ([], [first[0]], None):
+            fake = FakeGitHub(artifacts=[artifact(1, 90)])
+            fake.canned[("GET", f"/repos/{REPO}/actions/runs")] = [
+                (200, {}, json.dumps({"workflow_runs": rows, "total_count": len(first) + 1}).encode())
+                for rows in (first, tail)]
+            self.assertEqual(Env(fake).main()[0], 1)
+            self.assertFalse(fake.deleted("artifacts"))
+
+    def test_filtered_search_cap_re_lists_and_protects_unknown_parents(self):
+        module = load()
+        end = module.FILTERED_RUN_LIMIT + 1
+        fake = FakeGitHub(runs=[run_(i, 40) for i in range(1, end + 1)],
+                          artifacts=[artifact(1, 40, end)])
+        code, out = Env(fake).main("--max-deletes", str(end), module=module)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(fake.runs, {})
+        self.assertEqual(list(fake.artifacts), [1])
+
+    def test_diagnostics_and_legacy_errors_never_echo_remote_messages(self):
+        for args in ([], ["--json"]):
+            fake = FakeGitHub()
+            fake.canned[("GET", f"/repos/{REPO}/actions/runs")] = [
+                (429, {"Retry-After": "86400"}, json.dumps({"message": f"Bearer {TOKEN}"}).encode())]
+            code, out = Env(fake).main(*args)
+            self.assertEqual(code, 3, out)
+            self.assertNotIn(TOKEN, out)
+            if args:
+                self.assertTrue(json.loads(out)["stopped"])
+        code, out = Env(FakeGitHub(), KEEP_SHAS=TOKEN).main("--json")
+        self.assertEqual((code, json.loads(out)["error"]), (2, "invalid-configuration"))
+        self.assertNotIn(TOKEN, out)
+        fake = FakeGitHub()
+        code, out = Env(fake, GITHUB_TOKEN=TOKEN + "\n").main("--json")
+        self.assertEqual((code, fake.calls), (2, []))
+        self.assertNotIn(TOKEN, out)
+
+    def test_exact_window_in_utc_and_one_microsecond_older(self):
+        module = load()
+        east = timezone(timedelta(hours=8))
+        now = NOW.astimezone(east)
+        for delta, kept in ((0, True), (1, False), (-1, True)):
+            stamp = (now - timedelta(days=30, microseconds=delta)).isoformat()
+            run = dict(run_(1, 45), updated_at=stamp)
+            item = dict(artifact(2, 45), updated_at=stamp)
+            cached = dict(cache(3, 45), last_accessed_at=(now - timedelta(days=7, microseconds=delta)).isoformat())
+            self.assertEqual(bool(module.run_keep_reason(run, now, module.Keep())), kept)
+            self.assertEqual(bool(module.artifact_keep_reason(item, now, module.Keep(), set())), kept)
+            self.assertEqual(bool(module.cache_keep_reason(cached, now)), kept)
+
+        class Listing:
+            def paginate(self, path, key, params):
+                return params
+
+        self.assertEqual(module.collect_old_runs(Listing(), REPO, now), {"created": "<" + ago(30)})
+
+    def test_unproven_age_or_parent_never_authorizes_deletion(self):
+        for value in (None, "invalid", "2020-01-01", "2020-01-01T00:00:00",
+                      "2020-01-01T00:00:00+03:60", "0001-01-01T00:00:00+08:00"):
+            fake = FakeGitHub(
+                runs=[dict(run_(1, 60), updated_at=value)],
+                artifacts=[artifact(1, 60, 1), artifact(2, 60, 999),
+                           dict(artifact(3, 60), updated_at=value), dict(artifact(4, 60), workflow_run=[])],
+                caches=[dict(cache(1, 60), last_accessed_at=value)],
+            )
+            self.assertEqual(Env(fake).main()[0], 0)
+            self.assertFalse(any(method == "DELETE" for method, _ in fake.calls))
+
+    def test_malformed_run_listing_is_an_error_before_pruning(self):
+        for body in (b"invalid", b"{}", b"[]", b'{"workflow_runs":[null]}',
+                     b'{"workflow_runs":[{"id":true}]}', b'{"workflow_runs":[{"id":1},{"id":1}]}'):
+            fake = FakeGitHub(artifacts=[artifact(1, 60, 2)])
+            fake.canned[("GET", f"/repos/{REPO}/actions/runs")] = [(200, {}, body)]
+            self.assertEqual(Env(fake).main()[0], 1)
+            self.assertEqual(len(fake.calls), 1)
+
     def test_old_completed_runs_deleted_young_and_incomplete_kept(self):
         fake = FakeGitHub(runs=[run_(1, 45), run_(2, 31), run_(3, 29), run_(4, 90, status="in_progress"),
                                 run_(5, 60, status="queued"), run_(6, 40, updated=2)])
