@@ -2,6 +2,7 @@
 """Report unbounded test and build steps, including the CI validation executors."""
 
 import argparse
+import json
 import re
 import sys
 from pathlib import Path
@@ -30,37 +31,100 @@ def runs_tests_or_builds(step):
             or TEST_OR_BUILD.search(commands) or EXECUTOR.search(commands))
 
 
-def timeout_errors(workflow):
+def positive_minutes(value):
+    if type(value) is int:
+        return value if value > 0 else None
+    if not isinstance(value, str) or not re.fullmatch(r"[1-9][0-9]*", value):
+        return None
+    try:
+        return int(value)
+    except ValueError:  # Exceeds Python's integer string conversion limit.
+        return None
+
+
+def step_timeout_error(workflow, job, step):
+    reference = step.get("timeout-minutes")
+    match = TIMEOUT.fullmatch(reference) if isinstance(reference, str) else None
+    if not match:
+        return "timeout-minutes must reference a named step timeout"
+    variable = match[1]
+    job_minutes = positive_minutes(job.get("timeout-minutes"))
+    if "timeout-minutes" in job and job_minutes is None:
+        return "job timeout-minutes must be positive whole minutes"
+    # Check every definition, but only the effective value runs against this job.
+    effective_minutes = 0
+    for scope, owner in (("workflow", workflow), ("job", job), ("step", step)):
+        env = owner.get("env", {})
+        if not isinstance(env, dict):
+            return f"{scope} env must be a mapping"
+        if scope != "workflow" and variable not in env:
+            continue
+        minutes = positive_minutes(env.get(variable))
+        if minutes is None or minutes > 360:
+            return f"{scope} env {variable} must be positive whole minutes (1-360)"
+        effective_minutes = minutes
+    if job_minutes is not None and effective_minutes >= job_minutes:
+        return f"{variable} must be below job timeout-minutes ({job_minutes})"
+    return None
+
+
+def check_workflow(workflow, *, json_output=False):
     errors = []
     checked = 0
+    if not isinstance(workflow, dict) or not isinstance(workflow.get("jobs"), dict):
+        return 0, ["workflow jobs must be a mapping"]
     for job_name, job in workflow["jobs"].items():
-        for step in job.get("steps", []):
+        if not isinstance(job, dict) or not isinstance(job.get("steps", []), list):
+            errors.append(f"{job_name}: expected a job with a list of steps")
+            continue
+        for index, step in enumerate(job.get("steps", []), 1):
+            if not isinstance(step, dict) or any(
+                not isinstance(step.get(key, ""), str) for key in ("run", "uses")
+            ):
+                errors.append(f"{job_name} / step {index}: invalid step")
+                continue
             if not runs_tests_or_builds(step):
                 continue
             checked += 1
-            label = f"{job_name} / {step.get('name') or step.get('id') or step.get('run') or step['uses']}"
-            match = TIMEOUT.fullmatch(str(step.get("timeout-minutes", "")))
-            if not match:
-                errors.append(f"{label}: timeout-minutes must reference a named step timeout")
-                continue
-            variable = match[1]
-            value = workflow.get("env", {}).get(variable)
-            if not re.fullmatch(r"[1-9][0-9]*", str(value)):
-                errors.append(f"{label}: workflow env {variable} must be positive whole minutes")
-    if not checked:
+            error = step_timeout_error(workflow, job, step)
+            if error:
+                fallback = (
+                    f"step {index}"
+                    if json_output
+                    else step.get("run") or step.get("uses")
+                )
+                label = step.get("name") or step.get("id") or fallback
+                errors.append(f"{job_name} / {label}: {error}")
+    if not checked and not errors:
         errors.append("no test or build steps found")
-    return errors
+    return checked, errors
+
+
+def timeout_errors(workflow):
+    return check_workflow(workflow)[1]
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("workflow", nargs="?", type=Path, default=BUILD_WORKFLOW)
+    parser.add_argument(
+        "--json", action="store_true", help="print a JSON summary on stdout"
+    )
     args = parser.parse_args()
-    with args.workflow.open() as source:
-        workflow = yaml.safe_load(source)
-    errors = timeout_errors(workflow)
-    for error in errors:
-        print(error, file=sys.stderr)
+    try:
+        with args.workflow.open(encoding="utf-8") as source:
+            # Preserve scalar spelling so YAML cannot turn 01 or +1 into a valid minute.
+            workflow = yaml.load(source, Loader=yaml.BaseLoader)
+        checked, errors = check_workflow(workflow, json_output=args.json)
+    except (OSError, UnicodeError):
+        checked, errors = 0, ["cannot read workflow"]
+    except (yaml.YAMLError, RecursionError):
+        checked, errors = 0, ["invalid workflow YAML"]
+    if args.json:
+        print(json.dumps({"ok": not errors, "checked": checked, "errors": errors}))
+    else:
+        for error in errors:
+            print(error, file=sys.stderr)
     return int(bool(errors))
 
 

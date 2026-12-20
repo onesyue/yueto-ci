@@ -9,17 +9,15 @@ evidence must read that attempt, and must not invent a name for a missing one.
 from __future__ import annotations
 
 import argparse
-import json
 import re
 import subprocess
+import sys
 import time
 from pathlib import Path
-import sys
 
-_CI_LIB = str(Path(__file__).resolve().parent / "lib")
-if _CI_LIB not in sys.path:
-    sys.path.insert(0, _CI_LIB)
-from ci_constants import ARTIFACT_RETRY_DELAY_SECONDS, GITHUB_HTTP_TIMEOUT_SECONDS
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from lib.ci_constants import ARTIFACT_RETRY_DELAY_SECONDS, GITHUB_HTTP_TIMEOUT_SECONDS
+from source_evidence import Rejected, decode_json
 
 REPOSITORY = "onesyue/yueto-ci"
 RUN_ID = re.compile(r"[1-9][0-9]*")
@@ -30,11 +28,11 @@ RETRYABLE = {"no handoff artifact for this run", "artifact list is unreadable"}
 
 def load_artifacts(path: Path | None, run_id: str) -> list:
     if path is not None:
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw = decode_json(path.read_bytes())
         if isinstance(raw, dict):
             raw = raw.get("artifacts")
         if not isinstance(raw, list):
-            raise ValueError("artifact list is not a list")
+            raise Rejected("artifact list is not a list")
         return raw
     if not RUN_ID.fullmatch(run_id):
         raise ValueError("invalid run id")
@@ -49,20 +47,22 @@ def load_artifacts(path: Path | None, run_id: str) -> list:
     for line in proc.stdout.splitlines():
         if not line.strip():
             continue
-        page = json.loads(line)
+        page = decode_json(line)
         if not isinstance(page, list):
-            raise ValueError("artifact page is not a list")
+            raise Rejected("artifact page is not a list")
         items.extend(page)
     return items
 
 
 def _name(item: object) -> str | None:
     if not isinstance(item, dict):
-        raise ValueError("artifact entry is not an object")
-    if item.get("expired") is True:
-        return None
+        raise Rejected("artifact entry is not an object")
     name = item.get("name")
-    if not isinstance(name, str) or "\n" in name or "\r" in name:
+    if not isinstance(name, str) or not name.strip() or "\n" in name or "\r" in name:
+        raise Rejected("invalid artifact name")
+    if not isinstance(item.get("expired"), bool):
+        raise Rejected("invalid artifact expiry flag")
+    if item["expired"]:
         return None
     return name
 
@@ -90,10 +90,12 @@ def select(artifacts: list, *, family: str, run_id: str,
            run_attempt: int, service: str | None) -> dict[str, str]:
     if family not in {"admission", "candidate"}:
         raise ValueError("unknown handoff family")
-    if not RUN_ID.fullmatch(run_id) or run_attempt < 1:
+    if not isinstance(run_id, str) or not RUN_ID.fullmatch(run_id):
         raise ValueError("invalid run id")
+    if type(run_attempt) is not int or run_attempt < 1:
+        raise ValueError("invalid run attempt")
     if family == "candidate":
-        if service is None or SERVICE.fullmatch(service) is None:
+        if not isinstance(service, str) or SERVICE.fullmatch(service) is None:
             raise ValueError("invalid candidate service")
     elif service is not None:
         raise ValueError("admission selection has no service")
@@ -106,6 +108,13 @@ def select(artifacts: list, *, family: str, run_id: str,
         attempt = _attempt(name, family=family, run_id=run_id, service=service)
         if attempt is None:
             continue
+        # Offline lists may omit the archive digest. The download verifies the bytes.
+        if "digest" in item:
+            digest = item["digest"]
+            if not isinstance(digest, str) or not re.fullmatch(
+                r"sha256:[0-9a-f]{64}", digest
+            ):
+                raise Rejected("invalid handoff artifact digest")
         if name in seen:
             raise ValueError("duplicate handoff artifact")
         seen.add(name)
@@ -164,5 +173,5 @@ def main() -> None:
 if __name__ == "__main__":
     try:
         main()
-    except (ValueError, OSError, json.JSONDecodeError) as error:
+    except (ValueError, OSError) as error:
         raise SystemExit(f"handoff artifact refused: {error}") from error

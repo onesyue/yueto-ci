@@ -4,8 +4,12 @@
 import argparse
 import json
 import os
-from pathlib import Path
 import re
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from source_evidence import Rejected, decode_json
 
 
 def identity() -> dict[str, str | int]:
@@ -32,6 +36,7 @@ def digest(value: object) -> str:
         raise ValueError("invalid immutable candidate digest")
     return value
 
+
 def admitted_record(record: dict, expected: dict) -> dict:
     """A later publish attempt may read the receipt from the attempt that built it."""
     built = os.environ.get("CANDIDATE_BUILT_ATTEMPT", "")
@@ -42,11 +47,27 @@ def admitted_record(record: dict, expected: dict) -> dict:
     current = expected["run_attempt"]
     if not isinstance(current, str) or int(built) > int(current):
         raise ValueError("candidate built attempt is newer than this publish")
-    if str(record.get("run_attempt")) != built:
+    if record.get("run_attempt") != built:
         raise ValueError("candidate receipt identity differs from admitted plan")
     admitted = dict(record)
     admitted["run_attempt"] = current
     return admitted
+
+
+def read_receipt(path: Path, expected: dict) -> str:
+    record = decode_json(path.read_bytes())
+    if not isinstance(record, dict):
+        raise Rejected("candidate receipt must be an object")
+    # True and 1.0 compare equal to the integer schema version in Python.
+    if type(record.get("schema")) is not int or record["schema"] != expected["schema"]:
+        raise Rejected("invalid candidate receipt schema")
+    value = digest(record.pop("digest", None))
+    if admitted_record(record, expected) != expected:
+        raise ValueError("candidate receipt identity differs from admitted plan")
+    pinned = os.environ.get("CANDIDATE_DIGEST")
+    if pinned is not None and value != digest(pinned):
+        raise ValueError("candidate receipt digest differs from expected digest")
+    return value
 
 
 def main() -> None:
@@ -62,13 +83,7 @@ def main() -> None:
             json.dump(expected, stream, sort_keys=True)
             stream.write("\n")
     else:
-        record = json.loads(args.path.read_text(encoding="utf-8"))
-        if not isinstance(record, dict):
-            raise ValueError("candidate receipt must be an object")
-        value = digest(record.pop("digest", None))
-        if admitted_record(record, expected) != expected:
-            raise ValueError("candidate receipt identity differs from admitted plan")
-        print(f"digest={value}")
+        print(f"digest={read_receipt(args.path, expected)}")
 
 
 if __name__ == "__main__":
