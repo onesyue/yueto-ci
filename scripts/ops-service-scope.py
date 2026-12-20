@@ -113,12 +113,18 @@ def load_manifest(path: Path | None = None, services_path: Path | None = None) -
         for _, right in test_prefixes[index + 1 :]:
             if _prefix_overlap(left, right):
                 raise ScopeError(f"test prefixes overlap: {left} and {right}")
+    _check_shared_inputs(raw["host_and_validation_files"], shared, owned_prefixes)
+    return raw
+
+
+def _check_shared_inputs(
+    host_files: list, shared: list, owned_prefixes: list[tuple[str, str]]
+) -> None:
     for prefix in shared:
         _check_prefix(prefix)
         for _, owned_prefix in owned_prefixes:
             if _prefix_overlap(prefix, owned_prefix):
                 raise ScopeError(f"shared overlaps owned: {prefix} and {owned_prefix}")
-    host_files = raw["host_and_validation_files"]
     if not isinstance(host_files, list):
         raise ScopeError("host_and_validation_files must be a list")
     for path in host_files:
@@ -130,7 +136,6 @@ def load_manifest(path: Path | None = None, services_path: Path | None = None) -
             raise ScopeError(f"host and validation file overlaps a service input: {path}")
     if host_files != sorted(set(host_files)):
         raise ScopeError("host and validation files must be sorted and unique")
-    return raw
 
 
 def normalize_path(raw: object) -> str | None:
