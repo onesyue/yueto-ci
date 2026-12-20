@@ -4,6 +4,7 @@
 import json
 import re
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -29,7 +30,7 @@ def scalar(text):
     return re.split(r"\s+#", text, maxsplit=1)[0].strip()
 
 
-def workflow_fields(text):
+def workflow_fields(text) -> Iterator[tuple[tuple[str, ...], str]]:
     """Read the block mappings used in Actions, keeping shell blocks out of YAML keys."""
     lines = text.splitlines()
     parents = []
@@ -91,40 +92,63 @@ def shell_defaults(text):
             yield from SHELL_DEFAULT.findall(re.split(r"\s+#", line, maxsplit=1)[0])
 
 
-def check(root):
-    rows = json.loads((root / "policy/flags.json").read_text())["flags"]
+class DuplicateFlag(ValueError):
+    """A manifest field or source binding would overwrite another."""
+
+
+def _unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise DuplicateFlag("duplicate flag manifest field")
+    return fields
+
+
+def _bindings(root):
+    rows = json.loads((root / "policy/flags.json").read_text(), object_pairs_hook=_unique_fields)["flags"]
     expected = {}
     inputs = {}
     names = set()
     for row in rows:
         name, default = row["name"], row["default"]
-        if row["kind"] not in {"switch", "value"} or not isinstance(default, str):
+        if not isinstance(name, str) or not name or row["kind"] not in {"switch", "value"} or not isinstance(default, str):
             raise ValueError(f"invalid row for {name}")
         if not (row.get("workflows") or row.get("scripts")):
             raise ValueError(f"{name} has no source")
+        bindings = [name]
+        if "input" in row:
+            if row.get("scripts") or not isinstance(row["input"], str) or not row["input"]:
+                raise ValueError(f"invalid input for {name}")
+            bindings.append("inputs." + row["input"])
         names.add(name)
         for folder, sources in [(".github/workflows", row.get("workflows", [])),
                                 ("scripts", row.get("scripts", []))]:
+            if not isinstance(sources, list):
+                raise TypeError(f"invalid sources for {name}")
             for source in sources:
+                if not isinstance(source, str) or not source or Path(source).name != source:
+                    raise ValueError(f"invalid source for {name}")
                 path = Path(folder, source)
-                if (path, name) in expected:
-                    raise ValueError(f"duplicate row for {path} {name}")
-                expected[path, name] = default
+                for binding in bindings:
+                    if (path, binding) in expected:
+                        raise DuplicateFlag(f"duplicate row for {path} {binding}")
+                    expected[path, binding] = default
                 if "input" in row:
                     inputs[path, name] = row["input"]
-                    expected[path, "inputs." + row["input"]] = default
     if not expected:
         raise ValueError("empty flag manifest")
+    return expected, inputs, names
 
+
+def _issues(root, expected, inputs, names):
     seen = set()
-    errors = set()
+    errors = {}
 
     def observe(path, name, value):
         key = path, name
         if key not in expected:
-            errors.add(f"{path}: {name} has no manifest row")
+            errors[f"{path}: {name} has no manifest row"] = "unreviewed"
         elif expected[key] != value:
-            errors.add(f"{path}: {name} differs from its reviewed default")
+            errors[f"{path}: {name} differs from its reviewed default"] = "mismatch"
         seen.add(key)
 
     def check_shell(path, body, *, script):
@@ -135,13 +159,15 @@ def check(root):
                 if script:
                     observe(path, name, value)
                 elif (path, name) not in expected or expected[path, name] != value:
-                    errors.add(f"{path}: {name} shell default differs from manifest")
+                    errors[f"{path}: {name} shell default differs from manifest"] = (
+                        "mismatch" if (path, name) in expected else "unreviewed"
+                    )
 
     workflows = root / ".github/workflows"
     for file in sorted([*workflows.glob("*.yml"), *workflows.glob("*.yaml")]):
         path = file.relative_to(root)
         for keys, value in workflow_fields(file.read_text()):
-            key = keys[-1] if keys else None
+            key = keys[-1] if keys else ""
             if key == "env" and value:
                 raise ValueError(f"{path}: expected an env block mapping")
             if keys[-2:-1] == ("env",):
@@ -155,7 +181,7 @@ def check(root):
                 elif key in names or ("${{" not in value and
                                       (value.lower() in SWITCH_VALUES or SWITCH_NAME.search(key))):
                     observe(path, key, value)
-            if keys[-5:-2] == ("on", "workflow_dispatch", "inputs") and key == "default":
+            if len(keys) == 5 and keys[:3] == ("on", "workflow_dispatch", "inputs") and key == "default":
                 input_key = "inputs." + keys[-2]
                 if (path, input_key) in expected:
                     observe(path, input_key, value)
@@ -172,14 +198,43 @@ def check(root):
         check_shell(file.relative_to(root), file.read_text(), script=True)
 
     for path, name in expected.keys() - seen:
-        errors.add(f"{path}: missing reviewed source for {name}")
-    return sorted(errors)
+        errors[f"{path}: missing reviewed source for {name}"] = "stale"
+    return errors
 
 
-def main():
+def check(root):
+    return sorted(_issues(root, *_bindings(root)))
+
+
+def diagnostic_summary(root):
+    """Return issue counts without source names, defaults or exception messages."""
+    try:
+        bindings = _bindings(root)
+    except DuplicateFlag:
+        return {"status": "duplicate"}
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        return {"status": "invalid_manifest"}
+    try:
+        issues = _issues(root, *bindings)
+    except (OSError, ValueError):
+        return {"status": "invalid_source"}
+    counts = {"stale": 0, "unreviewed": 0, "mismatch": 0}
+    for kind in issues.values():
+        counts[kind] += 1
+    return {"status": "failed" if issues else "passed", "counts": counts, "bindings": len(bindings[0])}
+
+
+def main(argv=None):
+    if argv and "--diagnostics-json" in argv:
+        if len(argv) != 1:
+            print(json.dumps({"status": "invalid_arguments"}))
+            return 2
+        summary = diagnostic_summary(ROOT)
+        print(json.dumps(summary, sort_keys=True))
+        return 0 if summary["status"] == "passed" else 1
     try:
         errors = check(ROOT)
-    except (OSError, ValueError, KeyError, TypeError) as exc:
+    except (OSError, ValueError, KeyError, TypeError, RecursionError) as exc:
         errors = [str(exc)]
     for error in errors:
         print(error, file=sys.stderr)
@@ -190,4 +245,4 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:]))

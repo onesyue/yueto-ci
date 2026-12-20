@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 from pathlib import Path
 import stat
@@ -33,8 +34,21 @@ def read_result(path: Path, role: str, phase: str, status: int) -> str:
     raise ValueError('invalid phase result')
 
 
+class _Parser(argparse.ArgumentParser):
+    def error(self, message):
+        if '--diagnostics-json' in sys.argv[1:]:
+            print(json.dumps({'status': 'invalid_arguments', 'exit_code': 2}))
+            self.exit(2)
+        super().error(message)
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    diagnostics = '--diagnostics-json' in sys.argv[1:]
+    parser = _Parser(description=__doc__, add_help=not diagnostics,
+                     epilog='Use --diagnostics-json to emit only a phase summary and suppress child logs.')
+    # Keep existing abbreviations of --database-adapter unambiguous.
+    if diagnostics:
+        parser.add_argument('--diagnostics-json', action='store_true')
     parser.add_argument('role', choices=('frontends', 'components', 'e2e'))
     parser.add_argument('source', type=Path)
     parser.add_argument('policy', type=Path)
@@ -43,6 +57,8 @@ def main() -> int:
     parser.add_argument('--database-adapter', choices=('loopback', 'github-service'))
     args = parser.parse_args()
     status = 2
+    value = ''
+    problem = None
     try:
         with tempfile.TemporaryDirectory(prefix='board-frontend.', dir=args.temp.resolve()) as directory:
             result = Path(directory) / 'result'
@@ -54,18 +70,27 @@ def main() -> int:
             environment = dict(os.environ)
             # Source stdout is never parsed and cannot write workflow outputs.
             environment.pop('GITHUB_OUTPUT', None)
-            status = subprocess.run(command, env=environment, check=False).returncode
+            stream = subprocess.DEVNULL if diagnostics else None
+            status = subprocess.run(command, env=environment, check=False, stdout=stream, stderr=stream).returncode
             status = status if status >= 0 else 128 - status
             value = read_result(result, args.role, args.frontend_phase, status)
             if value and os.environ.get('GITHUB_OUTPUT'):
                 with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
                     output.write(value)
     except OSError:
-        print('board-validation-output: 无法读写阶段结果或执行命令', file=sys.stderr)
-        return status or 2
+        problem = 'io_error'
+        if not diagnostics:
+            print('board-validation-output: 无法读写阶段结果或执行命令', file=sys.stderr)
     except ValueError as error:
-        print(f'board-validation-output: {error}', file=sys.stderr)
-        return status or 2
+        problem = 'invalid_result'
+        if not diagnostics:
+            print(f'board-validation-output: {error}', file=sys.stderr)
+    if problem:
+        status = status or 2
+    if diagnostics:
+        print(json.dumps({'role': args.role, 'phase': args.frontend_phase,
+                          'status': problem or ('failed' if status else 'passed'),
+                          'exit_code': status, 'result': value.strip() or None}, sort_keys=True))
     return status
 
 

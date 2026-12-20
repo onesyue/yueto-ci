@@ -1,4 +1,4 @@
-"""Local lifecycle adapter; all source validation stays in shared executors."""
+"""Run a board role, or use --diagnostics-json to inspect CI_CHECK_JOB/role-result.json offline."""
 from __future__ import annotations
 
 import hashlib
@@ -18,6 +18,7 @@ from ci_constants import DOCKER_LIFECYCLE_TIMEOUT_SECONDS, POSTGRES_HEALTH_ATTEM
 
 # Must match scripts/board-validation-output.py FRONTEND_LAYOUT.
 FRONTEND_LAYOUT = 'workspace'
+ROLES = ('quality', 'race', 'postgres', 'migration', 'frontends', 'components', 'e2e')
 
 
 def capture(command: list[str], env: dict) -> str:
@@ -42,7 +43,7 @@ def run(report: dict) -> int:
     policy = source / '.ci-policy'
     temp = Path(os.environ['RUNNER_TEMP'])
     role = os.environ['BOARD_ROLE']
-    if role not in ('quality', 'race', 'postgres', 'migration', 'frontends', 'components', 'e2e'):
+    if role not in ROLES:
         raise ValueError('unsupported Board role')
     for key in ('GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN'):
         if os.environ.get(key):
@@ -186,6 +187,37 @@ def run(report: dict) -> int:
     return status
 
 
+def diagnostic_summary(report: dict) -> dict:
+    """Expose only validated lifecycle fields, never identity or exception text."""
+    if not isinstance(report, dict) or report.get('role') not in ROLES:
+        raise ValueError('invalid role')
+    code = report.get('exit_code')
+    validation = report.get('validation_exit_code')
+    complete = report.get('complete')
+    errors = report.get('infrastructure_errors', [])
+    if (type(code) is not int or not 0 <= code <= 255 or type(complete) is not bool
+            or (validation is not None and (type(validation) is not int or not 0 <= validation <= 255))
+            or not isinstance(errors, list) or not all(isinstance(error, str) for error in errors)):
+        raise ValueError('invalid role result')
+    if (complete and (code == 2 or code != validation or errors)) or (not complete and code == 0):
+        raise ValueError('inconsistent role result')
+    return {'role': report['role'], 'complete': complete, 'exit_code': code,
+            'validation_exit_code': validation, 'infrastructure_error_count': len(errors),
+            'status': 'incomplete' if not complete else ('failed' if code else 'passed')}
+
+
+def diagnose() -> int:
+    try:
+        path = Path(os.environ['CI_CHECK_JOB']) / 'role-result.json'
+        if path.is_symlink() or not path.is_file():
+            raise ValueError('missing role result')
+        summary = diagnostic_summary(json.loads(path.read_text()))
+    except (OSError, ValueError, KeyError, RecursionError):
+        summary = {'status': 'invalid_receipt', 'exit_code': 2}
+    print(json.dumps(summary, sort_keys=True))
+    return summary['exit_code']
+
+
 def main() -> int:
     report = {'role': os.environ.get('BOARD_ROLE'), 'source': os.environ.get('CI_CHECK_SOURCE_SHA'),
               'policy': os.environ.get('CI_CHECK_POLICY_SHA'), 'complete': False}
@@ -202,4 +234,9 @@ def main() -> int:
 
 
 if __name__ == '__main__':
+    if '--diagnostics-json' in sys.argv[1:]:
+        if len(sys.argv) != 2:
+            print(json.dumps({'status': 'invalid_arguments', 'exit_code': 2}))
+            raise SystemExit(2)
+        raise SystemExit(diagnose())
     raise SystemExit(main())
