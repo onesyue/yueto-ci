@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import re
 
-
 SHA = re.compile(r"[0-9a-f]{40}")
 
 
@@ -22,6 +21,11 @@ OPTIONAL_RETENTION_CONFIG = {
 
 IDENTITY_FIELDS = ("policy_revision", "board_revision", "run_id", "run_attempt",
                    "runner_os", "runner_arch", "runner_image")
+
+
+# Only report the presence of these switches, never their arguments.
+DIAGNOSTIC_OVERRIDES = ("serial_module", "timing", "weights", "validation_only",
+                        "role_artifacts", "site")
 
 
 FILES = ("metadata.json", "events.jsonl", "pytest-exit-code.txt",

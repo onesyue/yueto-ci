@@ -7,12 +7,24 @@ import os
 import subprocess
 import sys
 import time
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 
 from .config import FILES, LOG_LINE_LIMIT
 from .skip_baseline import collection_skips
-from .support import read_json, require, runner_context, sha
+from .support import read_json, require, runner_context, sha, source_evidence
 from .timing import load_timing
+
+
+def require_shard_indices(assignments):
+    """Ordinary indices are zero-based. The optional serial role is separate."""
+    require(isinstance(assignments, list) and all(isinstance(a, dict) for a in assignments),
+            "invalid shard assignments")
+    ids = [a.get("id") for a in assignments]
+    total = len(ids) - ids.count("serial")
+    require(total > 0 and ids.count("serial") <= 1
+            and all(isinstance(role, str) for role in ids)
+            and set(ids) - {"serial"} == {f"ordinary-{i:03d}" for i in range(total)},
+            "invalid shard index or total")
 
 
 def require_evidence_root(directory):
@@ -83,7 +95,8 @@ def _require_run_identity(metadata, value, argv, execution_attempt):
 
 
 def _require_session_events(directory):
-    rows = [json.loads(line) for line in (directory / "events.jsonl").read_text().splitlines()]
+    rows = [source_evidence.decode_json(line)
+            for line in (directory / "events.jsonl").read_bytes().splitlines()]
     require(all(isinstance(row, dict) for row in rows), "invalid event record")
 
     def one(event):
@@ -135,6 +148,7 @@ def _require_process_result(directory, collect_only, nodeids, reference, rows, t
                             expected_empty):
     rc = int((directory / "pytest-exit-code.txt").read_text())
     expected_rc = 5 if expected_empty and not nodeids and not reference else 0
+    require(nodeids or expected_rc == 5, "unexpected empty collection")
     require(type(terminal.get("exitstatus")) is int and type(timing.get("exitstatus")) is int
             and rc == terminal.get("exitstatus") == timing.get("exitstatus") == expected_rc,
             "pytest failed or process/session exits disagree")
@@ -144,8 +158,7 @@ def _require_process_result(directory, collect_only, nodeids, reference, rows, t
     require(not any(r.get("outcome") == "failed" for r in rows),
             "failed outcome contradicts successful exit")
     if collect_only:
-        require((nodeids or expected_rc == 5)
-                and not any(r.get("event") == "phase_timing" for r in rows),
+        require(not any(r.get("event") == "phase_timing" for r in rows),
                 "reference must be full collection-only evidence")
     else:
         diagnostic = load_timing().inspect(directory)
@@ -157,8 +170,8 @@ def _require_process_result(directory, collect_only, nodeids, reference, rows, t
 def inspect_session(directory, value, assignment, *, expected_empty=False, execution_attempt=None):
     """Validate immutable invocation binding before consuming passive case evidence."""
     _require_evidence_directory(directory)
-    metadata = read_json(directory / "metadata.json")
-    selection = read_json(directory / "selection.json")
+    metadata = source_evidence.decode_json((directory / "metadata.json").read_bytes())
+    selection = source_evidence.decode_json((directory / "selection.json").read_bytes())
     reference, collect_only, modules, role = _selection_plan(selection, value, assignment)
     argv, has_xml = _normalize_pytest_argv(
         selection["pytest_argv"], collect_only, reference, modules)
@@ -217,6 +230,7 @@ def require_reference_join(parts, expected_nodeids, expected_skips):
     have = set(joined["nodeids"])
     require(not expected - have, "shard union differs from full collection: missing node id")
     require(not have - expected, "shard union differs from full collection: extra node id")
+    require(have, "empty reference collection")
     require(joined["collection_skips"] == expected_skips,
             "reference and shards have different collection skips (collection skip mismatch)")
     return joined
@@ -284,11 +298,10 @@ def _collect_reference_part(expected, source, output, site, actual_runner, timin
     (part / "pytest-exit-code.txt").write_text(str(result.returncode))
     print_reference_listing(assignment["id"], listing, result.returncode)
     require(result.returncode in (0, 5), "reference part failed")
-    rows = [json.loads(line) for line in (part / "events.jsonl").read_text().splitlines()]
-    corpus = next(row for row in rows if row.get("event") == "collection_corpus")
-    nodeids = corpus.get("nodeids")
-    require(isinstance(nodeids, list), "reference part has no corpus")
-    start = next(row for row in rows if row.get("event") == "start")
+    rows, start, terminal, session, timing_row, collection, corpus = _require_session_events(part)
+    _require_bound_session(metadata, session, timing_row, collection, corpus, rows)
+    nodeids = _require_corpus(corpus)
+    _require_process_result(part, True, nodeids, False, rows, terminal, timing_row, True)
     execution_context = {key: start.get(key) for key in ("platform", "uid")}
     skips = collection_skips(xml, set(assignment["modules"])) if xml.is_file() else {}
     (part / "selection.json").write_text(json.dumps({
@@ -301,7 +314,8 @@ def _collect_reference_part(expected, source, output, site, actual_runner, timin
             "runner": runner, "execution_context": execution_context}
 
 
-def collect_reference_parts(expected, source, output, site, actual_runner, timing, only_id=None):
+def collect_reference_parts(expected, source, output, site, actual_runner, timing, only_id=None,
+                            *, diagnostics=None):
     """Collect-only once per module assignment.
 
     Each part is its own interpreter. That is not xdist: workers there reuse
@@ -312,6 +326,7 @@ def collect_reference_parts(expected, source, output, site, actual_runner, timin
     whole plan so a test can compare that oracle with the split union.
     """
     assignments = expected["assignments"]
+    require_shard_indices(assignments)
     if only_id is not None:
         assignments = [item for item in assignments if item["id"] == only_id]
         require(len(assignments) == 1, "unknown reference part")
@@ -328,6 +343,9 @@ def collect_reference_parts(expected, source, output, site, actual_runner, timin
     parts = [{"assignment_id": part["assignment_id"], "nodeids": part["nodeids"],
               "collection_skips": part["collection_skips"]} for part in collected]
     joined = join_reference_collections(parts)
+    if diagnostics is not None:
+        diagnostics["shard_counts"] = {p["assignment_id"]: len(p["nodeids"]) for p in parts}
+    require(only_id is not None or joined["nodeids"], "empty reference collection")
     payload = {
         "schema": 1, "assignment_id": "reference", "invocation_id": invocation,
         "nodeids": joined["nodeids"], "collection_skips": joined["collection_skips"],
