@@ -7,7 +7,7 @@ import subprocess
 import sys
 import tokenize
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
@@ -15,7 +15,11 @@ from pathlib import Path
 _CI_LIB = str(Path(__file__).resolve().parent / "lib")
 if _CI_LIB not in sys.path:
     sys.path.insert(0, _CI_LIB)
-from ci_constants import COMPLEXITY_CCN_LIMIT, COMPLEXITY_NLOC_LIMIT, DEADCODE_MIN_CONFIDENCE
+from ci_constants import (
+    COMPLEXITY_CCN_LIMIT,
+    COMPLEXITY_NLOC_LIMIT,
+    DEADCODE_MIN_CONFIDENCE,
+)
 
 BASELINE = ".quality/complexity-baseline.json"
 LIMITS = {"ccn": COMPLEXITY_CCN_LIMIT, "nloc": COMPLEXITY_NLOC_LIMIT}
@@ -28,6 +32,9 @@ EXCLUDED_DIRS = {".venv", "venv", "vendor", "node_modules", ".dart_tool"}
 class Function:
     metrics: dict[str, int]
     fingerprint: str
+    # Moving an unchanged function within a file must not count as an edit.
+    path: str = field(default="", compare=False)
+    line: int = field(default=0, compare=False)
 
 
 def run(repo, *command):
@@ -49,6 +56,8 @@ def functions(path, source):
             Function(
                 {"ccn": function.cyclomatic_complexity, "nloc": function.nloc},
                 sha256(body.encode()).hexdigest(),
+                path,
+                function.start_line,
             ),
         )
 
@@ -57,25 +66,82 @@ def over_limit(metrics):
     return any(metrics[name] > limit for name, limit in LIMITS.items())
 
 
+def excess(limit, current):
+    return {"limit": limit, "current": current, "delta": current - limit}
+
+
 def compare(current, previous, dead, baseline):
     violations = []
     for key, function in current.items():
         budget = baseline["functions"].get(key)
-        if budget is not None:
-            for metric, value in function.metrics.items():
-                if value > budget[metric]:
-                    violations.append(
-                        f"{key}: {metric} grew from {budget[metric]} to {value}"
-                    )
-        elif over_limit(function.metrics) and function != previous.get(key):
-            violations.append(
-                f"{key}: new or changed function exceeds limits {function.metrics}"
-            )
-    for language, count in dead.items():
+        if budget is None:
+            if not over_limit(function.metrics) or function == previous.get(key):
+                continue
+            budget = LIMITS
+            reason = "changed" if key in previous else "new"
+        else:
+            reason = "budget_growth"
+        for metric in LIMITS:
+            value = function.metrics[metric]
+            if value > budget[metric]:
+                violations.append(
+                    {
+                        "path": function.path,
+                        "line": function.line,
+                        "function": key.removeprefix(f"{function.path}::"),
+                        "reason": reason,
+                        "metric": metric,
+                        **excess(budget[metric], value),
+                    }
+                )
+    for language, count in sorted(dead.items()):
         budget = baseline["dead_code"][language]
         if count > budget:
-            violations.append(f"{language} dead code grew from {budget} to {count}")
+            violations.append({"language": language, **excess(budget, count)})
     return violations
+
+
+def group_violations(violations, dead_by_file):
+    files = {}
+    dead_code = {}
+    for violation in violations:
+        row = violation.copy()
+        if "language" in row:
+            language = row.pop("language")
+            row["by_file"] = dict(sorted(dead_by_file[language].items()))
+            dead_code[language] = row
+        else:
+            files.setdefault(row.pop("path"), []).append(row)
+    for rows in files.values():
+        rows.sort(key=lambda row: (row["line"], row["function"], row["metric"]))
+    return {"files": files, "dead_code": dead_code}
+
+
+def describe_excess(row):
+    return f"{row['current']} > {row['limit']} (+{row['delta']})"
+
+
+def print_report(report, as_json):
+    if as_json:
+        print(json.dumps(report, sort_keys=True))
+        return
+    summary = report["summary"]
+    print(
+        f"Scanned {summary['files']} files, {summary['functions']} functions, "
+        f"dead code {summary['dead_code']}"
+    )
+    for path, rows in sorted(report["files"].items()):
+        print(f"{path}:")
+        for row in rows:
+            reason = row["reason"].replace("_", " ")
+            print(
+                f"  L{row['line']} {row['function']} ({reason}): "
+                f"{row['metric']} {describe_excess(row)}"
+            )
+    for language, row in report["dead_code"].items():
+        print(f"{language} dead code: {describe_excess(row)}")
+        for path, count in row["by_file"].items():
+            print(f"  {path}: {count} current")
 
 
 def shrink(current, dead, baseline):
@@ -132,7 +198,7 @@ def read_source(repo, path):
     return (repo / path).read_text(encoding="utf-8")
 
 
-def count_dead_code(repo, paths, sources):
+def dead_code_by_file(repo, paths, sources):
     from vulture import Vulture
     from vulture.utils import ExitCode
 
@@ -162,8 +228,11 @@ def count_dead_code(repo, paths, sources):
                 if file in tracked_go:
                     dead_go.add((file, position["Line"], position["Col"]))
     return {
-        "go": len(dead_go),
-        "python": len(scanner.get_unused_code(min_confidence=DEADCODE_MIN_CONFIDENCE)),
+        "go": Counter(file.relative_to(repo).as_posix() for file, _, _ in dead_go),
+        "python": Counter(
+            str(item.filename)
+            for item in scanner.get_unused_code(min_confidence=DEADCODE_MIN_CONFIDENCE)
+        ),
     }
 
 
@@ -187,6 +256,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("repo", type=Path, help="root of the target Git checkout")
     parser.add_argument("--base", help="comparison commit, default HEAD")
+    parser.add_argument(
+        "--json", action="store_true", help="emit one JSON report on stdout"
+    )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument(
         "--init-baseline",
@@ -208,13 +280,14 @@ def main():
         ):
             raise ValueError("repo must be the root of the target Git checkout")
         baseline_path = repo / BASELINE
+        base = None
         if args.init_baseline or args.update_baseline:
             if args.init_baseline and baseline_path.exists():
                 raise ValueError("baseline already exists")
             baseline = (
                 validate_baseline(baseline_path.read_bytes())
                 if args.update_baseline
-                else None
+                else {}
             )
         else:
             base = (
@@ -252,10 +325,9 @@ def main():
             for measured in by_path.values()
             for key, value in measured.items()
         }
-        dead = count_dead_code(repo, paths, sources)
-        print(
-            f"Scanned {len(sources)} files, {len(current)} functions, dead code {dead}"
-        )
+        dead_by_file = dead_code_by_file(repo, paths, sources)
+        dead = {lang: sum(counts.values()) for lang, counts in dead_by_file.items()}
+        violations = []
 
         if args.init_baseline:
             updated = {
@@ -269,11 +341,13 @@ def main():
             baseline_path.parent.mkdir(parents=True, exist_ok=True)
             with baseline_path.open("x") as output:
                 output.write(json.dumps(updated, indent=2, sort_keys=True) + "\n")
+            status = "initialized"
         elif args.update_baseline:
             updated = shrink(current, dead, baseline)
             baseline_path.write_text(
                 json.dumps(updated, indent=2, sort_keys=True) + "\n"
             )
+            status = "updated"
         else:
             candidates = {
                 path
@@ -286,20 +360,33 @@ def main():
             violations = compare(
                 current, previous_functions(repo, base, candidates), dead, baseline
             )
-            for violation in violations:
-                print(violation)
-            return int(bool(violations))
+            status = "fail" if violations else "pass"
+        report = {
+            "status": status,
+            "base": base,
+            "summary": {
+                "files": len(sources),
+                "functions": len(current),
+                "dead_code": dead,
+            },
+            **group_violations(violations, dead_by_file),
+        }
+        print_report(report, args.json)
+        return int(bool(violations))
     except (
         OSError,
+        SyntaxError,
         ValueError,
         subprocess.CalledProcessError,
         ImportError,
         KeyError,
         TypeError,
     ) as error:
-        print(f"Quality ratchet could not complete: {error}", file=sys.stderr)
+        if args.json:
+            print(json.dumps({"status": "error", "error": str(error)}, sort_keys=True))
+        else:
+            print(f"Quality ratchet could not complete: {error}", file=sys.stderr)
         return 2
-    return 0
 
 
 if __name__ == "__main__":
