@@ -3,6 +3,8 @@
 
 Read-only. The gh CLI supplies job logs. This tool does not rerun workflows,
 download unrelated artifacts, or print log bodies.
+Use --json for per-cluster hashes and run IDs, or --summary json for aggregate
+causes including admission. Neither format includes raw node IDs or assertions.
 """
 
 from __future__ import annotations
@@ -25,7 +27,7 @@ from ci_constants import CI_FAILURE_CLUSTER_WORKERS
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ci_check_failures
-from admission_diagnostics import admission_cause, render_summary
+from admission_diagnostics import admission_log_cause, render_summary
 
 WORKFLOW = "Build & publish images"
 ADMISSION_STEP = "Plan complete Ops jobs before collection"
@@ -37,7 +39,6 @@ PYTEST_STEPS = (
 _ANSI = re.compile(r"\x1b\[[0-9;]*m")
 _YUEOPS_SHA = re.compile(r"\byueops ([0-9a-f]{40})\b")
 _SECRET = re.compile(r"(token|password|secret|authorization|bearer)", re.IGNORECASE)
-_ADMISSION = re.compile(r"^(?:::error::|##\[error\])?ADMISSION_(REJECTED|ERROR):\s*(.*)")
 
 
 def yueops_sha(title: object) -> str:
@@ -69,9 +70,9 @@ def parse_log(text: str) -> tuple[dict[str, str], set[str]]:
         if not reasons.get(node) or (reason and reason < reasons[node]):
             reasons[node] = reason
     for line in ci_check_failures.payloads(text):
-        match = _ADMISSION.match(line)
-        if match:
-            causes.add("input" if match[1] == "ERROR" else admission_cause(match[2]))
+        cause = admission_log_cause(line)
+        if cause:
+            causes.add(cause)
     return reasons, causes or {"unparsed"}
 
 
@@ -198,6 +199,8 @@ def collect(gh, repo: str, workflow: str, limit: int, workers: int = CI_FAILURE_
     runs = _objects(runs)
     for run in runs:
         _id(run.get("databaseId"))
+        if not isinstance(run.get("displayTitle", ""), str):
+            raise TypeError("失败运行标题无效")
     records = []
     stats = {"runs": len(runs), "pytest_jobs": 0, "jobs_without_node_ids": 0, "log_errors": 0}
     if include_admission:
@@ -221,10 +224,8 @@ def collect(gh, repo: str, workflow: str, limit: int, workers: int = CI_FAILURE_
             }
             try:
                 log_text = gh(["run", "view", "--repo", repo, "--job", str(job_id), "--log-failed"])
-                if not isinstance(log_text, str):
-                    raise TypeError("日志格式错误")
                 reasons, causes = parse_log(log_text)
-            except (RuntimeError, UnicodeError):
+            except (OSError, RuntimeError, TypeError, UnicodeError, subprocess.SubprocessError):
                 reasons, causes = {}, {"log_error"}
                 record["log_error"] = True
             record.update(nodeids=list(reasons), reasons=reasons, causes=sorted(causes))
@@ -249,7 +250,10 @@ def success_shas(gh, repo: str, workflow: str, limit: int) -> set[str]:
         "--limit", str(limit),
         "--json", "displayTitle",
     ]))
-    return {yueops_sha(run.get("displayTitle") or "") for run in _objects(runs)} - {""}
+    runs = _objects(runs)
+    if any(not isinstance(run.get("displayTitle"), str) for run in runs):
+        raise TypeError("成功运行标题无效")
+    return {yueops_sha(run["displayTitle"]) for run in runs} - {""}
 
 
 def render(rows: list[dict], stats: dict, success: set[str]) -> str:
@@ -264,6 +268,20 @@ def render(rows: list[dict], stats: dict, success: set[str]) -> str:
         node = ci_check_failures.display_node(row["id"])
         lines.append(f"{row['count']}\t{kind}\t{node}\t{row['reason']}")
     return "\n".join(lines) + "\n"
+
+
+def diagnostics(rows: list[dict], stats: dict, success: set[str]) -> dict:
+    """Keep arbitrary pytest parameters and log text out of machine-readable output."""
+    clusters = [
+        {
+            "node_hash": ci_check_failures.node_hash(row["id"]),
+            "count": row["count"],
+            "classification": classify(row, success),
+            "runs": row["runs"],
+        }
+        for row in rows
+    ]
+    return {"ok": True, "stats": stats, "clusters": clusters}
 
 
 def summarize(records, rows, stats, success, fmt):
@@ -282,27 +300,43 @@ def summarize(records, rows, stats, success, fmt):
 
 
 def main(argv: list[str] | None = None, gh=gh_exec) -> int:
-    parser = argparse.ArgumentParser(description="Count failing pytest ids from recent failed image builds")
+    argv = sys.argv[1:] if argv is None else argv
+    as_json = "--json" in argv
+    parser = argparse.ArgumentParser(
+        description=__doc__, add_help=not as_json, exit_on_error=not as_json, allow_abbrev=not as_json,
+    )
     parser.add_argument("--repo", default="onesyue/yueto-ci")
     parser.add_argument("--workflow", default=WORKFLOW)
     parser.add_argument("--limit", type=int, default=20)
     parser.add_argument("--success-limit", type=int, default=40)
-    parser.add_argument("--summary", choices=("json", "text"), help="按运行去重，输出失败根因摘要")
-    args = parser.parse_args(argv)
-    if args.limit < 1 or args.limit > 50:
-        print("limit must be 1..50", file=sys.stderr)
-        return 2
+    output = parser.add_mutually_exclusive_group()
+    output.add_argument("--summary", choices=("json", "text"), help="按运行去重，输出失败根因摘要")
+    output.add_argument("--json", action="store_true", help="输出脱敏的失败聚类和运行编号")
+
+    def fail(code: int, message: str) -> int:
+        if as_json:
+            print(json.dumps({"ok": False, "error": message}, ensure_ascii=False, sort_keys=True))
+        else:
+            print(message, file=sys.stderr)
+        return code
+
+    try:
+        args = parser.parse_args(argv)
+    except argparse.ArgumentError:
+        return fail(2, "命令行参数无效")
+    if not 1 <= args.limit <= 50:
+        return fail(2, "limit must be 1..50")
     if args.success_limit < 1:
-        print("成功运行查询数量必须为正数", file=sys.stderr)
-        return 2
+        return fail(2, "成功运行查询数量必须为正数")
     try:
         records, stats = collect(gh, args.repo, args.workflow, args.limit, include_admission=bool(args.summary))
         success = success_shas(gh, args.repo, args.workflow, args.success_limit)
     except (OSError, RuntimeError, TypeError, ValueError, subprocess.SubprocessError):
-        print("无法读取运行记录或返回的数据格式无效", file=sys.stderr)
-        return 2
+        return fail(1 if as_json else 2, "无法读取运行记录或返回的数据格式无效")
     rows = cluster(records)
-    if args.summary:
+    if args.json:
+        print(json.dumps(diagnostics(rows, stats, success), sort_keys=True))
+    elif args.summary:
         print(summarize(records, rows, stats, success, args.summary))
     else:
         print(render(rows, stats, success), end="")

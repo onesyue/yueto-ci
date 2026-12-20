@@ -62,13 +62,23 @@ def precheck(source, base, head):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    argv = sys.argv[1:] if argv is None else argv
+    as_json = "--json" in argv
+    parser = argparse.ArgumentParser(
+        description=__doc__, add_help=not as_json, exit_on_error=not as_json, allow_abbrev=not as_json,
+    )
     parser.add_argument("--repo", choices=["yueops"], required=True)
     parser.add_argument("--source", type=Path, default=ROOT.parent / "yueops")
     parser.add_argument("--base", required=True)
     parser.add_argument("--head", required=True)
-    parser.add_argument("--summary", choices=("json", "text"), help="输出不含原始证据的准入根因摘要")
-    args = parser.parse_args(argv)
+    output = parser.add_mutually_exclusive_group()
+    output.add_argument("--summary", choices=("json", "text"), help="输出不含原始证据的准入根因摘要")
+    output.add_argument("--json", dest="summary", action="store_const", const="json", help="等同于 --summary json")
+    try:
+        args = parser.parse_args(argv)
+    except argparse.ArgumentError:
+        print(render_summary("json", "error", {"input": 1}))
+        return 2
     try:
         accepted, reason = precheck(args.source, args.base, args.head)
     except (ValueError, OSError, subprocess.SubprocessError, LookupError, TypeError, RecursionError):
