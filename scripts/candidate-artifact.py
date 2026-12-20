@@ -8,7 +8,6 @@ evidence must read that attempt, and must not invent a name for a missing one.
 
 from __future__ import annotations
 
-import argparse
 import re
 import subprocess
 import sys
@@ -17,13 +16,14 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from lib.ci_constants import ARTIFACT_RETRY_DELAY_SECONDS, GITHUB_HTTP_TIMEOUT_SECONDS
+from lib.policy_cli import HandoffError, PolicyParser, run_handoff
 from source_evidence import Rejected, decode_json
 
 REPOSITORY = "onesyue/yueto-ci"
 RUN_ID = re.compile(r"[1-9][0-9]*")
 SERVICE = re.compile(r"[a-z0-9][a-z0-9-]*")
 SAFE_OUTPUT = re.compile(r"[A-Za-z0-9_.:*-]+")
-RETRYABLE = {"no handoff artifact for this run", "artifact list is unreadable"}
+RETRYABLE = {"missing_artifact", "list_unavailable"}
 
 
 def load_artifacts(path: Path | None, run_id: str) -> list:
@@ -36,13 +36,16 @@ def load_artifacts(path: Path | None, run_id: str) -> list:
         return raw
     if not RUN_ID.fullmatch(run_id):
         raise ValueError("invalid run id")
-    proc = subprocess.run(
-        ["gh", "api", "--paginate",
-         f"repos/{REPOSITORY}/actions/runs/{run_id}/artifacts",
-         "--jq", ".artifacts"],
-        check=False, capture_output=True, text=True, timeout=GITHUB_HTTP_TIMEOUT_SECONDS)
+    try:
+        proc = subprocess.run(
+            ["gh", "api", "--paginate",
+             f"repos/{REPOSITORY}/actions/runs/{run_id}/artifacts",
+             "--jq", ".artifacts"],
+            check=False, capture_output=True, timeout=GITHUB_HTTP_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired:
+        raise HandoffError("list_unavailable", "artifact list is unreadable") from None
     if proc.returncode != 0:
-        raise ValueError("artifact list is unreadable")
+        raise HandoffError("list_unavailable", "artifact list is unreadable")
     items: list = []
     for line in proc.stdout.splitlines():
         if not line.strip():
@@ -87,7 +90,7 @@ def _attempt(name: str, *, family: str, run_id: str, service: str | None) -> int
 
 
 def select(artifacts: list, *, family: str, run_id: str,
-           run_attempt: int, service: str | None) -> dict[str, str]:
+           run_attempt: int, service: str | None, require_digest: bool) -> dict[str, str]:
     if family not in {"admission", "candidate"}:
         raise ValueError("unknown handoff family")
     if not isinstance(run_id, str) or not RUN_ID.fullmatch(run_id):
@@ -109,69 +112,62 @@ def select(artifacts: list, *, family: str, run_id: str,
         if attempt is None:
             continue
         # Offline lists may omit the archive digest. The download verifies the bytes.
-        if "digest" in item:
-            digest = item["digest"]
+        if require_digest or "digest" in item:
+            digest = item.get("digest")
             if not isinstance(digest, str) or not re.fullmatch(
                 r"sha256:[0-9a-f]{64}", digest
             ):
-                raise Rejected("invalid handoff artifact digest")
+                raise HandoffError("invalid_digest", "invalid handoff artifact digest")
         if name in seen:
-            raise ValueError("duplicate handoff artifact")
+            raise HandoffError("duplicate_artifact", "duplicate handoff artifact")
         seen.add(name)
         counts[attempt] = counts.get(attempt, 0) + 1
         if counts[attempt] > 1:
-            raise ValueError("duplicate handoff artifact")
+            raise HandoffError("duplicate_artifact", "duplicate handoff artifact")
     eligible = [attempt for attempt in counts if attempt <= run_attempt]
     if not eligible:
-        raise ValueError("no handoff artifact for this run")
+        raise HandoffError("missing_artifact", "no handoff artifact for this run")
     chosen = run_attempt if run_attempt in counts else max(eligible)
     if family == "candidate":
         selected = f"candidate-{run_id}-{chosen}-{service}"
     else:
         selected = f"ops-admission-{run_id}-{chosen}"
-    return {"built_attempt": str(chosen), "name": selected}
+    outputs = {"built_attempt": str(chosen), "name": selected}
+    if not all(SAFE_OUTPUT.fullmatch(value) for value in outputs.values()):
+        raise ValueError("refusing to emit an unexpected handoff value")
+    return outputs
 
 
-def emit(selected: dict[str, str]) -> None:
-    for key in ("built_attempt", "name"):
-        value = selected[key]
-        if SAFE_OUTPUT.fullmatch(value) is None:
-            raise ValueError("refusing to emit an unexpected handoff value")
-        print(f"{key}={value}")
+def select_handoff(args) -> dict[str, str]:
+    if RUN_ID.fullmatch(args.run_attempt) is None:
+        raise ValueError("invalid run attempt")
+    run_attempt = int(args.run_attempt)
+    online = args.artifacts is None
+    attempt = 1
+    while True:
+        try:
+            return select(
+                load_artifacts(args.artifacts, args.run_id),
+                family=args.family, run_id=args.run_id, run_attempt=run_attempt,
+                service=args.service, require_digest=online,
+            )
+        except HandoffError as error:
+            if not online or error.code not in RETRYABLE or attempt == 3:
+                raise
+            attempt += 1
+            time.sleep(ARTIFACT_RETRY_DELAY_SECONDS)
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
+def main() -> int:
+    parser = PolicyParser(__doc__)
     parser.add_argument("operation", choices=("select",))
     parser.add_argument("--family", required=True, choices=("admission", "candidate"))
     parser.add_argument("--run-id", required=True)
     parser.add_argument("--run-attempt", required=True)
     parser.add_argument("--service", default=None)
     parser.add_argument("--artifacts", type=Path)
-    args = parser.parse_args()
-    if RUN_ID.fullmatch(args.run_attempt) is None:
-        raise ValueError("invalid run attempt")
-    run_attempt = int(args.run_attempt)
-    if args.artifacts is not None:
-        emit(select(load_artifacts(args.artifacts, args.run_id), family=args.family,
-                    run_id=args.run_id, run_attempt=run_attempt, service=args.service))
-        return
-    last: Exception | None = None
-    for attempt in range(1, 4):
-        try:
-            emit(select(load_artifacts(None, args.run_id), family=args.family,
-                        run_id=args.run_id, run_attempt=run_attempt, service=args.service))
-            return
-        except ValueError as error:
-            last = error
-            if str(error) not in RETRYABLE or attempt == 3:
-                break
-            time.sleep(ARTIFACT_RETRY_DELAY_SECONDS)
-    raise ValueError(str(last) if last else "no handoff artifact for this run")
+    return run_handoff(parser.parse_args(), select_handoff, "handoff artifact")
 
 
 if __name__ == "__main__":
-    try:
-        main()
-    except (ValueError, OSError) as error:
-        raise SystemExit(f"handoff artifact refused: {error}") from error
+    sys.exit(main())

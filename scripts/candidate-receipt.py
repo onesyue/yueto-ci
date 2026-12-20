@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Bind the verified candidate digest to one immutable workflow handoff."""
 
-import argparse
 import json
 import os
 import re
@@ -9,6 +8,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from lib.policy_cli import HandoffError, PolicyParser, run_handoff
 from source_evidence import Rejected, decode_json
 
 
@@ -33,7 +33,7 @@ def identity() -> dict[str, str | int]:
 
 def digest(value: object) -> str:
     if not isinstance(value, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", value):
-        raise ValueError("invalid immutable candidate digest")
+        raise HandoffError("invalid_digest", "invalid immutable candidate digest")
     return value
 
 
@@ -66,15 +66,11 @@ def read_receipt(path: Path, expected: dict) -> str:
         raise ValueError("candidate receipt identity differs from admitted plan")
     pinned = os.environ.get("CANDIDATE_DIGEST")
     if pinned is not None and value != digest(pinned):
-        raise ValueError("candidate receipt digest differs from expected digest")
+        raise HandoffError("digest_mismatch", "candidate receipt digest differs from expected digest")
     return value
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("operation", choices=("write", "read"))
-    parser.add_argument("path", type=Path)
-    args = parser.parse_args()
+def process_receipt(args) -> dict[str, str]:
     expected = identity()
     if args.operation == "write":
         expected["digest"] = digest(os.environ.get("CANDIDATE_DIGEST"))
@@ -82,12 +78,16 @@ def main() -> None:
         with args.path.open("x", encoding="utf-8") as stream:
             json.dump(expected, stream, sort_keys=True)
             stream.write("\n")
-    else:
-        print(f"digest={read_receipt(args.path, expected)}")
+        return {}
+    return {"digest": read_receipt(args.path, expected)}
+
+
+def main() -> int:
+    parser = PolicyParser(__doc__)
+    parser.add_argument("operation", choices=("write", "read"))
+    parser.add_argument("path", type=Path)
+    return run_handoff(parser.parse_args(), process_receipt, "candidate receipt")
 
 
 if __name__ == "__main__":
-    try:
-        main()
-    except (ValueError, OSError) as error:
-        raise SystemExit(f"candidate receipt refused: {error}") from error
+    sys.exit(main())

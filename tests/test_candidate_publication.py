@@ -4,11 +4,13 @@ import copy
 import importlib.util
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -16,6 +18,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from pytest_shards.support import workflow_identity
 
 RECEIPT = ROOT / "scripts/candidate-receipt.py"
+ARTIFACT = ROOT / "scripts/candidate-artifact.py"
 WORKFLOW = ROOT / ".github/workflows/build.yml"
 
 
@@ -30,9 +33,26 @@ class CandidateReceiptTest(unittest.TestCase):
                         GITHUB_RUN_ID="123", GITHUB_RUN_ATTEMPT="2",
                         CANDIDATE_DIGEST="sha256:" + "c" * 64)
 
-    def cli(self, operation, env=None):
-        return subprocess.run([sys.executable, str(RECEIPT), operation, str(self.path)],
-                              env=env or self.env, text=True, capture_output=True, timeout=10)
+    def cli(self, operation, env=None, *options):
+        return subprocess.run([sys.executable, str(RECEIPT), operation, str(self.path), *options],
+                              env=env or self.env, text=True, capture_output=True, timeout=10, check=False)
+
+    def test_json_status_never_emits_receipt_values(self):
+        other = dict(self.env, CANDIDATE_DIGEST="sha256:" + "d" * 64)
+        for operation, env, code in (
+            ("read", self.env, "io_error"),
+            ("write", self.env, None),
+            ("read", self.env, None),
+            ("read", other, "digest_mismatch"),
+            ("write", self.env, "io_error"),
+        ):
+            with self.subTest(operation=operation, code=code):
+                result = self.cli(operation, env, "--json")
+                self.assertEqual(result.returncode, int(bool(code)))
+                self.assertEqual(result.stderr, "")
+                self.assertEqual(json.loads(result.stdout), {
+                    "ok": not code, "errors": [{"code": code}] if code else [],
+                })
 
     def test_actual_producer_consumer_round_trip_and_no_overwrite(self):
         self.assertEqual(self.cli("write").returncode, 0)
@@ -255,9 +275,54 @@ class CandidateArtifactTest(unittest.TestCase):
         path = Path(self.temporary.name) / "artifacts.json"
         path.write_text(json.dumps(payload))
         return subprocess.run(
-            [sys.executable, str(ROOT / "scripts/candidate-artifact.py"), "select",
+            [sys.executable, str(ARTIFACT), "select",
              "--artifacts", str(path), *args],
-            text=True, capture_output=True, timeout=10)
+            text=True, capture_output=True, timeout=10, check=False)
+
+    def test_json_rejections_omit_paths_arguments_and_artifact_data(self):
+        args = ("--json", "--family", "admission", "--run-id", "9", "--run-attempt", "1")
+        bad = {"name": "ops-admission-9-1", "expired": False, "digest": "private"}
+        for payload, extra, code in (
+            ([bad], (), "invalid_digest"),
+            ([], (), "missing_artifact"),
+            (["private"], (), "invalid_evidence"),
+            ([], ("--private",), "invalid_arguments"),
+        ):
+            with self.subTest(code=code):
+                result = self.cli(payload, *args, *extra)
+                self.assertEqual(result.returncode, 2 if extra else 1)
+                self.assertEqual(result.stderr, "")
+                self.assertEqual(json.loads(result.stdout), {"ok": False, "errors": [{"code": code}]})
+
+    def test_online_selection_requires_digest_and_retries_only_transient_failures(self):
+        spec = importlib.util.spec_from_file_location("candidate_artifact", ARTIFACT)
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        args = SimpleNamespace(artifacts=None, family="candidate", service="web",
+                               run_id="9", run_attempt="2")
+        entry = {"name": "candidate-9-1-web", "expired": False}
+
+        def listing(item):
+            return subprocess.CompletedProcess([], 0, json.dumps([item]).encode())
+
+        with patch.object(module.subprocess, "run") as gh, patch.object(module.time, "sleep") as wait:
+            gh.return_value = listing(entry)
+            with self.assertRaisesRegex(ValueError, "invalid handoff artifact digest"):
+                module.select_handoff(args)
+            gh.assert_called_once()
+            wait.assert_not_called()
+            timeout = subprocess.TimeoutExpired("gh", 1)
+            gh.side_effect = [timeout, listing(dict(entry, digest="sha256:" + "a" * 64))]
+            self.assertEqual(module.select_handoff(args), {
+                "built_attempt": "1", "name": entry["name"],
+            })
+            wait.assert_called_once()
+            gh.side_effect = timeout
+            with self.assertRaises(module.HandoffError) as failure:
+                module.select_handoff(args)
+            self.assertEqual(failure.exception.code, "list_unavailable")
+            self.assertEqual(wait.call_count, 3)
 
     def test_resume_reads_the_attempt_that_stored_the_artifact(self):
         artifacts = [
