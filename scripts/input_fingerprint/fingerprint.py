@@ -35,9 +35,12 @@ def _digest(payload: object) -> str:
     return "sha256:" + hashlib.sha256(raw.encode()).hexdigest()
 
 
-def load_services(path: Path | None = None) -> dict[str, dict]:
+def load_services(path: Path | None = None, *, require_unique: bool = False) -> dict[str, dict]:
     data = json.loads((path or ROOT / "services.json").read_text(encoding="utf-8"))
-    return {entry["service"]: entry for entry in data}
+    services = {entry["service"]: entry for entry in data}
+    if require_unique and len(services) != len(data):
+        raise ValueError("duplicate service name")
+    return services
 
 
 _UI_UNITS = None
@@ -547,18 +550,25 @@ def feedback_command(args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     """Local diagnostics, independent of the CI and release CLI contracts."""
     parser = argparse.ArgumentParser(
-        description="Explain a build input fingerprint or diff it against --base.",
-        epilog="Exit 0 for success or no change, 1 for input or context changes, 3 for unknown.",
+        description="Explain, compare or audit local build inputs.",
+        epilog="Exit 0 for clean, 1 for drift, 2 for usage errors, 3 for unknown inputs.",
     )
     parser.add_argument("--repo", default=".", help="local Git checkout")
     parser.add_argument("--service", required=True)
     parser.add_argument("--services", type=Path, help="alternate services.json")
     parser.add_argument("--head", "--rev", default="HEAD", help="revision to explain (default HEAD)")
     parser.add_argument("--base", help="compare this revision with --head")
+    parser.add_argument("--verify-cache-key", action="store_true",
+                        help="recompute the committed input and context keys in reverse tree order")
+    parser.add_argument("--diagnose-strays", action="store_true",
+                        help="classify untracked and Git-ignored paths using committed build rules")
     parser.add_argument("--json", action="store_true", help="emit one JSON object")
     args = parser.parse_args(argv)
+    audit = args.verify_cache_key or args.diagnose_strays
+    if audit and args.base is not None:
+        parser.error("--base cannot be combined with a single-revision audit")
     try:
-        entry = load_services(args.services)[args.service]
+        entry = load_services(args.services, require_unique=audit)[args.service]
     except KeyError:
         parser.error(f"unknown service {args.service}")
     except (OSError, ValueError, TypeError) as exc:
@@ -573,11 +583,16 @@ def main(argv: list[str] | None = None) -> int:
         except Unknown as exc:
             return {"service": args.service, "revision": rev, "unknown": str(exc)}
 
-    head = snapshot(args.head)
-    if args.base is None:
-        report = explain(head)
+    if audit:
+        from .audit import inspect_local
+
+        report, code = inspect_local(args.repo, args.head, entry,
+                                     verify=args.verify_cache_key, strays=args.diagnose_strays)
+    elif args.base is None:
+        report = explain(snapshot(args.head))
         code = 3 if "unknown" in report else 0
     else:
+        head = snapshot(args.head)
         report = diff(snapshot(args.base), head)
         code = 3 if report["inputs"] == "unknown" else int(bool(report["reasons"]))
     if args.json:
