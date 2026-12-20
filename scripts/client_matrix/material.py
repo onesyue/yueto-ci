@@ -14,7 +14,8 @@ _UUID = re.compile(
 )
 _HEX = re.compile(r"^[0-9a-f]+$")
 _KEY = re.compile(r"^[A-Za-z0-9_-]{43}$")
-_HEX_BYTE = re.compile(r"[0-9a-f]{2}")
+_KEY_LINE = re.compile(r"[0-9a-f]{2}(?::[0-9a-f]{2})*:?")
+OPENSSL_TIMEOUT_SECONDS = 10
 
 
 @dataclass(frozen=True)
@@ -36,6 +37,10 @@ class Material:
 
 
 def validate_material(material: Material) -> None:
+    if not isinstance(material, Material) or not all(
+        isinstance(value, str) for value in material.secret_values()
+    ):
+        raise ValueError("invalid dial material")
     if _UUID.fullmatch(material.user_uuid) is None:
         raise ValueError("user uuid is not a lowercase uuid")
     if _HEX.fullmatch(material.obfs_password) is None or len(material.obfs_password) < 16:
@@ -62,40 +67,45 @@ def generate_material() -> Material:
 
 
 def _x25519_pair() -> tuple[str, str]:
-    pem = subprocess.check_output(
-        ["openssl", "genpkey", "-algorithm", "X25519"],
-        text=True,
-    )
-    text = subprocess.check_output(
-        ["openssl", "pkey", "-text", "-noout"],
-        input=pem,
-        text=True,
-    )
+    try:
+        pem = subprocess.check_output(
+            ["openssl", "genpkey", "-algorithm", "X25519"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=OPENSSL_TIMEOUT_SECONDS,
+        )
+        text = subprocess.check_output(
+            ["openssl", "pkey", "-text", "-noout"],
+            input=pem,
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=OPENSSL_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("openssl x25519 timed out") from None
+    except (OSError, subprocess.CalledProcessError, UnicodeError):
+        raise RuntimeError("openssl x25519 command failed") from None
     private_raw, public_raw = _split_key_text(text)
     return _raw_url(private_raw), _raw_url(public_raw)
 
 
 def _split_key_text(text: str) -> tuple[bytes, bytes]:
-    private_hex: list[str] = []
-    public_hex: list[str] = []
-    section = ""
+    if not isinstance(text, str) or not text:
+        raise RuntimeError("openssl x25519 parse failed")
+    sections: list[bytearray] = []
     for line in text.splitlines():
         stripped = line.strip().lower()
-        if stripped.startswith("priv:"):
-            section = "priv"
+        if not stripped or (not sections and stripped.startswith("x25519 private-key:")):
             continue
-        if stripped.startswith("pub:"):
-            section = "pub"
+        if (not sections and stripped == "priv:") or (len(sections) == 1 and stripped == "pub:"):
+            sections.append(bytearray())
             continue
-        if section == "":
-            continue
-        found = _HEX_BYTE.findall(stripped)
-        if section == "priv":
-            private_hex.extend(found)
-        else:
-            public_hex.extend(found)
-    private_raw = bytes.fromhex("".join(private_hex))
-    public_raw = bytes.fromhex("".join(public_hex))
+        if not sections or _KEY_LINE.fullmatch(stripped) is None:
+            raise RuntimeError("openssl x25519 parse failed")
+        sections[-1].extend(bytes.fromhex(stripped.replace(":", "")))
+    if len(sections) != 2:
+        raise RuntimeError("openssl x25519 parse failed")
+    private_raw, public_raw = map(bytes, sections)
     if len(private_raw) == 33 and private_raw[0] == 0:
         private_raw = private_raw[1:]
     if len(private_raw) != 32 or len(public_raw) != 32:

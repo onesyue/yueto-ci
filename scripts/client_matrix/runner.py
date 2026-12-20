@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from client_matrix.catalog import (
@@ -60,6 +60,18 @@ def plans() -> tuple[CellPlan, ...]:
     return tuple(found)
 
 
+def build_plan(cell_plans: tuple[CellPlan, ...]) -> dict:
+    supported = sum(plan.supported for plan in cell_plans)
+    return {
+        "summary": {
+            "total": len(cell_plans),
+            "supported": supported,
+            "unsupported": len(cell_plans) - supported,
+        },
+        "plan": [asdict(plan) for plan in cell_plans],
+    }
+
+
 def execute(cell_plans: tuple[CellPlan, ...], dial: Dial) -> tuple[CellResult, ...]:
     results: list[CellResult] = []
     for plan in cell_plans:
@@ -67,11 +79,12 @@ def execute(cell_plans: tuple[CellPlan, ...], dial: Dial) -> tuple[CellResult, .
             results.append(_result(plan, STATUS_UNSUPPORTED, plan.reason))
             continue
         status, detail = dial(plan)
-        detail = redact(detail)
-        if status not in {STATUS_PASS, STATUS_FAIL, STATUS_UNSUPPORTED}:
+        if status not in (STATUS_PASS, STATUS_FAIL, STATUS_UNSUPPORTED):
             status = STATUS_FAIL
             detail = "dial returned an unknown status"
-        results.append(_result(plan, status, detail))
+        if not isinstance(detail, str):
+            status, detail = STATUS_FAIL, "dial returned an invalid detail"
+        results.append(_result(plan, status, redact(detail)))
     return tuple(results)
 
 

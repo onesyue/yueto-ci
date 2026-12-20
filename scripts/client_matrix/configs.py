@@ -6,7 +6,6 @@ import json
 import re
 
 from client_matrix.catalog import (
-    CLIENTS_BY_ID,
     HOP_INTERVAL_SECONDS,
     HOP_PORT_FIRST,
     HOP_PORT_LAST,
@@ -39,19 +38,29 @@ from client_matrix.catalog import (
     XHTTP_PATH,
     XRAY_FINGERPRINT_CLASSICAL,
     XRAY_FINGERPRINT_HYBRID,
+    client_pin,
     client_speaks,
     listen_endpoint,
     node_profile,
+    require_protocol,
 )
 from client_matrix.material import Material, validate_material
 
 _PATH = re.compile(r"^[A-Za-z0-9_./:@-]{1,200}$")
 
 
+def validate_config_dir(config_dir: str) -> None:
+    if (
+        not isinstance(config_dir, str)
+        or _PATH.fullmatch(config_dir) is None
+        or ".." in config_dir.split("/")
+    ):
+        raise ValueError("config dir is not a plain path")
+
+
 def render_node(protocol: str, material: Material, config_dir: str) -> str:
     validate_material(material)
-    if _PATH.fullmatch(config_dir) is None:
-        raise ValueError("config dir is not a plain path")
+    validate_config_dir(config_dir)
     kernel = NODE_KERNEL_HY2 if node_profile(protocol) == NODE_PROFILE_HY2 else NODE_KERNEL_VLESS
     _host, port, _kind = listen_endpoint(protocol)
     return (
@@ -79,7 +88,8 @@ def render_node(protocol: str, material: Material, config_dir: str) -> str:
 
 
 def render_client(client_id: str, protocol: str, material: Material) -> tuple[str | None, str]:
-    pin = CLIENTS_BY_ID[client_id]
+    pin = client_pin(client_id)
+    require_protocol(protocol)
     validate_material(material)
     if not client_speaks(pin, protocol):
         return None, f"{client_id} does not speak {protocol}"
@@ -93,6 +103,7 @@ def render_client(client_id: str, protocol: str, material: Material) -> tuple[st
 
 
 def config_suffix(client_id: str) -> str:
+    client_pin(client_id)
     if client_id in {"mihomo", "yue-mihomo"}:
         return ".yaml"
     return ".json"
