@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from .fragments import forbid, read, require
+from .fragments import FragmentMismatch, forbid, read, require
 
 _DART_PART_RE = re.compile(r"""^\s*part\s+['"]([^'"]+)['"]\s*;""", re.MULTILINE)
 
@@ -99,14 +99,12 @@ def validate_yuelink(root: Path, contract: dict) -> None:
     # while tolerating single-line or multiline Dart formatter wrapping.
     sub_api = identity["account_subscription_api"]
     if not re.search(rf"\bgetRawData\(\s*['\"]{re.escape(sub_api)}['\"]", panel_api):
-        raise RuntimeError(
-            "YueLink account subscription verb is missing native contract fragments: "
-            f"['getRawData({sub_api!r})']"
+        raise FragmentMismatch(
+            "YueLink account subscription verb", [f"getRawData({sub_api!r})"], required=True
         )
     if re.search(rf"\bpost\w*\(\s*['\"]{re.escape(sub_api)}['\"]", panel_api):
-        raise RuntimeError(
-            "YueLink retired account subscription verb contains retired contract fragments: "
-            f"['post*({sub_api!r})']"
+        raise FragmentMismatch(
+            "YueLink retired account subscription verb", [f"post*({sub_api!r})"], required=False
         )
     require(
         panel_api,
