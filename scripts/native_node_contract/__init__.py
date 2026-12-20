@@ -1,8 +1,8 @@
 """Native-node contract validators, one module per product.
 
-The CLI entry point is scripts/validate-native-node-contract.py. For a JSON
-report use scripts/native_node_contract/test_contract_report.py --json with
-the same validation arguments.
+Use python -m scripts.native_node_contract with the validation arguments
+from scripts/validate-native-node-contract.py. Add --json for component
+counts and the first mismatch in each failed check.
 """
 
 from __future__ import annotations
@@ -65,6 +65,10 @@ class ContractReport:
             mismatches[component] = {"message": message}
         return {
             "checks": self.checks.copy(),
+            "summary": {
+                status: list(self.checks.values()).count(status)
+                for status in ("passed", "failed", "not_run")
+            },
             "exit_code": exit_code,
             "message": message,
             "mismatches": mismatches,

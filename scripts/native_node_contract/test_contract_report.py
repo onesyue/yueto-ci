@@ -7,65 +7,15 @@ reports all failed components. Without --json the entry point runs unchanged.
 """
 
 import hashlib
-import importlib.util
-import io
 import json
 import runpy
 import shutil
 import subprocess
 import sys
-from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 VALIDATOR = ROOT / "scripts/validate-native-node-contract.py"
-
-
-def _replay_with_report() -> int:
-    spec = importlib.util.spec_from_file_location("contract_under_test", VALIDATOR)
-    assert spec and spec.loader
-    cli = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(cli)
-    from native_node_contract import ContractReport
-
-    # Share the real parser and dispatch. Only this private CLI instance
-    # continues to the next component if a validator detects drift.
-    report = ContractReport()
-
-    def observe(name, group):
-        validate = getattr(cli, name)
-
-        def record(*args, **kwargs):
-            report.check(group, validate, *args, **kwargs)
-
-        setattr(cli, name, record)
-
-    observe("validate_canonical_proto_mirror", "proto")
-    for product in ("node", "yueboard", "yuelink", "yueops"):
-        observe(f"validate_{product}", "fragments")
-    observe("validate_trust", "trust")
-
-    output = io.StringIO()
-    with redirect_stdout(output), redirect_stderr(output):
-        try:
-            code = cli.main()
-        except SystemExit as exc:  # argparse help or usage error
-            code = int(exc.code or 0)
-        except (
-            RuntimeError,
-            OSError,
-            ValueError,
-            TypeError,
-            LookupError,
-            AttributeError,
-        ) as exc:
-            # Unhandled input errors also exit 1. Keep the failure and its type
-            # in the report even when loading the policy fails before dispatch.
-            code = 1
-            print(f"{type(exc).__name__}: {exc}")
-    result = report.result(code, output.getvalue().strip())
-    print(json.dumps(result, sort_keys=True))
-    return result["exit_code"]
 
 
 def _run(script, *args):
@@ -150,7 +100,7 @@ def test_usage_error_preserves_exit_code():
     _assert_replay(["--kind", "unknown"], 2)
 
 
-def test_missing_policy_reports_failure_before_any_check(tmp_path, monkeypatch):
+def test_invalid_policy_reports_failure_before_any_check(tmp_path, monkeypatch):
     # Isolate the policy root while importing the real package from this checkout.
     scripts = tmp_path / "scripts"
     replay = scripts / "native_node_contract" / Path(__file__).name
@@ -158,17 +108,28 @@ def test_missing_policy_reports_failure_before_any_check(tmp_path, monkeypatch):
     shutil.copyfile(VALIDATOR, scripts / VALIDATOR.name)
     shutil.copyfile(__file__, replay)
     monkeypatch.setenv("PYTHONPATH", str(ROOT / "scripts"))
-    result = _run(replay, "--kind", "yuelink", "--source", tmp_path, "--json")
-    assert result.returncode == 1 and not result.stderr
-    report = json.loads(result.stdout)
-    assert report["exit_code"] == 1
-    assert report["checks"] == dict.fromkeys(("proto", "fragments", "trust"), "not_run")
-    assert "native-node-contract.json" in report["message"]
+    policy = tmp_path / "native-node-contract.json"
+    for content, error in (
+        (None, policy.name),
+        ("{", "JSONDecodeError"),
+        ("[]", "integer version"),
+        ("{}", "integer version"),
+        ('{"version": true}', "integer version"),
+        ('{"version": 9, "version": 9}', "duplicate key 'version'"),
+        ('{"version": 9, "layout": {"a": {}, "a": {}}}', "duplicate key 'a'"),
+    ):
+        if content is not None:
+            policy.write_text(content, encoding="utf-8")
+        result = _run(replay, "--kind", "yuelink", "--source", tmp_path, "--json")
+        assert result.returncode == 1 and not result.stderr
+        report = json.loads(result.stdout)
+        assert report["exit_code"] == 1
+        assert report["checks"] == dict.fromkeys(("proto", "fragments", "trust"), "not_run")
+        assert error in report["mismatches"]["input"]["message"]
 
 
 if __name__ == "__main__":
-    if "--json" in sys.argv[1:]:
-        sys.argv.remove("--json")
-        sys.argv[0] = str(VALIDATOR)
-        raise SystemExit(_replay_with_report())
-    runpy.run_path(str(VALIDATOR), run_name="__main__")
+    sys.path.insert(0, str(ROOT / "scripts"))
+    from native_node_contract.__main__ import main
+
+    raise SystemExit(main(VALIDATOR))

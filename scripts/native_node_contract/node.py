@@ -2,15 +2,27 @@
 
 from __future__ import annotations
 
+import re
 import sys
-from pathlib import Path as _ConstantsPath
-_CI_LIB = str(_ConstantsPath(__file__).resolve().parents[1] / "lib")
+from dataclasses import dataclass
+from pathlib import Path
+
+_CI_LIB = str(Path(__file__).resolve().parents[1] / "lib")
 if _CI_LIB not in sys.path:
     sys.path.insert(0, _CI_LIB)
-from ci_constants import NODE_CONFIG_MIN_FILES, NODE_CONTROLPLANE_MIN_FILES, NODE_HYSTERIA_MIN_FILES, NODE_HYSTERIA_TEST_MIN_FILES, NODE_IMAGE_BIN_COPY, NODE_MODEL_MIN_FILES, NODE_SERVICE_MIN_FILES, NODE_SERVICE_TEST_MIN_FILES, NODE_XRAY_MIN_FILES, NODE_XRAY_TEST_MIN_FILES
 
-import re
-from pathlib import Path
+from ci_constants import (
+    NODE_CONFIG_MIN_FILES,
+    NODE_CONTROLPLANE_MIN_FILES,
+    NODE_HYSTERIA_MIN_FILES,
+    NODE_HYSTERIA_TEST_MIN_FILES,
+    NODE_IMAGE_BIN_COPY,
+    NODE_MODEL_MIN_FILES,
+    NODE_SERVICE_MIN_FILES,
+    NODE_SERVICE_TEST_MIN_FILES,
+    NODE_XRAY_MIN_FILES,
+    NODE_XRAY_TEST_MIN_FILES,
+)
 
 from .fragments import forbid, read, read_package, require, rpc_name
 
@@ -121,7 +133,73 @@ def validate_node_test_chain(makefile: str) -> None:
 
 
 
-def _read_node_inputs(root: Path, contract: dict) -> dict[str, object]:
+@dataclass(frozen=True)
+class _NodeSpec:
+    artifacts: list[str]
+    required_rpcs: list[str]
+    retired_rpcs: list[str]
+    report_rpc: str
+    capabilities: list[str]
+
+
+def _rpc(value: object, field: str) -> str:
+    if not isinstance(value, str) or not re.fullmatch(
+        r"/[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*/[A-Za-z_]\w*", value, re.ASCII
+    ):
+        raise RuntimeError(f"{field} requires a service and RPC method path")
+    return rpc_name(value)
+
+
+def _entries(section: dict, field: str) -> list[str]:
+    values = section.get(field)
+    if not isinstance(values, list) or not values:
+        raise RuntimeError(f"{field} requires a non-empty list")
+    for index, value in enumerate(values):
+        if not isinstance(value, str) or not value.strip() or value != value.strip():
+            raise RuntimeError(f"{field}[{index}] requires a non-blank string")
+    if len(set(values)) != len(values):
+        raise RuntimeError(f"duplicate entry in {field}")
+    return values
+
+
+def _node_spec(contract: dict) -> _NodeSpec:
+    """Validate the declarations before any checkout reads can mask policy errors."""
+    for section in ("layout", "control", "presence"):
+        value = contract.get(section) if isinstance(contract, dict) else None
+        if not isinstance(value, dict) or not value:
+            raise RuntimeError(f"node contract requires a non-empty {section} object")
+    layout = contract["layout"]
+    if not all(isinstance(slot, str) and slot.strip() for slot in layout):
+        raise RuntimeError("layout requires non-blank slot names")
+    artifacts = []
+    names: set[str] = set()
+    for slot, declaration in sorted(layout.items()):
+        artifact = declaration.get("artifact") if isinstance(declaration, dict) else None
+        if not isinstance(artifact, str) or not artifact or artifact != artifact.strip():
+            raise RuntimeError(f"layout.{slot}.artifact requires a file path")
+        name = artifact.rsplit("/", 1)[-1]
+        if name in ("", ".", "..") or name != name.strip():
+            raise RuntimeError(f"layout.{slot}.artifact requires a file path")
+        if name in names:
+            raise RuntimeError(f"duplicate artifact name in layout.{slot}.artifact")
+        names.add(name)
+        artifacts.append(artifact)
+
+    control, presence = contract["control"], contract["presence"]
+    required = [_rpc(path, "static_node_rpcs") for path in _entries(control, "static_node_rpcs")]
+    required.append(_rpc(control.get("machine_status_rpc"), "machine_status_rpc"))
+    retired = [_rpc(path, "retired_rpcs") for path in _entries(control, "retired_rpcs")]
+    report = _rpc(presence.get("report_rpc"), "report_rpc")
+    # The proto guard matches method names, even when services differ.
+    if len(set(required)) != len(required) or len(set(retired)) != len(retired):
+        raise RuntimeError("duplicate RPC method in node contract")
+    if set(retired).intersection(required + [report]):
+        raise RuntimeError("retired RPC method also required by node contract")
+    capabilities = _entries(presence, "release_a_rollout_capabilities")
+    return _NodeSpec(artifacts, required, retired, report, capabilities)
+
+
+def _read_node_inputs(root: Path) -> dict[str, str]:
     dockerfile = read(root / "Dockerfile")
     makefile = read(root / "Makefile")
     launcher = read(root / "cmd/yue-node-launcher/main.go")
@@ -161,8 +239,6 @@ def _read_node_inputs(root: Path, contract: dict) -> dict[str, object]:
     hysteria_test = read_package(
         root / "internal/kernel/hysteria", "*_test.go", min_files=NODE_HYSTERIA_TEST_MIN_FILES
     )
-    artifacts = [slot["artifact"] for slot in contract["layout"].values()]
-    presence = contract["presence"]
     return {
         "dockerfile": dockerfile,
         "makefile": makefile,
@@ -179,12 +255,10 @@ def _read_node_inputs(root: Path, contract: dict) -> dict[str, object]:
         "xray_test": xray_test,
         "hysteria": hysteria,
         "hysteria_test": hysteria_test,
-        "artifacts": artifacts,
-        "presence": presence,
     }
 
 
-def _check_node_contract(root: Path, contract: dict, sources: dict[str, object]) -> None:
+def _check_node_contract(root: Path, spec: _NodeSpec, sources: dict[str, str]) -> None:
     dockerfile = sources["dockerfile"]
     makefile = sources["makefile"]
     launcher = sources["launcher"]
@@ -200,9 +274,6 @@ def _check_node_contract(root: Path, contract: dict, sources: dict[str, object])
     xray_test = sources["xray_test"]
     hysteria = sources["hysteria"]
     hysteria_test = sources["hysteria_test"]
-    artifacts = sources["artifacts"]
-    presence = sources["presence"]
-    presence = contract["presence"]
     require(
         dockerfile,
         [
@@ -231,18 +302,17 @@ def _check_node_contract(root: Path, contract: dict, sources: dict[str, object])
         ["yue_profile_hy2", "yue_profile_vless", "profile dependency violation"],
         "profile dependency gate",
     )
-    for artifact in artifacts:
+    for artifact in spec.artifacts:
         if Path(artifact).name not in dockerfile:
             raise RuntimeError(f"Dockerfile does not build native artifact {artifact}")
     require(
         proto,
-        [f"rpc {rpc_name(path)}(" for path in contract["control"]["static_node_rpcs"]]
-        + [f"rpc {rpc_name(contract['control']['machine_status_rpc'])}("],
+        [f"rpc {name}(" for name in spec.required_rpcs],
         "yue-node ConnectRPC mirror",
     )
     forbid(
         proto,
-        [f"rpc {rpc_name(path)}(" for path in contract["control"]["retired_rpcs"]]
+        [f"rpc {name}(" for name in spec.retired_rpcs]
         + [
             "bool auto_tls = 15;",
             "string domain = 16;",
@@ -256,12 +326,12 @@ def _check_node_contract(root: Path, contract: dict, sources: dict[str, object])
     require(proto, ["reserved 15 to 20;"], "yue-node native NodeConfig")
     require(
         proto,
-        [f"rpc {rpc_name(presence['report_rpc'])}("],
+        [f"rpc {spec.report_rpc}("],
         "yue-node presence report RPC",
     )
     require(
         controlplane,
-        [f'"{capability}"' for capability in presence["release_a_rollout_capabilities"]]
+        [f'"{capability}"' for capability in spec.capabilities]
         + [
             '"crypto/rand"',
             "io.ReadFull(entropy, processRaw[:])",
@@ -338,7 +408,7 @@ def _check_node_contract(root: Path, contract: dict, sources: dict[str, object])
     runtime_go = "\n".join(
         read(path)
         for source_dir in (root / "cmd", root / "internal")
-        for path in source_dir.rglob("*.go")
+        for path in sorted(source_dir.rglob("*.go"))
     )
     forbid(
         runtime_go,
@@ -349,5 +419,5 @@ def _check_node_contract(root: Path, contract: dict, sources: dict[str, object])
 
 def validate_node(root: Path, contract: dict) -> None:
     """Check one yue-node checkout against the central native contract."""
-    sources = _read_node_inputs(root, contract)
-    _check_node_contract(root, contract, sources)
+    spec = _node_spec(contract)
+    _check_node_contract(root, spec, _read_node_inputs(root))
