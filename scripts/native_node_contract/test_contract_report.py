@@ -2,8 +2,8 @@
 
     python scripts/native_node_contract/test_contract_report.py --kind yuelink --source PATH --json
 
-The test harness observes the entry point's own checks in a fresh process.
-Without --json, it runs the entry point unchanged.
+JSON mode runs the entry point's independent checks in a fresh process and
+reports all failed components. Without --json the entry point runs unchanged.
 """
 
 import hashlib
@@ -26,18 +26,17 @@ def _replay_with_report() -> int:
     assert spec and spec.loader
     cli = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(cli)
+    from native_node_contract import ContractReport
 
-    # Only instrument this instance of the script. Keep its dispatch, ordering,
-    # fail-fast behavior and original error messages, including pre-check errors.
-    checks = dict.fromkeys(("proto", "fragments", "trust"), "not_run")
+    # Share the real parser and dispatch. Only this private CLI instance
+    # continues to the next component if a validator detects drift.
+    report = ContractReport()
 
     def observe(name, group):
         validate = getattr(cli, name)
 
         def record(*args, **kwargs):
-            checks[group] = "failed"
-            validate(*args, **kwargs)
-            checks[group] = "passed"
+            report.check(group, validate, *args, **kwargs)
 
         setattr(cli, name, record)
 
@@ -64,9 +63,9 @@ def _replay_with_report() -> int:
             # in the report even when loading the policy fails before dispatch.
             code = 1
             print(f"{type(exc).__name__}: {exc}")
-    report = {"checks": checks, "exit_code": code, "message": output.getvalue().strip()}
-    print(json.dumps(report, sort_keys=True))
-    return code
+    result = report.result(code, output.getvalue().strip())
+    print(json.dumps(result, sort_keys=True))
+    return result["exit_code"]
 
 
 def _run(script, *args):
@@ -92,11 +91,12 @@ def _assert_replay(
     result = _run(__file__, "--json", *args)
     assert result.returncode == code, result.stderr
     assert result.stderr == ""
-    assert json.loads(result.stdout) == {
-        "checks": {"proto": proto, "fragments": fragments, "trust": trust},
-        "exit_code": code,
-        "message": (real.stderr or real.stdout).strip(),
-    }
+    report = json.loads(result.stdout)
+    assert report["checks"] == {"proto": proto, "fragments": fragments, "trust": trust}
+    assert report["exit_code"] == code
+    assert report["message"] == (real.stderr or real.stdout).strip()
+    failed = {name for name, status in report["checks"].items() if status == "failed"}
+    assert set(report["mismatches"]) == ({"usage"} if code == 2 else failed)
     return result.stdout
 
 
@@ -117,7 +117,7 @@ def test_report_observes_fragment_and_trust_failures(tmp_path, monkeypatch):
 
     summary = tmp_path / "lib/domain/account/device_summary.dart"
     summary.write_text("final floor = ;", encoding="utf-8")
-    failure = _assert_replay(args, 1, fragments="failed")
+    failure = _assert_replay(args, 1, fragments="failed", trust="failed")
     assert "missing native contract fragments" in failure
 
     summary.write_bytes(b"\xff")
@@ -140,9 +140,9 @@ def test_report_distinguishes_proto_failure_from_later_checks(tmp_path):
         encoding="utf-8",
     )
     args = ["--kind", "yue-node", "--source", node, "--yueboard-contract-source", board]
-    _assert_replay(args, 1, proto="passed", fragments="failed")
+    _assert_replay(args, 1, proto="passed", fragments="failed", trust="failed")
     (board / relative).write_bytes(data + b"// changed\n")
-    failure = _assert_replay(args, 1, proto="failed")
+    failure = _assert_replay(args, 1, proto="failed", fragments="failed", trust="failed")
     assert "differs byte-for-byte" in failure
 
 

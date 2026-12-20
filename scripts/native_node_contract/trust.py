@@ -13,22 +13,29 @@ from __future__ import annotations
 import base64
 import re
 from pathlib import Path
+from typing import NoReturn
 
 from .fragments import read, require
 
 _CANONICAL = ("full-object", "known-fields")
 _PRODUCTS = ("yueops", "yueboard", "yuelink", "yue-node", "release-workstation")
-_DART_CONST_RE = re.compile(r"const\s+String\s+(\w+)\s*=\s*'([^']*)'\s*;")
+_DART_CONST_RE = re.compile(r"\bconst\s+String\s+(\w+)\s*=\s*'([^']*)'\s*;")
+_DART_UPDATE_MAP_RE = re.compile(
+    r"\bkUpdateManifestPublicKeysB64\s*=\s*(?:const\s+)?"
+    r"(?:<\s*String\s*,\s*String\s*>\s*)?\{([^{}]*)\}\s*;"
+)
 _DART_MAP_ENTRY_RE = re.compile(r"(\w+)\s*:\s*'([A-Za-z0-9+/=]+)'")
 _GO_CONST_RE = re.compile(r"^\s*(\w+)\s*=\s*\"([^\"]*)\"", re.MULTILINE)
 
 
-def _fail(message: str) -> None:
+def _fail(message: str) -> NoReturn:
     raise RuntimeError(f"YTC: {message}")
 
 
 def validate_contract_core(contract: dict) -> None:
     """Self-consistency of the central record. Runs for every product kind."""
+    if not isinstance(contract, dict):
+        _fail("contract must be an object")
     trust = contract.get("trust_plane")
     policy = contract.get("transport_policy")
     compat = contract.get("compat")
@@ -40,12 +47,18 @@ def validate_contract_core(contract: dict) -> None:
     if not isinstance(keys, dict) or not keys:
         _fail("trust_plane.keys must name at least one key")
     for key_id, value in keys.items():
+        if not isinstance(key_id, str) or not key_id.strip() or key_id != key_id.strip():
+            _fail("trust_plane.keys contains an invalid key id")
+        if not isinstance(value, str):
+            _fail(f"key {key_id} is not base64")
         try:
             raw = base64.b64decode(value, validate=True)
-        except (ValueError, TypeError):
+        except ValueError:
             _fail(f"key {key_id} is not base64")
         if len(raw) != 32:
             _fail(f"key {key_id} is not a 32-byte Ed25519 public key")
+        if base64.b64encode(raw).decode("ascii") != value:
+            _fail(f"key {key_id} is not canonical base64")
     if len(set(keys.values())) != len(keys):
         _fail("one public key is registered under two key ids")
     planes = trust.get("planes")
@@ -56,7 +69,7 @@ def validate_contract_core(contract: dict) -> None:
         if not isinstance(ring, list) or not ring:
             _fail(f"plane {plane} has an empty ring")
         for key_id in ring:
-            if key_id not in keys:
+            if not isinstance(key_id, str) or key_id not in keys:
                 _fail(f"plane {plane} names unknown key {key_id}")
             if key_id in owner:
                 # Plane separation: a compromise in one plane must not sign for another.
@@ -66,9 +79,13 @@ def validate_contract_core(contract: dict) -> None:
     if not isinstance(documents, dict) or not documents:
         _fail("trust_plane.documents is required")
     for kind, doc in documents.items():
+        if not isinstance(doc, dict):
+            _fail(f"document {kind} must be an object")
         plane = doc.get("plane")
-        if plane not in planes:
+        if not isinstance(plane, str) or plane not in planes:
             _fail(f"document {kind} names unknown plane {plane}")
+        if not isinstance(doc.get("path"), str) or not doc["path"].strip():
+            _fail(f"document {kind} must name a non-blank path")
         if doc.get("signing_key") not in planes[plane]:
             _fail(f"document {kind} signs with a key outside plane {plane}")
         if doc.get("canonical") not in _CANONICAL:
@@ -80,6 +97,10 @@ def validate_contract_core(contract: dict) -> None:
             _fail(f"document {kind} must name known verifiers")
         if doc.get("signer") in verifiers:
             _fail(f"document {kind} is verified only by its own signer")
+    for kind, plane in (("edge-roster", "roster"), ("client-config", "client-config"),
+                        ("update-manifest", "update-manifest")):
+        if kind not in documents or documents[kind]["plane"] != plane:
+            _fail(f"trust_plane.documents must bind {kind} to the {plane} plane")
     protocols = policy.get("node_inbound_protocols")
     forbidden = policy.get("forbidden_transports")
     if not isinstance(protocols, dict) or not isinstance(forbidden, list) or not forbidden:
@@ -203,7 +224,40 @@ def _documents_signed_by(contract: dict, product: str) -> dict[str, dict]:
 
 
 def _dart_constants(text: str) -> dict[str, str]:
-    return {name: value for name, value in _DART_CONST_RE.findall(text)}
+    constants: dict[str, str] = {}
+    for name, value in _DART_CONST_RE.findall(text):
+        if name in constants:
+            _fail(f"YueLink trust_roots.dart repeats {name}")
+        constants[name] = value
+    return constants
+
+
+def _update_ring(roots: str, constants: dict[str, str], trust: dict) -> set[str]:
+    """Bind each shipped key to its ID. Future contract keys need not ship yet."""
+    maps = _DART_UPDATE_MAP_RE.findall(roots)
+    if len(maps) != 1:
+        _fail("YueLink trust_roots.dart must define one kUpdateManifestPublicKeysB64 map")
+    entries = maps[0].strip().removesuffix(",").split(",")
+    shipped: dict[str, str] = {}
+    for entry in entries:
+        match = _DART_MAP_ENTRY_RE.fullmatch(entry.strip())
+        if not match:
+            _fail("YueLink trust_roots.dart has a malformed update-manifest entry")
+        name, value = match.groups()
+        key_id = constants.get(name)
+        if key_id is None or key_id not in trust["planes"]["update-manifest"]:
+            _fail(f"YueLink {name} names an update-manifest key that the contract does not record")
+        if key_id in shipped:
+            _fail(f"YueLink trust_roots.dart repeats update-manifest key {key_id}")
+        if value != trust["keys"][key_id]:
+            _fail(f"YueLink update-manifest public key differs from the contract for {key_id}")
+        shipped[key_id] = value
+    for name in ("kUpdateManifestCurrentKeyId", "kUpdateManifestNextKeyId"):
+        if constants.get(name) not in shipped:
+            _fail(f"YueLink trust_roots.dart is missing the update-manifest key for {name}")
+    if constants["kUpdateManifestCurrentKeyId"] == constants["kUpdateManifestNextKeyId"]:
+        _fail("YueLink current and next update-manifest key ids must be distinct")
+    return set(shipped.values())
 
 
 def validate_yuelink_trust(root: Path, contract: dict) -> None:
@@ -211,12 +265,13 @@ def validate_yuelink_trust(root: Path, contract: dict) -> None:
     keys = trust["keys"]
     roots_path = root / "lib/shared/trust_roots.dart"
     roots = read(roots_path)
+    # Ignore commented-out declarations without treating '//' inside base64 as a comment.
+    roots = re.sub(r"('[^'\n]*')|//[^\n]*|/\*.*?\*/", r"\1", roots, flags=re.DOTALL)
     constants = _dart_constants(roots)
     # Verifier rings, as the client actually trusts them.
     roster_ring = {constants.get("kRosterPubKeyB64")}
     config_ring = {constants.get("kClientConfigCurrentPubKeyB64")}
-    ring_names = {name: value for name, value in _DART_MAP_ENTRY_RE.findall(roots)}
-    update_ring = {value for value in ring_names.values()}
+    update_ring = _update_ring(roots, constants, trust)
     rings = {"roster": roster_ring, "client-config": config_ring, "update-manifest": update_ring}
     for kind, doc in _documents_verified_by(contract, "yuelink").items():
         ring = rings.get(doc["plane"])
@@ -234,9 +289,6 @@ def validate_yuelink_trust(root: Path, contract: dict) -> None:
     signing = trust["documents"]["client-config"]["signing_key"]
     if config_key_id != signing:
         _fail(f"YueLink client-config key id {config_key_id!r} != contract {signing!r}")
-    for name in ("kUpdateManifestCurrentKeyId", "kUpdateManifestNextKeyId"):
-        if constants.get(name) not in trust["planes"]["update-manifest"]:
-            _fail(f"YueLink {name} is not in the contract update-manifest plane")
     require(read(root / "lib/core/client_config/client_config_service.dart"), [
         "this.pubKeyB64 = kClientConfigCurrentPubKeyB64",
         "json['key_id'] != kClientConfigCurrentKeyId",

@@ -9,6 +9,10 @@ from pathlib import Path
 def read(path: Path) -> str:
     try:
         return path.read_text(encoding="utf-8")
+    except UnicodeDecodeError as exc:
+        raise RuntimeError(
+            f"required contract file is not valid UTF-8: {path} (UnicodeDecodeError at byte {exc.start})"
+        ) from exc
     except OSError as exc:
         raise RuntimeError(f"required contract file is unavailable: {path}") from exc
 
@@ -52,7 +56,7 @@ def read_package(
             f"contract package {directory} matched {len(files)} file(s) for "
             f"{pattern!r} (floor {min_files}) — the scan did not run"
         )
-    return "\n".join(p.read_text(encoding="utf-8") for p in files)
+    return "\n".join(read(path) for path in files)
 
 
 def read_tree(
@@ -78,7 +82,7 @@ def read_tree(
             f"contract tree {directory} matched {len(files)} file(s) "
             f"(floor {min_files}) — the scan did not run"
         )
-    return "\n".join(path.read_text(encoding="utf-8") for path in files)
+    return "\n".join(read(path) for path in files)
 
 
 def normalize_horizontal_whitespace(text: str) -> str:
@@ -86,30 +90,48 @@ def normalize_horizontal_whitespace(text: str) -> str:
     return re.sub(r"[ \t]+", " ", text)
 
 
+class FragmentMismatch(RuntimeError):
+    """Keep the original diagnostic and its ordered fragments for JSON callers."""
+
+    def __init__(self, source: str, fragments: list[str], *, required: bool):
+        self.source = source
+        self.fragments = fragments
+        self.reason = "missing" if required else "retired"
+        description = "is missing native" if required else "contains retired"
+        super().__init__(f"{source} {description} contract fragments: {fragments!r}")
+
+
+def _check_fragments(
+    text: str, fragments: list[str], source: str, *, required: bool, casefold: bool = False
+) -> None:
+    if not isinstance(text, str) or not isinstance(fragments, (list, tuple)) or not fragments:
+        raise RuntimeError(f"{source} needs source text and a non-empty list of contract fragments")
+
+    def normalize(value: str) -> str:
+        normalized = normalize_horizontal_whitespace(value)
+        return normalized.casefold() if casefold else normalized
+
+    normalized = normalize(text)
+    mismatches = []
+    for index, fragment in enumerate(fragments):
+        if not isinstance(fragment, str) or not fragment.strip():
+            raise RuntimeError(f"{source} contract fragment [{index}] must be a non-blank string")
+        if (normalize(fragment) in normalized) != required:
+            mismatches.append(fragment)
+    if mismatches:
+        raise FragmentMismatch(source, mismatches, required=required)
+
+
 def require(text: str, fragments: list[str], source: str) -> None:
-    normalized = normalize_horizontal_whitespace(text)
-    missing = [fragment for fragment in fragments
-               if normalize_horizontal_whitespace(fragment) not in normalized]
-    if missing:
-        raise RuntimeError(
-            f"{source} is missing native contract fragments: {missing!r}"
-        )
+    _check_fragments(text, fragments, source, required=True)
 
 
 def forbid(text: str, fragments: list[str], source: str) -> None:
-    normalized = normalize_horizontal_whitespace(text)
-    present = [fragment for fragment in fragments
-               if normalize_horizontal_whitespace(fragment) in normalized]
-    if present:
-        raise RuntimeError(f"{source} contains retired contract fragments: {present!r}")
+    _check_fragments(text, fragments, source, required=False)
 
 
 def forbid_casefold(text: str, fragments: list[str], source: str) -> None:
-    folded = normalize_horizontal_whitespace(text).casefold()
-    present = [fragment for fragment in fragments
-               if normalize_horizontal_whitespace(fragment).casefold() in folded]
-    if present:
-        raise RuntimeError(f"{source} contains retired contract fragments: {present!r}")
+    _check_fragments(text, fragments, source, required=False, casefold=True)
 
 
 def validate_managed_subscription_catalogue(text: str) -> None:
