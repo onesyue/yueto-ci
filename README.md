@@ -406,6 +406,21 @@ counts findings in tracked Go files. Vulture counts Python findings at 100%
 confidence. Capture and compare Go baselines on the same platform and Go
 version so build tags select the same files.
 
+The default report groups failures by file and source line. For example,
+`L18 parse()#1 (changed): ccn 34 > 30 (+4)` means the edited function is
+four points over the limit. Each failing metric has its own row. The limit
+comes from the reviewed function budget for `budget_growth`, or the standard
+threshold for `new` and `changed` functions.
+
+Add `--json` to write a single JSON object to stdout. It includes the resolved
+`base`, scan `summary`, and a `files` map keyed by repository-relative path.
+Each row contains `line`, `function`, `reason`, `metric`, `limit`, `current`
+and `delta` (current minus limit). The separate `dead_code` map reports
+over-budget languages with the same numeric fields and current counts
+`by_file`. The baseline only tracks language totals. Comparison status is
+`pass` or `fail`. Scan errors return `status` set to `error` and an `error`
+message. Successful baseline writes return `initialized` or `updated`.
+
 Use `--init-baseline` once in a clean target checkout and commit the reviewed
 baseline. Use `--update-baseline` to remove resolved entries or tighten
 existing budgets. Run the check against the reviewed base to confirm that
