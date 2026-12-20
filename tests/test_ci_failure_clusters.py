@@ -22,12 +22,159 @@ validate	step	2026-11-26T00:00:00.0000002Z PASSED tests/test_one.py::test_ok
 """
 
 
+def fixture_gh(logs):
+    def gh(args):
+        if args[:2] == ["run", "list"]:
+            if "success" in args:
+                return "[]"
+            return json.dumps([{"databaseId": run} for run in dict.fromkeys(job // 10 for job in logs)])
+        if args[0] == "api":
+            run = int(args[1].split("/")[-2])
+            step = {"name": CLUSTERS.PYTEST_STEPS[0], "conclusion": "failure"}
+            return json.dumps({"jobs": [
+                {"id": job, "conclusion": "failure", "steps": [step]} for job in logs if job // 10 == run
+            ]})
+        return logs[int(args[args.index("--job") + 1])]
+
+    return gh
+
+
 class FailureClusterTest(unittest.TestCase):
     def invoke(self, gh, *argv):
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = CLUSTERS.main(list(argv), gh=gh)
         return code, out.getvalue(), err.getvalue()
+
+    def test_normalization_preserves_meaningful_values_and_is_idempotent(self):
+        for line in (
+            "\x1b[31m2026-12-20T11:45:02.123Z\x1b[0m 超时 localhost:32768 /tmp/pytest-1/a 0xABCDEF abcd123",
+            "[2026-12-21 07:30:12+08:00] 超时 localhost:65535 /private/var/tmp/x 0x42 " + "a" * 40,
+            r"09:00:00.123 超时 localhost:49999 C:\Users\ci\AppData\Local\Temp\x 0Xfa " + "B" * 64,
+        ):
+            with self.subTest(line=line):
+                normalized = CLUSTERS.normalize_log_line(line)
+                self.assertEqual(normalized, "超时 localhost:<port> <tmp> <hex> <hex>")
+                self.assertEqual(CLUSTERS.normalize_log_line(normalized), normalized)
+        stable = "assert 12345678 != 404 localhost:8080 localhost:65536 /repo/tmp/test.py:40000 rows:50000 café 🚀"
+        self.assertEqual(CLUSTERS.normalize_log_line(stable), stable)
+        self.assertEqual(CLUSTERS.normalize_log_line("port=53482 at 12:13:14Z"), "port=<port> at <time>")
+        self.assertEqual(CLUSTERS.normalize_log_line("127.0.0.1:54321 [::1]:44555"), "127.0.0.1:<port> [::1]:<port>")
+        for path in ("/home/runner/work/_temp/a.sh", r"D:\a\_temp\b.ps1", "/var/folders/ab/cd/T/pytest/a"):
+            self.assertEqual(CLUSTERS.normalize_log_line(path), "<tmp>")
+
+    def test_clock_prefix_does_not_hide_assertions_or_bypass_redaction(self):
+        node = "tests/test.py::test_x[localhost:40000]"
+        line = f"FAILED {node} - 09:00:00 AssertionError: 404"
+        self.assertEqual(CLUSTERS.reason_for(line, node), "AssertionError: 404")
+        self.assertEqual(CLUSTERS.parse_log(line)[1], {"assertion"})
+        self.assertEqual(CLUSTERS.reason_for(line + " token=hidden", node), "redacted")
+        self.assertEqual(CLUSTERS.reason_for(line + " 2001:db8::1", node), "redacted")
+
+    def test_normalized_parameters_group_shards_and_keep_distinct_cases(self):
+        records = []
+        for run, port, accent in [(2, 50111, "e\u0301"), (1, 40222, "é"), (1, 40223, "é")]:
+            log = (
+                f"\ufeff[2026-12-21T10:20:30Z] FAILED tests/示例.py::test_x[caf{accent},localhost:{port}]"
+                f" - AssertionError: /tmp/{'a' * 170}{port} 0x{port} 尾部\n"
+                "ERROR tests/示例.py::test_x[中文,localhost:443] - TimeoutError\n"
+            )
+            reasons, causes = CLUSTERS.parse_log(log)
+            self.assertEqual(causes, {"assertion", "timeout"})
+            records.append({"run_id": run, "nodeids": list(reasons), "reasons": reasons})
+        rows = CLUSTERS.cluster(records)
+        self.assertEqual(rows, CLUSTERS.cluster(records[::-1]))
+        self.assertEqual([row["count"] for row in rows], [2, 2])
+        self.assertEqual(rows[0]["id"], "tests/示例.py::test_x[café,localhost:<port>]")
+        self.assertEqual(rows[0]["reason"], "AssertionError: <tmp> <hex> 尾部")
+        self.assertEqual(rows[1]["id"], "tests/示例.py::test_x[中文,localhost:443]")
+
+    def test_sensitive_parameters_stay_hidden_after_normalization(self):
+        log = "\n".join(
+            f"FAILED tests/check.py::test_{case}[127.0.0.1:{port}] - /tmp/token=private-marker 有误"
+            for case, port in (("x", 49000), ("x", 50000), ("y", 49000))
+        )
+        reasons, _ = CLUSTERS.parse_log(log)
+        self.assertEqual(len(reasons), 2)
+        for node, reason in reasons.items():
+            self.assertEqual(CLUSTERS.ci_check_failures.display_node(node), "tests/[已隐藏]")
+            self.assertEqual(reason, "redacted")
+
+    def test_top_summary_ranks_deduplicated_runs_without_truncating_totals(self):
+        node = "tests/x.py::test_z[私有|字段]"
+        logs = {
+            21: f"FAILED {node} - AssertionError: private-marker\nERROR tests/x.py::test_b",
+            11: f"FAILED {node} - AssertionError: private-marker\nERROR tests/x.py::test_a",
+            12: "ERROR tests/x.py::test_a",
+        }
+        expected = [
+            {"node_hash": CLUSTERS.ci_check_failures.node_hash(name), "count": len(runs),
+             "classification": "real", "runs": runs}
+            for name, runs in [(node, [1, 2]), ("tests/x.py::test_a", [1])]
+        ]
+        gh = fixture_gh(logs)
+        code, out, err = self.invoke(gh, "--summary", "json", "--top", "2")
+        self.assertEqual((code, err), (0, ""))
+        result = json.loads(out)
+        self.assertEqual(result["stats"]["clusters"], 3)
+        self.assertEqual(result["stats"]["recurring_clusters"], 1)
+        self.assertEqual(result["clusters"], expected)
+        self.assertEqual(len(json.loads(self.invoke(gh, "--json", "--top", "1")[1])["clusters"]), 1)
+        code, md, err = self.invoke(gh, "--summary", "markdown", "--top", "2")
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("测试失败项 3 个", md)
+        self.assertIn("断言失败 2 次", md)
+        self.assertIn("测试任务 3 个", md)
+        self.assertIn("| 1 |", md)
+        self.assertIn("| 2 | 待确认 | 1、2 |", md)
+        self.assertLess(md.index(expected[0]["node_hash"]), md.index(expected[1]["node_hash"]))
+        self.assertNotIn(CLUSTERS.ci_check_failures.node_hash("tests/x.py::test_b"), md)
+        for raw in ("tests/", "私有", "private-marker", "AssertionError"):
+            self.assertNotIn(raw, out + md)
+        reversed_gh = fixture_gh(dict(reversed(list(logs.items()))))
+        for fmt, output in (("json", out), ("markdown", md)):
+            self.assertEqual(self.invoke(reversed_gh, "--summary", fmt, "--top", "2"), (0, output, ""))
+        text = self.invoke(gh, "--summary", "text", "--top-n", "1")[1]
+        self.assertIn(expected[0]["node_hash"], text)
+        self.assertNotIn(expected[1]["node_hash"], text)
+        self.assertNotIn("test_a", self.invoke(gh, "--top", "1")[1])
+
+    def test_top_must_be_positive_before_query(self):
+        for value in ("0", "-1", "invalid"):
+            code, out, err = self.invoke(lambda _: self.fail("unexpected query"), "--json", "--top", value)
+            self.assertEqual((code, err), (2, ""))
+            self.assertFalse(json.loads(out)["ok"])
+
+    def test_empty_logs_and_invalid_unicode_do_not_hide_good_jobs(self):
+        gh = fixture_gh({11: "", 12: " \n\x1b[0m", 13: None, 14: "FAILED tests/示例.py::test_好 - \ud800"})
+        code, out, err = self.invoke(gh, "--summary", "json", "--top", "10")
+        self.assertEqual((code, err), (0, ""))
+        stats = json.loads(out)["stats"]
+        self.assertEqual((stats["clusters"], stats["jobs_without_node_ids"], stats["log_errors"]), (1, 2, 1))
+        self.assertIn("tests/示例.py::test_好\tredacted", self.invoke(gh)[1])
+        code, md, err = self.invoke(fixture_gh({}), "--summary", "markdown")
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("暂无失败聚类", md)
+        self.assertEqual(json.loads(self.invoke(fixture_gh({}), "--summary", "json", "--top", "1")[1])["clusters"], [])
+
+    def test_malformed_json_returns_sanitized_errors(self):
+        for bad in ("", "[", '{"private-marker":', "[" * 3000 + "]" * 3000,
+                    '[{"databaseId":1,"url":1e999}]', '[{"databaseId":1,"url":{}}]'):
+            with self.subTest(bad=bad[:40]):
+                code, out, err = self.invoke(lambda _, response=bad: response, "--json", "--top", "1")
+                self.assertEqual((code, err), (1, ""))
+                self.assertFalse(json.loads(out)["ok"])
+                self.assertNotIn("private-marker", out)
+
+    def test_metadata_and_job_logs_use_separate_decoding_policies(self):
+        with patch.object(CLUSTERS.subprocess, "run") as run:
+            run.return_value.returncode = 0
+            run.return_value.stdout = "\ufeff[]"
+            self.assertEqual(CLUSTERS._json_loads(CLUSTERS.gh_exec(["run", "list"])), [])
+            self.assertEqual(run.call_args.kwargs["errors"], "strict")
+            CLUSTERS.gh_exec(["run", "view", "--log-failed"])
+            self.assertEqual(run.call_args.kwargs["encoding"], "utf-8")
+            self.assertEqual(run.call_args.kwargs["errors"], "replace")
 
     def test_summary_deduplicates_shards_and_orders_causes_independently_of_api_order(self):
         logs = {

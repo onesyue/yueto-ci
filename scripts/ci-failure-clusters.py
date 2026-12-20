@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
-"""Count failing pytest node ids in recent failed image-build runs.
+"""只读统计近期镜像构建失败的测试，按失败运行次数降序排列，同次数按归一化节点排序。
 
-Read-only. The gh CLI supplies job logs. This tool does not rerun workflows,
-download unrelated artifacts, or print log bodies.
-Use --json for per-cluster hashes and run IDs, or --summary json for aggregate
-causes including admission. Neither format includes raw node IDs or assertions.
+--json 输出脱敏聚类，--summary json 汇总测试与准入失败原因，加 --top N 可附上前 N 项。
+--summary markdown 输出含排名的摘要。两种结构化格式均隐藏原始节点和日志。
 """
 
 from __future__ import annotations
@@ -16,6 +14,7 @@ import re
 import subprocess
 import sys
 import time
+import unicodedata
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -36,9 +35,53 @@ PYTEST_STEPS = (
     "Run service-owned pytest selection",
     "Validate yueops backend",
 )
-_ANSI = re.compile(r"\x1b\[[0-9;]*m")
+_ANSI = re.compile(r"\x1b\[[0-9;]*[mK]")
 _YUEOPS_SHA = re.compile(r"\byueops ([0-9a-f]{40})\b")
 _SECRET = re.compile(r"(token|password|secret|authorization|bearer)", re.IGNORECASE)
+_CLOCK = r"(?:\d{4}-\d\d-\d\d[T ])?\d\d:\d\d:\d\d(?:[.,]\d+)?(?:Z|[+-]\d\d:?\d\d)?"
+_TIME_PREFIX = re.compile(rf"^(?:\[{_CLOCK}\]|{_CLOCK})(?:\s+|$)")
+_TIME = re.compile(rf"(?<!\w){_CLOCK}(?!\w)")
+_TEMP_PATH = re.compile(
+    r"(?<![\w/])(?:(?:/private)?/(?:var/)?tmp/|(?:/private)?/var/folders/[^/ ]+/[^/ ]+/T/"
+    r"|/(?:home|Users)/runner/work/_temp/|[a-z]:[\\/]a[\\/]_temp[\\/]"
+    r"|[a-z]:[\\/](?:Users[\\/][^\\/]+[\\/]AppData[\\/]Local[\\/]|Windows[\\/])?Temp[\\/])"
+    r"""[^\s"'<>()[\]{},;]+""", re.IGNORECASE,
+)
+_PORT = re.compile(
+    r"(\bport[ =:]+|(?:\blocalhost|\b(?:\d{1,3}\.){3}\d{1,3}|\[[a-f0-9:.]+\]|://[\w.-]+):"
+    r"|(?<![\w:]):)([0-9]{5})\b", re.IGNORECASE,
+)
+_HEX = re.compile(r"\b(?:0x[0-9a-f]+|[0-9a-f]{7,64})\b", re.IGNORECASE)
+
+
+def normalize_log_line(line: str, *, redact: bool = False) -> str:
+    """Remove volatile values without masking ordinary counts or fixed service ports."""
+    # A leading clock also looks like the start of an IPv6 address to the redactor.
+    line = _TIME_PREFIX.sub("", strip_ansi(line).strip().removeprefix("\ufeff").lstrip())
+    if redact and (_SECRET.search(line) or ci_check_failures._SENSITIVE.search(line)):
+        return "redacted"
+    return _normalize_values(line)
+
+
+def _normalize_values(line: str) -> str:
+    line = _TIME.sub("<time>", unicodedata.normalize("NFC", line))
+    line = _TEMP_PATH.sub("<tmp>", line)
+    line = _PORT.sub(
+        lambda m: m[1] + "<port>" if 32768 <= int(m[2]) <= 65535 else m[0], line,
+    )
+    return _HEX.sub(lambda m: m[0] if m[0].isdigit() and len(m[0]) < 32 else "<hex>", line)
+
+
+def _node_signature(node: str) -> str:
+    # Keep the test path and selectors intact. Only parameters contain runtime values.
+    base, bracket, params = node.partition("[")
+    signature = unicodedata.normalize("NFC", base)
+    if bracket:
+        signature += "[" + _normalize_values(params[:-1]) + "]"
+    # Check the original input even if normalization removed a sensitive substring.
+    if ci_check_failures._SENSITIVE.search(node):
+        return "tests/[已隐藏]" + ci_check_failures.node_hash(signature)
+    return signature
 
 
 def yueops_sha(title: object) -> str:
@@ -64,21 +107,27 @@ def parse_log(text: str) -> tuple[dict[str, str], set[str]]:
     """Pick a stable example per node, and retain all observed cause categories."""
     reasons: dict[str, str] = {}
     causes = set()
-    for node, reason in ci_check_failures.pytest_failures(text):
-        reason = "redacted" if _SECRET.search(reason) else reason[:160]
-        causes.add(_test_cause(reason))
-        if not reasons.get(node) or (reason and reason < reasons[node]):
-            reasons[node] = reason
     for line in ci_check_failures.payloads(text):
+        line = _TIME_PREFIX.sub("", line.removeprefix("\ufeff").lstrip())
         cause = admission_log_cause(line)
         if cause:
             causes.add(cause)
+        # Normalize before hashing hidden parameters, but never show a sensitive reason.
+        failure = ci_check_failures._split_failure(line)
+        if not failure:
+            continue
+        node, reason = failure
+        node = _node_signature(node)
+        reason = normalize_log_line(reason, redact=True)[:160]
+        causes.add(_test_cause(reason))
+        if not reasons.get(node) or (reason and reason < reasons[node]):
+            reasons[node] = reason
     return reasons, causes or {"unparsed"}
 
 
 def reason_for(log_text: str, nodeid: str) -> str:
     """Return a short assertion tail, never a secret-bearing line."""
-    return parse_log(log_text)[0].get(nodeid, "")
+    return parse_log(log_text)[0].get(_node_signature(nodeid), "")
 
 
 def _objects(value) -> list[dict]:
@@ -162,7 +211,10 @@ def gh_exec(args: list[str]) -> str:
     env["NO_COLOR"] = "1"
     last = "gh failed"
     for attempt in range(4):
-        result = subprocess.run(["gh", *args], capture_output=True, text=True, env=env, check=False)
+        result = subprocess.run(
+            ["gh", *args], capture_output=True, encoding="utf-8", env=env, check=False,
+            errors="replace" if "--log-failed" in args else "strict",
+        )
         if result.returncode == 0:
             return strip_ansi(result.stdout)
         detail = strip_ansi(result.stderr).strip().splitlines()
@@ -186,7 +238,8 @@ def _json_loads(text: str):
     def invalid_number(_):
         raise ValueError("运行记录包含非法数值")
 
-    return json.loads(strip_ansi(text), object_pairs_hook=unique_fields, parse_constant=invalid_number)
+    return json.loads(strip_ansi(text).removeprefix("\ufeff"), object_pairs_hook=unique_fields,
+                      parse_constant=invalid_number)
 
 
 def collect(gh, repo: str, workflow: str, limit: int, workers: int = CI_FAILURE_CLUSTER_WORKERS,
@@ -201,6 +254,8 @@ def collect(gh, repo: str, workflow: str, limit: int, workers: int = CI_FAILURE_
         _id(run.get("databaseId"))
         if not isinstance(run.get("displayTitle", ""), str):
             raise TypeError("失败运行标题无效")
+        if not isinstance(run.get("url", ""), str):
+            raise TypeError("失败运行地址无效")
     records = []
     stats = {"runs": len(runs), "pytest_jobs": 0, "jobs_without_node_ids": 0, "log_errors": 0}
     if include_admission:
@@ -284,33 +339,59 @@ def diagnostics(rows: list[dict], stats: dict, success: set[str]) -> dict:
     return {"ok": True, "stats": stats, "clusters": clusters}
 
 
-def summarize(records, rows, stats, success, fmt):
+def summarize(records, rows, stats, success, fmt, top=None):
     """Each run contributes at most once to each cause, even across shards."""
     runs = defaultdict(set)
     for record in records:
         for cause in record["causes"]:
             runs[cause].add(record["run_id"])
     counts = {cause: len(ids) for cause, ids in runs.items()}
-    return render_summary(fmt, "completed", counts, {
+    totals = {
         **stats,
         "clusters": len(rows),
         "recurring_clusters": sum(row["count"] > 1 for row in rows),
         "flakes": sum(classify(row, success) == "flake" for row in rows),
-    })
+    }
+    summary = render_summary("json" if fmt == "json" else "text", "completed", counts, totals)
+    if top is None and fmt != "markdown":
+        return summary
+
+    ranked = diagnostics(rows[:top], stats, success)["clusters"]
+    if fmt == "json":
+        return json.dumps({**json.loads(summary), "clusters": ranked}, sort_keys=True, separators=(",", ":"))
+
+    lines = [summary]
+    if fmt == "markdown":
+        coverage = (f"测试任务 {stats['pytest_jobs']} 个，准入任务 {stats.get('admission_jobs', 0)} 个，"
+                    f"未识别节点 {stats['jobs_without_node_ids']} 个，日志读取失败 {stats['log_errors']} 个")
+        lines = ["## 失败聚类", "", summary, "", coverage, ""]
+    if not ranked:
+        lines.append("暂无失败聚类")
+    elif fmt == "markdown":
+        lines.extend(["| 排名 | 节点哈希 | 失败次数 | 分类 | 运行编号 |", "| ---: | --- | ---: | --- | --- |"])
+    for rank, item in enumerate(ranked, 1):
+        kind = "疑似偶发" if item["classification"] == "flake" else "待确认"
+        ids = "、".join(map(str, item["runs"]))
+        if fmt == "markdown":
+            lines.append(f"| {rank} | `{item['node_hash']}` | {item['count']} | {kind} | {ids} |")
+        else:
+            lines.append(f"{rank}. {item['node_hash']} 失败 {item['count']} 次，{kind}，运行编号 {ids}")
+    return "\n".join(lines)
 
 
 def main(argv: list[str] | None = None, gh=gh_exec) -> int:
     argv = sys.argv[1:] if argv is None else argv
     as_json = "--json" in argv
     parser = argparse.ArgumentParser(
-        description=__doc__, add_help=not as_json, exit_on_error=not as_json, allow_abbrev=not as_json,
+        description=__doc__, add_help=not as_json, exit_on_error=False, allow_abbrev=False,
     )
     parser.add_argument("--repo", default="onesyue/yueto-ci")
     parser.add_argument("--workflow", default=WORKFLOW)
     parser.add_argument("--limit", type=int, default=20)
     parser.add_argument("--success-limit", type=int, default=40)
+    parser.add_argument("--top", "--top-n", type=int, metavar="N", help="只列出前 N 个聚类，汇总仍包含全部运行")
     output = parser.add_mutually_exclusive_group()
-    output.add_argument("--summary", choices=("json", "text"), help="按运行去重，输出失败根因摘要")
+    output.add_argument("--summary", choices=("json", "text", "markdown"), help="按运行去重，输出失败根因摘要")
     output.add_argument("--json", action="store_true", help="输出脱敏的失败聚类和运行编号")
 
     def fail(code: int, message: str) -> int:
@@ -325,9 +406,11 @@ def main(argv: list[str] | None = None, gh=gh_exec) -> int:
     except argparse.ArgumentError:
         return fail(2, "命令行参数无效")
     if not 1 <= args.limit <= 50:
-        return fail(2, "limit must be 1..50")
+        return fail(2, "失败运行查询数量必须为 1 至 50")
     if args.success_limit < 1:
         return fail(2, "成功运行查询数量必须为正数")
+    if args.top is not None and args.top < 1:
+        return fail(2, "聚类数量必须为正数")
     try:
         records, stats = collect(gh, args.repo, args.workflow, args.limit, include_admission=bool(args.summary))
         success = success_shas(gh, args.repo, args.workflow, args.success_limit)
@@ -335,11 +418,11 @@ def main(argv: list[str] | None = None, gh=gh_exec) -> int:
         return fail(1 if as_json else 2, "无法读取运行记录或返回的数据格式无效")
     rows = cluster(records)
     if args.json:
-        print(json.dumps(diagnostics(rows, stats, success), sort_keys=True))
+        print(json.dumps(diagnostics(rows[:args.top], stats, success), sort_keys=True))
     elif args.summary:
-        print(summarize(records, rows, stats, success, args.summary))
+        print(summarize(records, rows, stats, success, args.summary, args.top))
     else:
-        print(render(rows, stats, success), end="")
+        print(render(rows[:args.top], stats, success), end="")
     return 0
 
 
