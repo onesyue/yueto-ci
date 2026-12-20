@@ -39,6 +39,8 @@ def aggregate(value, reference, directories, *, execution_attempts=None):
                 and isinstance(payload.get("collection_skips"), dict)
                 and payload.get("junit_sha256") and payload.get("invocation_id"),
                 "invalid reference join")
+        # A part may legitimately exit 5. The complete reference must select tests.
+        require(payload["nodeids"], "参考分片合并后未收集到任何测试")
         expected = {
             "assignment_id": "reference", "invocation_id": payload["invocation_id"],
             "nodeids": payload["nodeids"], "collection_skips": payload["collection_skips"],

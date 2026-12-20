@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import math
 import shutil
 import subprocess
 import sys
@@ -23,10 +24,8 @@ def _positive_millis(value):
 
 
 def _measured_seconds(value):
-    return (type(value) in (int, float)
-            and value == value
-            and value not in (float("inf"), float("-inf"))
-            and value >= 0)
+    # Both the phase and the sum must survive conversion to milliseconds.
+    return type(value) in (int, float) and 0 <= value <= sys.float_info.max / 1000
 
 
 def _lower_median(values):
@@ -65,13 +64,13 @@ def weights_from_events(path, ordinary):
     except (OSError, UnicodeError):
         return {}
     ordinary = set(ordinary)
-    seconds = {}
+    phases = {}
     for line in text.splitlines():
         if not line.strip():
             continue
         try:
             row = json.loads(line)
-        except json.JSONDecodeError:
+        except ValueError:
             continue
         if not isinstance(row, dict):
             continue
@@ -85,9 +84,13 @@ def weights_from_events(path, ordinary):
         module = nodeid.split("::", 1)[0]
         if module not in ordinary:
             continue
-        seconds[module] = seconds.get(module, 0.0) + row["duration_seconds"]
+        phases.setdefault(module, []).append(row["duration_seconds"])
     result = {}
-    for module, total in seconds.items():
+    for module, durations in phases.items():
+        try:
+            total = math.fsum(durations)
+        except OverflowError:
+            continue
         if not _measured_seconds(total):
             continue
         result[module] = max(1, int(round(total * 1000)))

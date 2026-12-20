@@ -124,12 +124,23 @@ def read_version_page(service: str, page: int, token: str) -> tuple[object, str]
 EARLY_STOP_MARGIN_PAGES = 3
 
 
+def _version_tags(version: dict) -> list:
+    metadata = version.get("metadata")
+    if metadata is not None and not isinstance(metadata, dict):
+        raise PlanError("软件包版本元数据格式错误")
+    container = (metadata or {}).get("container")
+    if container is not None and not isinstance(container, dict):
+        raise PlanError("容器元数据格式错误")
+    tags = (container or {}).get("tags")
+    if tags is not None and not isinstance(tags, list):
+        raise PlanError("软件包版本标签格式错误")
+    return tags or []
+
+
 def _promoted_digests(versions: list[dict]) -> set[str]:
     found: set[str] = set()
     for version in versions:
-        tags = (((version.get("metadata") or {}).get("container") or {}).get("tags")) or []
-        if isinstance(tags, list) and any(
-                isinstance(tag, str) and tag.startswith("promoted-") for tag in tags):
+        if any(isinstance(tag, str) and tag.startswith("promoted-") for tag in _version_tags(version)):
             found.add(str(version.get("name")))
     return found
 
@@ -141,9 +152,7 @@ def has_promoted_marker(versions: list[dict]) -> bool:
 
 def has_rescan_targets(versions: list[dict]) -> bool:
     """Enough for the rescan plan: ``:latest`` plus ``PROMOTED_DEPTH`` promotions."""
-    has_latest = any(
-        "latest" in ((((version.get("metadata") or {}).get("container") or {}).get("tags")) or [])
-        for version in versions)
+    has_latest = any("latest" in _version_tags(version) for version in versions)
     return has_latest and len(_promoted_digests(versions)) >= PROMOTED_DEPTH
 
 
@@ -241,10 +250,14 @@ def select_digests(service: str, versions: list[dict]) -> list[tuple[str, str]]:
     """Return [(digest, role)] -- ``latest`` first, then promoted digests newest first."""
     latest: list[str] = []
     promoted: list[tuple[str, str]] = []
+    if not isinstance(versions, list):
+        raise PlanError("软件包版本清单必须是列表")
     for version in versions:
+        if not isinstance(version, dict):
+            raise PlanError("软件包版本条目格式错误")
         name = version.get("name")
-        tags = (((version.get("metadata") or {}).get("container") or {}).get("tags")) or []
-        if not isinstance(name, str) or not DIGEST.match(name) or not isinstance(tags, list):
+        tags = _version_tags(version)
+        if not isinstance(name, str) or not DIGEST.fullmatch(name):
             raise PlanError(f"{service}: malformed package version entry")
         if "latest" in tags:
             latest.append(name)
@@ -277,8 +290,13 @@ def select_digests(service: str, versions: list[dict]) -> list[tuple[str, str]]:
 
 
 def plan(services: list[dict], versions_for) -> dict:
+    if not isinstance(services, list):
+        raise PlanError("服务清单必须是列表")
     include = []
     for service in services:
+        if (not isinstance(service, dict) or not isinstance(service.get("service"), str)
+                or not isinstance(service.get("platforms"), str)):
+            raise PlanError("服务清单条目格式错误")
         name = service["service"]
         platforms = service["platforms"].split(",")
         shared_digest: dict[str, str] = {}
@@ -303,7 +321,6 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--versions-dir", type=Path)
     args = parser.parse_args()
-    services = json.loads((ROOT / "services.json").read_text(encoding="utf-8"))
     if args.versions_dir:
         def versions_for(name: str) -> list[dict]:
             return json.loads((args.versions_dir / f"{name}.json").read_text(encoding="utf-8"))
@@ -311,15 +328,16 @@ def main() -> int:
         def versions_for(name: str) -> list[dict]:
             return fetch_versions(name, satisfied=has_rescan_targets)
     try:
+        services = json.loads((ROOT / "services.json").read_text(encoding="utf-8"))
         matrix = plan(services, versions_for)
+        output = os.environ.get("GITHUB_OUTPUT")
+        if output:
+            encoded = json.dumps(matrix, separators=(",", ":"))
+            with open(output, "a", encoding="utf-8") as handle:
+                handle.write(f"matrix={encoded}\n")
     except (PlanError, OSError, ValueError, KeyError) as exc:
         print(f"::error::cannot plan the promoted-image rescan: {exc}", file=sys.stderr)
         return 1
-    encoded = json.dumps(matrix, separators=(",", ":"))
-    output = os.environ.get("GITHUB_OUTPUT")
-    if output:
-        with open(output, "a", encoding="utf-8") as handle:
-            handle.write(f"matrix={encoded}\n")
     for row in matrix["include"]:
         print(f"{row['service']} {row['platform']} {row['role']} {row['digest']}")
     return 0
