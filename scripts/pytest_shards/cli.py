@@ -5,6 +5,7 @@ The ordinary corpus verdict alone never supplies complete release acceptance.
 from __future__ import annotations
 
 import argparse
+import configparser
 import json
 import os
 import re
@@ -14,20 +15,22 @@ import sys
 import sysconfig
 import tempfile
 import time
-from pathlib import Path, PurePosixPath
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
 
 from .collection import (
     collect_reference_parts,
     inspect_session,
     join_reference_collections,
     require_evidence_root,
+    require_shard_indices,
     shard_pythonpath,
 )
-from .config import NATIVE_TARGETS, SHA, SKIP_BASELINE
+from .config import DIAGNOSTIC_OVERRIDES, NATIVE_TARGETS, SHA, SKIP_BASELINE
+from .policy_history import skip_blob_precheck_command
 from .reporting import aggregate, envelope
 from .sharding import plan, validate_plan
 from .skip_baseline import generate_skip_baseline
-from .policy_history import skip_blob_precheck_command
 from .skip_bindings import admit_skips, load_ops_skip_evidence, prepare_skip_bindings
 from .support import (
     ROOT,
@@ -52,22 +55,28 @@ from .support import (
 from .timing import (
     detach_ordinary_weights,
     load_timing,
-    load_weight_document,
     previous_ordinary_weights_command,
     publish_ordinary_weights_command,
 )
 from .transitions_estate import generate_retired_host_baseline
 
 
-def expand(targets, source, board, runner, capacity, shards, timing=None, weights=None, *, validation_only=False):
-    """Expand an exact target plan, without pytest collection or import."""
+def _expansion_inputs(targets, runner, capacity, shards, validation_only):
     require(isinstance(validation_only, bool), "validation_only must be boolean")
     require(type(capacity) is int and capacity > 0, "capacity must be positive")
+    require(type(shards) is int and shards > 0, "invalid shard capacity")
     require(runner in ("ubuntu-24.04", "yue-local-release"), "unsupported runner")
     matrix = targets["validation_matrix"]
-    require(isinstance(matrix, list) and matrix, "empty validation matrix")
+    require(isinstance(matrix, list) and matrix and all(isinstance(m, dict) for m in matrix),
+            "empty or invalid validation matrix")
     selected = [m for m in matrix if m.get("validation") == "yueops"]
     require(len(selected) <= 1, "duplicate Ops validation records")
+    return matrix, selected
+
+
+def expand(targets, source, board, runner, capacity, shards, timing=None, weights=None, *, validation_only=False):
+    """Expand an exact target plan, without pytest collection or import."""
+    matrix, selected = _expansion_inputs(targets, runner, capacity, shards, validation_only)
     value = {"schema": 1, "identity": workflow_identity(), "mode": "none",
              "source_revision": None, "board_revision": board,
              "ops_plan": None, "validation_matrix": matrix}
@@ -170,11 +179,12 @@ def check_source(value, source, board):
     source_evidence.verify_signed_tree(board, value["board_revision"])
 
 
-def execute(value, source, board, role, output, site):
+def execute(value, source, board, role, output, site, *, diagnostics=None):
     """Run exactly one actual source entry; preserve failed and empty exits."""
     check_source(value, source, board)
     require(value["mode"] == "sharded", "selection is hosted-only")
     expected = validate_plan(value["ops_plan"])
+    require_shard_indices(expected["assignments"])
     assignments = {a["id"]: a for a in expected["assignments"]}
     part_id = role[len("reference-"):] if role.startswith("reference-") else None
     require(role == "reference" or role in assignments or part_id in assignments,
@@ -190,10 +200,16 @@ def execute(value, source, board, role, output, site):
             "unexpected pytest options")
     require(not os.environ.get("PYTEST_PLUGINS"), "unexpected pytest plugin override")
     timing = load_timing()
+    if diagnostics is not None:
+        diagnostics["artifacts"]["save"] = "incomplete"
     timing.install(output, site)
     if role == "reference" or part_id is not None:
-        return collect_reference_parts(
-            expected, source, output, site, actual_runner, timing, only_id=part_id)
+        code = collect_reference_parts(
+            expected, source, output, site, actual_runner, timing, only_id=part_id,
+            diagnostics=diagnostics)
+        if diagnostics is not None:
+            diagnostics["artifacts"]["save"] = "saved"
+        return code
     modules = assignments[role]["modules"]
     selection = {
         "schema": 1, "plan_sha256": expected["plan_sha256"],
@@ -228,6 +244,14 @@ def execute(value, source, board, role, output, site):
     require(runner_context(expected["context"], os.environ) == actual_runner,
             "runner identity changed during execution")
     timing.summarize(output)
+    if diagnostics is not None:
+        diagnostics["artifacts"]["save"] = "saved"
+        summary = read_json(output / "summary.json")
+        if summary.get("evidence_status") == "COMPLETE" and len(summary["sessions"]) == 1:
+            count = summary["sessions"][0]["corpus"]["count"]
+            if type(count) is int and count >= 0:
+                diagnostics["shard_counts"] = {role: count}
+        diagnostics["pytest_exit_code"] = result.returncode
     if result.returncode == 5 and role != "reference":
         # A zero-case command is not passed; the independent reference must
         # still prove that its assigned modules were actually empty at join.
@@ -390,6 +414,8 @@ def export_source_baseline(source, revision):
 
 def materialize_split_reference(directories, assignments, dest, *, bindings=None):
     """Union per-assignment reference parts into the single tree aggregate reads."""
+    from .artifacts import load_artifact
+
     dest.mkdir()
     (dest / "parts").mkdir()
     payloads = []
@@ -398,7 +424,7 @@ def materialize_split_reference(directories, assignments, dest, *, bindings=None
         require_evidence_root(src)
         part = src / "parts" / assignment["id"]
         require(not part.parent.is_symlink() and not part.is_symlink(), "symlink reference part")
-        payload = read_json(src / "joined.json")
+        payload = load_artifact(src / "joined.json")
         if bindings is not None:
             metadata = read_json(src / "parts" / assignment["id"] / "metadata.json")
             role = "reference-" + assignment["id"]
@@ -453,6 +479,7 @@ def join(value, evidence, validation_result, expected_sha, source=None, role_art
                 "mode": value["mode"], "admission_sha256": value["admission_sha256"],
                 "sharded_corpus_evaluated": False}
     expected = validate_plan(value["ops_plan"])
+    require_shard_indices(expected["assignments"])
     identity = value["identity"]
     assignment_ids = [a["id"] for a in expected["assignments"]]
     require(evidence.is_dir() and not evidence.is_symlink(), "missing evidence directory")
@@ -532,8 +559,17 @@ def board_revision_command(args):
     return 0
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+class _Parser(argparse.ArgumentParser):
+    def error(self, message):
+        if "--diagnostics-json" in sys.argv[1:]:
+            print(json.dumps({"schema": 1, "status": "INVALID_ARGUMENTS",
+                              "exit_code": 2, "release_acceptance": False}))
+            self.exit(2)
+        super().error(message)
+
+
+def _parse_args():
+    parser = _Parser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
     create = sub.add_parser("plan")
     create.add_argument("--source", type=Path, required=True)
@@ -543,7 +579,8 @@ def main():
     check = sub.add_parser(
         "verify-plan", help="核对收集清单与每个分片的执行证据，输出覆盖统计。",
         description="每个分片传一次 --shard。失衡比为最大用例数除以平均用例数，含串行和空分片。")
-    for verify in (sub.add_parser("aggregate"), check):
+    aggregate_cli = sub.add_parser("aggregate")
+    for verify in (aggregate_cli, check):
         verify.add_argument("--plan", type=Path, required=True)
         verify.add_argument("--reference", type=Path, required=True)
         verify.add_argument("--shard", type=Path, action="append", required=True)
@@ -563,7 +600,7 @@ def main():
     run_cli.add_argument("--board", type=Path, required=True)
     run_cli.add_argument("--role", required=True)
     run_cli.add_argument("--output", type=Path, required=True)
-    run_cli.add_argument("--site", type=Path, default=Path(sysconfig.get_paths()["purelib"]))
+    run_cli.add_argument("--site", type=Path)
     for name in ("native-start", "native-terminal"):
         native_cli = sub.add_parser(name)
         for key in ("admission", "source", "board", "output"):
@@ -605,7 +642,94 @@ def main():
     publish_cli.add_argument("--admission", type=Path, required=True)
     publish_cli.add_argument("--evidence", type=Path, required=True)
     publish_cli.add_argument("--output", type=Path, required=True)
-    args = parser.parse_args()
+    for command in (create, aggregate_cli, check, expand_cli, run_cli, join_cli):
+        command.add_argument("--diagnostics-json", action="store_true",
+                             help="仅输出一个脱敏 JSON 对象，包含分片统计、制品状态和配置覆盖项。")
+    return parser.parse_args()
+
+
+def _diagnostics(args):
+    overrides = [name for name in DIAGNOSTIC_OVERRIDES if getattr(args, name, None)]
+    if args.command == "run" and os.environ.get("PYTEST_ADDOPTS"):
+        overrides.append("pytest_addopts")
+    return {"schema": 1, "command": args.command, "release_acceptance": False,
+            "config_overrides": overrides, "artifacts": {"load": "not_attempted", "save": "not_requested"},
+            "shard_counts": None, "collected_count": None, "imbalance_ratio": None}
+
+
+def _emit_diagnostics(report, code):
+    if code < 0:
+        # Keep the raw subprocess signal in pytest_exit_code.
+        code = 128 - code
+    counts = report["shard_counts"]
+    if counts:
+        total = sum(counts.values())
+        report["collected_count"] = total
+        if total:
+            report["imbalance_ratio"] = max(counts.values()) * len(counts) / total
+    report.update(exit_code=code, status="OK" if code == 0 else "REJECTED")
+    print(json.dumps(report, sort_keys=True))
+    return code
+
+
+def _quiet_shard_command(args, report):
+    # Recorder helpers print identifiers. Git and pytest also inherit OS streams.
+    with open(os.devnull, "w") as sink, redirect_stdout(sink), redirect_stderr(sink):
+        stdout, stderr = os.dup(1), os.dup(2)
+        try:
+            os.dup2(sink.fileno(), 1)
+            os.dup2(sink.fileno(), 2)
+            return _shard_command(args, report)
+        finally:
+            os.dup2(stdout, 1)
+            os.dup2(stderr, 2)
+            os.close(stdout)
+            os.close(stderr)
+
+
+def _shard_command(args, report):
+    # Historical policy replay initializes artifacts after cli.
+    from .artifacts import load_artifact, optional_weights
+
+    artifacts = report["artifacts"] if report is not None else None
+    if args.command in ("plan", "expand"):
+        require(args.shards > 0, "invalid shard capacity")
+        if args.command == "plan":
+            result = plan(args.source, load_artifact(args.context, artifacts),
+                          args.shards, args.serial_module)
+            planned = result
+        else:
+            result = expand(load_artifact(args.targets, artifacts), args.source, args.board,
+                            args.runner, args.capacity, args.shards, timing=args.timing,
+                            weights=optional_weights(args.weights, artifacts),
+                            validation_only=args.validation_only)
+            planned = result["ops_plan"]
+        if report is not None and planned is not None:
+            report["module_counts"] = {a["id"]: len(a["modules"]) for a in planned["assignments"]}
+            report["weighted"] = "ordinary_weights" in result
+        return result
+    if args.command in ("aggregate", "verify-plan"):
+        value = load_artifact(args.plan, artifacts)
+        require_shard_indices(value.get("assignments"))
+        result = aggregate(value, args.reference, args.shard)
+        ordinary = result
+    else:
+        admission = load_artifact(args.admission, artifacts)
+        if args.command == "run":
+            return execute(admission, args.source, args.board, args.role, args.output,
+                           args.site or Path(sysconfig.get_paths()["purelib"]), diagnostics=report)
+        bindings = (load_artifact(args.role_artifacts, artifacts, key="role_artifacts")
+                    if args.role_artifacts is not None and admission["mode"] == "sharded" else None)
+        result = join(admission, args.evidence, args.validation_result, args.expected_sha,
+                      args.source, bindings)
+        ordinary = result.get("ordinary")
+    if report is not None and ordinary is not None:
+        report["shard_counts"] = ordinary["plan_summary"]["shard_counts"]
+    return result["plan_summary"] if args.command == "verify-plan" else result
+
+
+def main():
+    args = _parse_args()
     if args.command == "skip-blob-precheck":
         return skip_blob_precheck_command(args)
     if args.command == "previous-ordinary-weights":
@@ -614,20 +738,9 @@ def main():
         return publish_ordinary_weights_command(args)
     if args.command == "board-revision":
         return board_revision_command(args)
+    report = _diagnostics(args) if getattr(args, "diagnostics_json", False) else None
     try:
-        if args.command == "plan":
-            result = plan(args.source, read_json(args.context), args.shards, args.serial_module)
-        elif args.command in ("aggregate", "verify-plan"):
-            result = aggregate(read_json(args.plan), args.reference, args.shard)
-            if args.command == "verify-plan":
-                result = result["plan_summary"]
-        elif args.command == "expand":
-            result = expand(read_json(args.targets), args.source, args.board,
-                            args.runner, args.capacity, args.shards,
-                            timing=args.timing,
-                            weights=load_weight_document(args.weights),
-                            validation_only=args.validation_only)
-        elif args.command == "export-source-baseline":
+        if args.command == "export-source-baseline":
             result = export_source_baseline(args.source, args.revision)
         elif args.command == "generate-retired-host-baseline":
             result = generate_retired_host_baseline(args.predecessor, args.source, args.revision)
@@ -635,28 +748,30 @@ def main():
             result = generate_skip_baseline(
                 args.source, args.revision, args.events, args.collection_xml,
                 args.collection_events, args.collection_revision, args.collection_at)
-        elif args.command == "run":
-            return execute(read_json(args.admission), args.source, args.board, args.role,
-                           args.output, args.site)
         elif args.command in ("native-start", "native-terminal"):
             function = native_start if args.command == "native-start" else native_terminal
             result = function(read_json(args.admission), args.source, args.board, args.output)
+        elif report is not None:
+            result = _quiet_shard_command(args, report)
+            return _emit_diagnostics(report, result if args.command == "run" else 0)
         else:
-            admission = read_json(args.admission)
-            bindings = (read_json(args.role_artifacts)
-                        if args.role_artifacts is not None and admission["mode"] == "sharded" else None)
-            result = join(admission, args.evidence, args.validation_result,
-                          args.expected_sha, args.source, bindings)
-    except (ValueError, OSError, KeyError, TypeError, subprocess.CalledProcessError) as error:
-        if args.command == "expand":
+            result = _shard_command(args, None)
+            if args.command == "run":
+                return result
+    except (ValueError, OSError, LookupError, TypeError, AttributeError, RecursionError,
+            OverflowError, configparser.Error, subprocess.SubprocessError) as error:
+        if args.command == "expand" and report is None:
             from admission_diagnostics import rejection
             rejection(str(error))
         if args.command in ("run", "native-start", "native-terminal"):
             try:
                 retain_rejection(args, error)
             except (ValueError, OSError) as retained_error:
-                print(json.dumps({"diagnostic_retention": "FAILED",
-                                  "error_class": type(retained_error).__name__}), file=sys.stderr)
+                if report is None:
+                    print(json.dumps({"diagnostic_retention": "FAILED",
+                                      "error_class": type(retained_error).__name__}), file=sys.stderr)
+        if report is not None:
+            return _emit_diagnostics(report, 1)
         problem = "分片计划或执行证据校验失败" if args.command == "verify-plan" else str(error)
         print(json.dumps({"status": "REJECTED", "release_acceptance": False,
                           "problem": problem}, ensure_ascii=False), file=sys.stderr)

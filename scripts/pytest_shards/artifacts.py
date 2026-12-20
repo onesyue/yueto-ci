@@ -1,9 +1,39 @@
 """Bind each matrix role to its latest actual job and immutable artifact in one workflow run."""
 
-from datetime import datetime
 import re
+from datetime import datetime
 
-from .support import require
+from .support import require, source_evidence
+
+
+def load_artifact(path, status=None, *, key="load"):
+    """Read one required JSON object. Never use its path or contents as a status."""
+    if status is None:
+        status = {}
+    status[key] = "invalid"
+    require(not path.is_symlink(), "symlink artifact")
+    if not path.exists():
+        status[key] = "missing"
+        raise ValueError("missing artifact")
+    require(path.is_file(), "invalid artifact")
+    try:
+        value = source_evidence.decode_json(path.read_bytes())
+    except OSError:
+        status[key] = "unreadable"
+        raise
+    require(isinstance(value, dict), "expected a JSON object")
+    status[key] = "loaded"
+    return value
+
+
+def optional_weights(path, status):
+    """A bad optional weight file still falls back to timing or stride."""
+    if path is not None:
+        try:
+            return load_artifact(path, status, key="weights")
+        except (ValueError, OSError):
+            pass
+    return None
 
 
 def validation_passed(job, builds, service):
