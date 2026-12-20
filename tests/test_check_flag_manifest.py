@@ -1,8 +1,12 @@
+import contextlib
+import io
 import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
+from scripts import check_flag_manifest
 from scripts.check_flag_manifest import check
 
 
@@ -127,6 +131,42 @@ jobs:
             with self.subTest(assignment=assignment):
                 (self.workflows / "new.yml").write_text("env:\n  " + assignment + "\n")
                 self.assertTrue(any("has no manifest row" in error for error in check(self.root)))
+
+    def diagnose(self, code):
+        output = io.StringIO()
+        errors = io.StringIO()
+        with (
+            patch.object(check_flag_manifest, "ROOT", self.root),
+            contextlib.redirect_stdout(output),
+            contextlib.redirect_stderr(errors),
+        ):
+            self.assertEqual(check_flag_manifest.main(["--diagnostics-json"]), code)
+        self.assertEqual(errors.getvalue(), "")
+        self.assertNotIn("PRIVATE_MARKER", output.getvalue())
+        self.assertNotIn(str(self.root), output.getvalue())
+        return json.loads(output.getvalue())
+
+    def test_diagnostics_distinguish_stale_unreviewed_and_changed_bindings(self):
+        self.assertEqual(self.diagnose(0)["status"], "passed")
+        self.mutate(self.workflow, "CGO_ENABLED: '1'", "PRIVATE_MARKER: '1'")
+        self.mutate(self.workflow, "default: false", "# removed")
+        self.mutate(self.script, ":-0", ":-1")
+        summary = self.diagnose(1)
+        self.assertEqual(summary["counts"], {"stale": 2, "unreviewed": 1, "mismatch": 1})
+        self.assertIn(".github/workflows/build.yml: missing reviewed source for CGO_ENABLED", check(self.root))
+
+    def test_duplicate_dispatch_binding_and_json_fields_are_rejected(self):
+        self.rows.append(dict(self.rows[2], name="PRIVATE_MARKER", default="true"))
+        self.write_manifest()
+        with self.assertRaisesRegex(ValueError, "duplicate row"):
+            check(self.root)
+        self.assertEqual(self.diagnose(1)["status"], "duplicate")
+        (self.root / "policy/flags.json").write_text('{"flags": [], "flags": []}')
+        self.assertEqual(self.diagnose(1)["status"], "duplicate")
+
+    def test_invalid_manifest_is_not_reported_as_a_clean_scan(self):
+        (self.root / "policy/flags.json").write_text('{"flags": [{"name": "PRIVATE_MARKER"')
+        self.assertEqual(self.diagnose(1)["status"], "invalid_manifest")
 
     def test_unknown_vars_in_steps_conditions_and_sequences_fail(self):
         with self.workflow.open("a") as out:

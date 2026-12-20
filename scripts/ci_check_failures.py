@@ -55,9 +55,13 @@ def _split_failure(payload: str) -> tuple[str, str] | None:
                     break
         else:
             return None
-    if end != len(payload) and not payload.startswith(" -", end):
+    if end != len(payload) and not payload.startswith(" - ", end) and payload[end:] != " -":
         return None
-    return payload[match.start(1):end], payload[end + 2:].lstrip()
+    node = payload[match.start(1):end]
+    # A cut-off ANSI escape must not turn into a distinct (redacted) test.
+    if "\x1b" in node:
+        return None
+    return node, payload[end + 2:].lstrip()
 
 
 def pytest_failures(text: str):
@@ -98,10 +102,42 @@ def failure_ids(text: str, repo: str) -> list[str]:
     return result
 
 
+def _truncated(line: str) -> bool:
+    if re.match(r"^(?:FAILED|ERROR)\s+tests/", line):
+        return line.endswith((":", "/", "...", "…")) or "[" in line or "\x1b" in line
+    return bool(re.search(r"\blog (?:has been |was )?truncated\b", line, re.IGNORECASE))
+
+
+def _unknown_failure(line: str) -> bool:
+    # These markers lack a usable pytest identity. Never invent one from free text.
+    if re.match(r"^(?:(?:FAILED|FAIL|ERROR)\b|--- FAIL:|##\[error\]|::error\b)", line):
+        return True
+    return line.endswith(" failed") and not re.search(r"\b0 failed$", line)
+
+
+def diagnostic_summary(text: str) -> dict:
+    """Count pytest records and gaps without emitting any log fields or synthetic IDs."""
+    nodes = set()
+    parsed = truncated = unknown = 0
+    for line in payloads(text):
+        failure = _split_failure(line)
+        if failure:
+            nodes.add(failure[0])
+            parsed += 1
+        elif _truncated(line):
+            truncated += 1
+        elif _unknown_failure(line):
+            unknown += 1
+    return {"count": len(nodes), "failure_lines": parsed, "truncated_lines": truncated,
+            "unknown_lines": unknown, "status": "incomplete" if truncated or unknown else "completed"}
+
+
 def main(argv: list[str] | None = None) -> int:
-    as_json = "--json" in (argv or [])
+    as_json = any(arg in ("--json", "--diagnostics-json") for arg in argv or [])
     parser = argparse.ArgumentParser(description=__doc__, add_help=not as_json, exit_on_error=False, allow_abbrev=False)
-    parser.add_argument("--json", action="store_true", help="仅输出测试标识摘要和数量")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--json", action="store_true", help="仅输出测试标识摘要和数量")
+    mode.add_argument("--diagnostics-json", action="store_true", help="统计已解析、截断和无法识别的失败行")
     try:
         args = parser.parse_args(argv or [])
     except argparse.ArgumentError:
@@ -112,13 +148,17 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     try:
         text = sys.stdin.read()
+        if args.diagnostics_json:
+            summary = diagnostic_summary(text)
+            print(json.dumps(summary, sort_keys=True))
+            return 1 if summary["count"] or summary["status"] == "incomplete" else 0
         if args.json:
             hashes = sorted({node_hash(node) for node, _ in pytest_failures(text)})
             print(json.dumps({"count": len(hashes), "node_hashes": hashes, "status": "completed"}, sort_keys=True))
             return 1 if hashes else 0
         items = node_ids(text)
     except (OSError, TypeError, ValueError):
-        if args.json:
+        if as_json:
             print(json.dumps({"error": "input", "status": "error"}))
         else:
             print("无法读取测试日志", file=sys.stderr)
