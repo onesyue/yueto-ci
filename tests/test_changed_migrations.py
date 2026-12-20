@@ -52,7 +52,7 @@ class ChangedMigrationsTest(unittest.TestCase):
         self.assertEqual((empty.returncode, empty.stderr), (0, b""))
         self.assertEqual(json.loads(empty.stdout), {
             "ok": True, "checked": 0, "errors": [], "dry_run": True,
-            "base": base, "count": 0, "migrations": [],
+            "base": base, "count": 0, "migrations": [], "risk": "pass", "diagnostics": [],
         })
         earlier = SQL.replace("223", "100")
         self.write(earlier, "SELECT 2;")
@@ -66,6 +66,11 @@ class ChangedMigrationsTest(unittest.TestCase):
         self.assertEqual((plan["base"], plan["count"]), (base, 2))
         self.assertEqual(plan["migrations"], [{"path": earlier, "reason": "added"},
                                              {"path": SQL, "reason": "modified"}])
+        self.assertEqual(plan["risk"], "warn")
+        self.assertEqual([(item["code"], item["path"]) for item in plan["diagnostics"]],
+                         [("non_monotonic_version", earlier), ("modified_migration", SQL)])
+        self.assertEqual(plan["diagnostics"][0]["base_max"], 223)
+        self.assertTrue(all(item["hint"] for item in plan["diagnostics"]))
         invalid = self.select("HEAD", "--json")
         self.assertEqual((invalid.returncode, invalid.stdout), (1, b""))
         error = json.loads(invalid.stderr)
@@ -73,8 +78,67 @@ class ChangedMigrationsTest(unittest.TestCase):
         self.assertIn("migration_base", error["errors"][0])
         self.assertNotIn("migrations", error)
 
+    def test_numeric_order_is_independent_of_padding_and_diff_order(self):
+        self.write(SQL.replace("223", "008"), "SELECT 8;")
+        base = self.commit()
+        for version in ("9", "10"):
+            self.write(SQL.replace("223", version), f"SELECT {version};")
+        self.commit()
+        plan = json.loads(self.select(base, "--json").stdout)
+        self.assertEqual((plan["risk"], plan["diagnostics"], plan["count"]), ("pass", [], 2))
+        # The highest version is unchanged and is not in the next diff.
+        base = self.git("rev-parse", "HEAD")
+        self.write(SQL.replace("223", "007"), "SELECT 7;")
+        self.commit()
+        result = self.select(base, "--json")
+        self.assertEqual(result.returncode, 0)
+        plan = json.loads(result.stdout)
+        self.assertEqual(plan["risk"], "warn")
+        self.assertEqual(plan["diagnostics"][0]["base_max"], 10)
+        self.assertEqual(plan["diagnostics"][0]["version"], 7)
+
+    def test_duplicate_versions_in_range_or_baseline_block_before_emitting_paths(self):
+        self.write(SQL, "SELECT 1;")
+        middle = self.commit()
+        self.write(SQL.replace("223_fixture", "0223_other"), "SELECT 2;")
+        self.commit()
+        for base in (self.base, middle):
+            with self.subTest(base=base):
+                result = self.select(base, "--json")
+                self.assertEqual((result.returncode, result.stdout), (1, b""))
+                error = json.loads(result.stderr)
+                self.assertEqual((error["ok"], error["risk"]), (False, "block"))
+                self.assertEqual(error["diagnostics"][0]["code"], "duplicate_version")
+                self.assertTrue(error["diagnostics"][0]["hint"])
+                self.assertNotIn("migrations", error)
+                self.assertNotIn(b"other", result.stderr)
+                self.assertEqual(self.select(base).stdout, b"")
+
+    def test_invalid_filenames_block_without_disclosing_paths(self):
+        for name in ("123.sql", "123_.sql", "123wrong.sql", "abc_test.sql", "１２３_test.sql",
+                     "123_bad\nname.sql", "123_new.SQL", "sub/123_test.sql"):
+            with self.subTest(name=name):
+                path = SQL.replace("223_fixture.sql", name)
+                self.write(path, "SELECT 1;")
+                self.commit()
+                result = self.select(self.base, "--json")
+                self.assertEqual((result.returncode, result.stdout), (1, b""))
+                error = json.loads(result.stderr)
+                self.assertEqual(error["diagnostics"][0]["code"], "invalid_filename")
+                self.assertIn(".sql", error["diagnostics"][0]["hint"])
+                self.assertNotIn(path, str(error))
+                (self.repo / path).unlink()
+
+    def test_empty_sql_diff_across_distinct_commits_is_verified(self):
+        self.write("README", "documentation only")
+        self.commit()
+        result = self.select(self.base, "--json")
+        self.assertEqual((result.returncode, result.stderr), (0, b""))
+        plan = json.loads(result.stdout)
+        self.assertEqual((plan["risk"], plan["count"], plan["diagnostics"]), ("pass", 0, []))
+
     def test_failed_git_and_missing_arguments_never_emit_a_plan(self):
-        for args, code in ((["--base", "f" * 40], 1), (["--private-fixture"], 2)):
+        for args, code in ((["--base", "f" * 40], 1), (["--private-fixture"], 2), (["--help"], 2)):
             with self.subTest(code=code):
                 result = subprocess.run(
                     [sys.executable, str(SELECTOR), "--json", "--repo", str(self.repo), *args],
@@ -87,6 +151,8 @@ class ChangedMigrationsTest(unittest.TestCase):
                 self.assertFalse(error["ok"])
                 self.assertEqual(error["checked"], 0)
                 self.assertTrue(error["errors"])
+                self.assertEqual(error["risk"], "block")
+                self.assertTrue(error["diagnostics"][0]["hint"])
 
     def test_truncated_or_empty_diff_fields_are_not_an_empty_range(self):
         changed = runpy.run_path(str(SELECTOR))["changed"]
