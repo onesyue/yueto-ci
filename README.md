@@ -384,6 +384,33 @@ Discovery rejects unreachable test cases and import failures. Policy CI also
 compiles Python, checks shell syntax, runs pinned actionlint and ShellCheck.
 See [policy-ci.yml](.github/workflows/policy-ci.yml) for exact commands and pins.
 
+### Policy gate timing
+
+Add `--profile` to `scripts/check-policy.sh quick` or `ci` for a step-by-step
+report. Use `--json` for a single JSON object on stdout. Gate logs and warnings
+go to stderr during profiling. For example, to measure the changed checks and
+then inspect the same run with a different per-check budget, run
+
+```sh
+scripts/check-policy.sh quick --json --top 3 --budget-seconds 30 --timings /tmp/policy.jsonl
+python3 scripts/gate_timing.py summary /tmp/policy.jsonl --budget-seconds 10
+python3 scripts/run-policy-tests.py --changed --json
+```
+
+The live report includes the gate's `exit_code`, wall time in `elapsed_seconds`,
+all `records`, the `slowest` five checks by default, and `warnings` for **all**
+checks strictly over the optional budget. Equal durations sort by name and
+then kind. The gate stops at the first failed step and retains its exit code.
+The parallel module runner still finishes sibling modules. Each module timer
+starts in its worker. Module times overlap inside the `policy-tests` step, so
+adding them to the step times would double-count work.
+
+`--timings` writes a new JSON Lines file without overwriting an existing one.
+Each record contains `kind` (`step` or `module`), `name`, `duration_seconds`
+and `exit_code`. Offline summaries skip blank lines, count invalid rows in
+`malformed_records`, and leave the overall exit code and wall time null.
+Budget warnings and timing file write errors do not change gate results.
+
 ### Complexity and dead-code reports
 
 The public CI runs a non-blocking quality report on policy PRs and pushes to
