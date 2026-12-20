@@ -180,9 +180,27 @@ def _valid_component(value: str) -> bool:
 
 
 def validate_catalog(clients: tuple[ClientPin, ...]) -> None:
-    """Check pins before using them in URLs, cache paths, or a plan."""
+    """Check both ordered matrix axes before using them in paths or a plan."""
+    if not isinstance(PROTOCOLS, tuple) or not PROTOCOLS:
+        raise ValueError("invalid protocol catalog")
+    protocols: set[str] = set()
+    for protocol in PROTOCOLS:
+        if not _valid_component(protocol):
+            raise ValueError("invalid protocol name")
+        if protocol in protocols:
+            raise ValueError("duplicate matrix protocol")
+        protocols.add(protocol)
+        try:
+            listen_endpoint(protocol)
+        except KeyError:
+            raise ValueError("unknown matrix protocol") from None
+
     seen: set[str] = set()
-    if not clients or not all(isinstance(pin, ClientPin) for pin in clients):
+    if (
+        not isinstance(clients, (tuple, list))
+        or not clients
+        or not all(isinstance(pin, ClientPin) for pin in clients)
+    ):
         raise ValueError("invalid client catalog")
     for pin in clients:
         if not all(_valid_component(s) for s in (pin.client_id, pin.binary_name, pin.version)):

@@ -8,9 +8,9 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+from client_matrix import catalog
 from client_matrix.catalog import (
     CLIENTS,
-    PROTOCOLS,
     STATUS_FAIL,
     STATUS_PASS,
     STATUS_UNSUPPORTED,
@@ -44,7 +44,7 @@ class CellResult:
 
 def plans() -> tuple[CellPlan, ...]:
     found: list[CellPlan] = []
-    for protocol in PROTOCOLS:
+    for protocol in catalog.PROTOCOLS:
         for pin in CLIENTS:
             speaks = client_speaks(pin, protocol)
             reason = "" if speaks else f"{pin.client_id} does not speak {protocol}"
@@ -60,14 +60,18 @@ def plans() -> tuple[CellPlan, ...]:
     return tuple(found)
 
 
-def build_plan(cell_plans: tuple[CellPlan, ...]) -> dict:
+def plan_summary(cell_plans: tuple[CellPlan, ...]) -> dict[str, int]:
     supported = sum(plan.supported for plan in cell_plans)
     return {
-        "summary": {
-            "total": len(cell_plans),
-            "supported": supported,
-            "unsupported": len(cell_plans) - supported,
-        },
+        "total": len(cell_plans),
+        "supported": supported,
+        "unsupported": len(cell_plans) - supported,
+    }
+
+
+def build_plan(cell_plans: tuple[CellPlan, ...]) -> dict:
+    return {
+        "summary": plan_summary(cell_plans),
         "plan": [asdict(plan) for plan in cell_plans],
     }
 
@@ -134,7 +138,7 @@ def build_report(
 def write_report(prefix: Path, report: dict) -> None:
     prefix.parent.mkdir(parents=True, exist_ok=True)
     prefix.with_suffix(".json").write_text(
-        json.dumps(report, indent=2) + "\n",
+        json.dumps(report, indent=2, sort_keys=True) + "\n",
         encoding="utf-8",
     )
     prefix.with_suffix(".md").write_text(render_markdown(report), encoding="utf-8")

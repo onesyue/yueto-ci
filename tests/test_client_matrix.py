@@ -46,6 +46,42 @@ def invoke(*args: str) -> tuple[int, str, str]:
 
 
 class PlanTest(unittest.TestCase):
+    def test_validate_only_reports_offline_counts(self) -> None:
+        with (
+            patch.object(cli, "resolve_client") as resolve,
+            patch.object(cli, "generate_material") as generate,
+            patch.object(cli, "LiveDialer") as dialer,
+        ):
+            code, out, err = invoke("validate", "--json")
+            self.assertEqual((code, err), (0, ""))
+            self.assertEqual(invoke("--json", "validate"), (code, out, err))
+            self.assertEqual(
+                out,
+                json.dumps(
+                    {
+                        "command": "validate",
+                        "exit_code": 0,
+                        "summary": json.loads(invoke("plan", "--json")[1])["summary"],
+                    },
+                    sort_keys=True,
+                ) + "\n",
+            )
+            self.assertIn("20 of 24", invoke("validate")[1])
+            resolve.assert_not_called()
+            generate.assert_not_called()
+            dialer.assert_not_called()
+
+    def test_bad_protocols_fail_before_expanding_the_plan(self) -> None:
+        first = catalog.PROTOCOLS[0]
+        for protocols in ((), ("",), (None,), ([],), ("private-value",), (first, first)):
+            with self.subTest(protocols=protocols), patch.object(catalog, "PROTOCOLS", protocols):
+                for command in ("validate", "plan", "catalog"):
+                    code, out, err = invoke(command, "--json")
+                    self.assertEqual((code, out), (2, ""))
+                    self.assertEqual(json.loads(err)["exit_code"], 2)
+                    self.assertIn("protocol", json.loads(err)["error"])
+                    self.assertNotIn("private-value", err)
+
     def test_plan_is_offline_complete_and_stable(self) -> None:
         with (
             patch.object(cli, "resolve_client") as resolve,
@@ -175,6 +211,7 @@ class RunTest(unittest.TestCase):
                 )
                 report = self.output.with_suffix(".json").read_text(encoding="utf-8")
                 self.assertEqual(doc["summary"], json.loads(report)["summary"])
+                self.assertEqual(report, json.dumps(json.loads(report), indent=2, sort_keys=True) + "\n")
                 self.assertTrue(self.output.with_suffix(".md").is_file())
                 self.assertNotIn("cells", doc)
                 for secret in MATERIAL.secret_values():
@@ -226,6 +263,19 @@ class RunTest(unittest.TestCase):
 
 
 class CatalogAndConfigTest(unittest.TestCase):
+    def test_rendered_json_configs_have_stable_keys_and_required_sections(self) -> None:
+        for cell in runner.plans():
+            if not cell.supported or configs.config_suffix(cell.client_id) != ".json":
+                continue
+            with self.subTest(cell=cell):
+                text, reason = configs.render_client(cell.client_id, cell.protocol, MATERIAL)
+                self.assertEqual(reason, "")
+                assert text is not None
+                data = json.loads(text)
+                self.assertEqual(text, json.dumps(data, indent=2, sort_keys=True) + "\n")
+                self.assertTrue(data["inbounds"])
+                self.assertTrue(data["outbounds"])
+
     def test_reject_malformed_pins_before_planning(self) -> None:
         release, *_, source = catalog.CLIENTS
         for pins in (
@@ -343,6 +393,7 @@ class MaterialTest(unittest.TestCase):
             "",
             f"priv:\n{key}",
             f"pub:\n{key}\npriv:\n{key}",
+            "X25519 Private-Key:\n" + text,
             text.replace("priv:", "priv:\npriv:"),
             text.replace("00:", "zz:", 1),
             text.replace("00:", "ab:", 1),

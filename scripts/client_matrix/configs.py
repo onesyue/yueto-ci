@@ -94,11 +94,11 @@ def render_client(client_id: str, protocol: str, material: Material) -> tuple[st
     if not client_speaks(pin, protocol):
         return None, f"{client_id} does not speak {protocol}"
     if client_id == "sing-box":
-        return json.dumps(_sing_box(protocol, material), indent=2) + "\n", ""
+        return json.dumps(_sing_box(protocol, material), indent=2, sort_keys=True) + "\n", ""
     if client_id in {"mihomo", "yue-mihomo"}:
         return _mihomo(protocol, material), ""
     if client_id == "xray":
-        return json.dumps(_xray(protocol, material), indent=2) + "\n", ""
+        return json.dumps(_xray(protocol, material), indent=2, sort_keys=True) + "\n", ""
     raise KeyError(client_id)
 
 
