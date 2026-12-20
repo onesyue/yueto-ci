@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check reviewed CI defaults against workflow env, repository vars and shell defaults."""
+"""Check reviewed CI defaults. Use --json for a redacted summary and the same exit status."""
 
 import json
 import re
@@ -10,8 +10,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 SWITCH_NAME = re.compile(r"ENABLE|DISABLE|REQUIRE|SKIP|FORCE|_MODE", re.I)
 SWITCH_VALUES = {"0", "1", "true", "false", "yes", "no", "on", "off"}
+INPUT_SWITCH = re.compile(r"\$\{\{\s*inputs\.(\w+)\s*&&\s*'true'\s*\|\|\s*'([^']*)'\s*\}\}")
 FIELD = re.compile(r"""^( *)(- )?(?:([\w.-]+)|'([\w.-]+)'|"([\w.-]+)"):(?:\s+(.*)|$)""")
-SHELL_DEFAULT = re.compile(r"\$\{([A-Za-z_]\w*):-(.*?)\}")
+SHELL_TOKEN = re.compile(r"""\\.|['"]|(?<!\S)#|\$\{([A-Za-z_]\w*):-(.*?)\}""")
 EXPRESSION = re.compile(r"\$\{\{(.*?)\}\}", re.S)
 # Skip expression string literals, including Actions' doubled single quotes.
 VAR_TOKEN = re.compile(
@@ -34,6 +35,7 @@ def workflow_fields(text) -> Iterator[tuple[tuple[str, ...], str]]:
     """Read the block mappings used in Actions, keeping shell blocks out of YAML keys."""
     lines = text.splitlines()
     parents = []
+    root_fields = set()
     index = 0
     while index < len(lines):
         line = lines[index]
@@ -48,10 +50,22 @@ def workflow_fields(text) -> Iterator[tuple[tuple[str, ...], str]]:
         while parents and parents[-1][0] >= indent:
             parents.pop()
         key = plain or single or double
-        path = tuple(name for _, name in parents) + (key,)
+        path = tuple(name for _, name, _ in parents) + (key,)
+        # Different jobs and steps can legitimately set the same switch.
+        # A repeated key in the very same mapping is ambiguous, even if equal.
+        siblings = parents[-1][2] if parents else root_fields
+        if item:
+            siblings.clear()
+        if key == "env" or path[-2:-1] == ("env",) or (
+            path[:3] == ("on", "workflow_dispatch", "inputs")
+            and (len(path) == 4 or (len(path) == 5 and key == "default"))
+        ):
+            if key in siblings:
+                raise DuplicateFlag(f"duplicate workflow field: {'.'.join(path)}")
+            siblings.add(key)
         value = (value or "").strip()
         if not value or value.startswith("#"):
-            parents.append((indent, key))
+            parents.append((indent, key, set()))
             yield path, ""
             continue
         start = index
@@ -87,9 +101,20 @@ def variable_defaults(expression):
 
 
 def shell_defaults(text):
+    """Recognize active parameter expansions, skipping comments and literal examples."""
     for line in text.splitlines():
-        if not line.lstrip().startswith("#"):
-            yield from SHELL_DEFAULT.findall(re.split(r"\s+#", line, maxsplit=1)[0])
+        quote = None
+        for token in SHELL_TOKEN.finditer(line):
+            if token[0] == quote:
+                quote = None
+            elif quote == "'":
+                continue
+            elif not quote and token[0] in ("'", '"'):
+                quote = token[0]
+            elif not quote and token[0] == "#":
+                break
+            elif token[1] is not None:
+                yield token[1], token[2]
 
 
 class DuplicateFlag(ValueError):
@@ -105,6 +130,8 @@ def _unique_fields(pairs):
 
 def _bindings(root):
     rows = json.loads((root / "policy/flags.json").read_text(), object_pairs_hook=_unique_fields)["flags"]
+    if not isinstance(rows, list):
+        raise ValueError("flags must be a list")
     expected = {}
     inputs = {}
     names = set()
@@ -139,6 +166,10 @@ def _bindings(root):
     return expected, inputs, names
 
 
+def is_switch(name, value):
+    return value.lower() in SWITCH_VALUES or SWITCH_NAME.search(name) is not None
+
+
 def _issues(root, expected, inputs, names):
     seen = set()
     errors = {}
@@ -153,15 +184,15 @@ def _issues(root, expected, inputs, names):
 
     def check_shell(path, body, *, script):
         for name, value in shell_defaults(body):
-            if name not in names:
+            if name not in names and "vars." + name in names:
                 name = "vars." + name
-            if name in names:
-                if script:
-                    observe(path, name, value)
-                elif (path, name) not in expected or expected[path, name] != value:
-                    errors[f"{path}: {name} shell default differs from manifest"] = (
-                        "mismatch" if (path, name) in expected else "unreviewed"
-                    )
+            elif name not in names and not (name.isupper() and is_switch(name, value)):
+                continue
+            # A shell fallback in a workflow cannot satisfy a missing env binding.
+            if script or (path, name) not in expected:
+                observe(path, name, value)
+            elif expected[path, name] != value:
+                errors[f"{path}: {name} shell default differs from manifest"] = "mismatch"
 
     workflows = root / ".github/workflows"
     for file in sorted([*workflows.glob("*.yml"), *workflows.glob("*.yaml")]):
@@ -171,15 +202,11 @@ def _issues(root, expected, inputs, names):
             if key == "env" and value:
                 raise ValueError(f"{path}: expected an env block mapping")
             if keys[-2:-1] == ("env",):
+                binding = INPUT_SWITCH.fullmatch(value)
                 if (path, key) in inputs:
-                    input_name = inputs[path, key]
-                    binding = re.fullmatch(
-                        rf"\$\{{\{{\s*inputs\.{re.escape(input_name)}\s*&&\s*'true'\s*\|\|\s*'([^']*)'\s*\}}\}}",
-                        value,
-                    )
-                    observe(path, key, binding[1] if binding else None)
-                elif key in names or ("${{" not in value and
-                                      (value.lower() in SWITCH_VALUES or SWITCH_NAME.search(key))):
+                    default = binding[2] if binding and binding[1] == inputs[path, key] else None
+                    observe(path, key, default)
+                elif key in names or binding or ("${{" not in value and is_switch(key, value)):
                     observe(path, key, value)
             if len(keys) == 5 and keys[:3] == ("on", "workflow_dispatch", "inputs") and key == "default":
                 input_key = "inputs." + keys[-2]
@@ -216,6 +243,8 @@ def diagnostic_summary(root):
         return {"status": "invalid_manifest"}
     try:
         issues = _issues(root, *bindings)
+    except DuplicateFlag:
+        return {"status": "duplicate"}
     except (OSError, ValueError):
         return {"status": "invalid_source"}
     counts = {"stale": 0, "unreviewed": 0, "mismatch": 0}
@@ -225,13 +254,16 @@ def diagnostic_summary(root):
 
 
 def main(argv=None):
-    if argv and "--diagnostics-json" in argv:
+    if argv and ("--json" in argv or "--diagnostics-json" in argv):
         if len(argv) != 1:
             print(json.dumps({"status": "invalid_arguments"}))
             return 2
         summary = diagnostic_summary(ROOT)
         print(json.dumps(summary, sort_keys=True))
         return 0 if summary["status"] == "passed" else 1
+    if argv:
+        print("usage: check_flag_manifest.py [--json | --diagnostics-json]", file=sys.stderr)
+        return 2
     try:
         errors = check(ROOT)
     except (OSError, ValueError, KeyError, TypeError, RecursionError) as exc:
