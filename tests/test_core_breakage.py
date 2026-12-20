@@ -27,11 +27,101 @@ def _load(path: Path, name: str):
 
 
 class CoreBreakageTest(unittest.TestCase):
+    def run_checker(self, *args):
+        return subprocess.run(
+            [sys.executable, str(SCRIPT), *args], capture_output=True, text=True, check=False,
+        )
+
+    def test_json_counts_catalogs_and_skips_without_paths_or_values(self):
+        checker = _load(SCRIPT, "check_core_breakage")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".git").mkdir()
+            (root / ".git" / "invalid.json").write_text("{")
+            (root / "private-marker.txt").write_text("ignored")
+            (root / "blank.json").write_text(" \n")
+            (root / "empty.yaml").write_text("# private-marker\n")
+            config = root / "private-marker.YML"
+            config.write_text("null\n---\n{}\n")
+            clean = self.run_checker(root)
+            self.assertEqual((clean.returncode, clean.stderr), (0, ""))
+            self.assertEqual(clean.stdout, f"core breakage ok: documents=1 keys={len(checker.UNAMBIGUOUS)} findings=0\n")
+            result = self.run_checker(root, "--json")
+            self.assertEqual((result.returncode, result.stderr), (0, ""))
+            expected = {
+                "status": "accepted", "documents": 1, "violations": {},
+                "checked_rules": [checker.CATALOG_114, checker.CATALOG_116, checker.CATALOG_XRAY],
+                "skipped_inputs": {"directory": 1, "unsupported": 1, "empty": 2, "null": 1},
+            }
+            self.assertEqual(json.loads(result.stdout), expected)
+            removed = {
+                "private-marker/~": [
+                    {checker.SINGBOX_114_REMOVED_KEYS[0]: "private-marker"},
+                    {checker.SINGBOX_114_REMOVED_KEYS[1]: "private-marker"},
+                    {checker.SINGBOX_116_ANNOUNCED_KEYS[0]: "private-marker"},
+                    {checker.XRAY_26_REMOVED_KEYS[0]: "private-marker"},
+                ],
+            }
+            config.write_text(config.read_text() + "---\n" + json.dumps(removed))
+            result = self.run_checker("--json", root)
+            self.assertEqual((result.returncode, result.stderr), (1, ""))
+            expected.update(status="rejected", documents=2, violations={
+                checker.CATALOG_114: 2, checker.CATALOG_116: 1, checker.CATALOG_XRAY: 1,
+            })
+            self.assertEqual(json.loads(result.stdout), expected)
+            self.assertEqual(self.run_checker(root, "--json").stdout, result.stdout)
+            self.assertIn("/private-marker~1~0/0/", self.run_checker(root).stderr)
+
+    def test_missing_root_file_root_and_unreadable_document_fail_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            missing = root / "private-marker"
+            file = root / "file"
+            file.touch()
+            (root / "broken.json").symlink_to(missing)
+            for path in (missing, file, root):
+                with self.subTest(path=path):
+                    result = self.run_checker(path)
+                    self.assertEqual((result.returncode, result.stdout), (1, ""))
+                    self.assertNotIn("Traceback", result.stderr)
+                    result = self.run_checker("--json", path)
+                    self.assertEqual((result.returncode, result.stderr), (1, ""))
+                    self.assertEqual(json.loads(result.stdout), {
+                        "status": "error", "documents": 0, "checked_rules": [],
+                        "skipped_inputs": {}, "violations": {"unreadable": 1},
+                    })
+
+    def test_invalid_documents_and_arguments_do_not_leak(self):
+        for suffix, data, category in (
+            ("json", b'{"private-marker":', "invalid_json"),
+            ("json", b'{"private-marker":NaN}', "invalid_json"),
+            ("yaml", b"private-marker: [", "invalid_yaml"),
+            ("yaml", b"private-marker: 2026-02-31", "invalid_yaml"),
+            ("yaml", b"flag: !!bool private-marker", "invalid_yaml"),
+            ("yaml", b"time: !!timestamp private-marker", "invalid_yaml"),
+            ("yaml", b"number: !!int ''", "invalid_yaml"),
+            ("yaml", b"&loop [*loop]", "nesting"),
+            ("json", b"[" * 2000 + b"]" * 2000, "nesting"),
+            ("yml", b"private-marker: \xff", "encoding"),
+        ):
+            with self.subTest(category=category), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / f"private-marker.{suffix}"
+                path.write_bytes(data)
+                result = self.run_checker("--json", tmp)
+                self.assertEqual((result.returncode, result.stderr), (1, ""))
+                self.assertEqual(json.loads(result.stdout)["status"], "error")
+                self.assertEqual(json.loads(result.stdout)["violations"], {category: 1})
+                self.assertNotIn("private-marker", result.stdout)
+        result = self.run_checker("--json", "private-marker", "extra")
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(json.loads(result.stdout)["violations"], {"usage": 1})
+        self.assertNotIn("private-marker", result.stdout + result.stderr)
+
     def test_carried_documents_exclude_removed_core_keys(self):
         checker = _load(SCRIPT, "check_core_breakage")
         runner = _load(RUNNER, "run_policy_tests")
         self.assertIn("test_core_breakage", runner.discovered_modules(ROOT / "tests"))
-        self.assertIn("R2-05 #483", checker.__doc__)
+        self.assertIn("R2-05 #483", checker.__doc__ or "")
         self.assertEqual(len(checker.UNAMBIGUOUS), len(set(checker.UNAMBIGUOUS)))
 
         source = Path(__file__).read_text(encoding="utf-8")

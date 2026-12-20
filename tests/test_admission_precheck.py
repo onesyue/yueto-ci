@@ -29,6 +29,50 @@ class AdmissionSummary(unittest.TestCase):
             code = PRE.main(["--repo", "yueops", "--base", "a" * 40, "--head", "b" * 40, *args])
         return code, out.getvalue(), err.getvalue()
 
+    def test_json_tracks_only_the_admission_path_taken(self):
+        for bound in (None, {"private-marker": True}):
+            with self.subTest(bound=bound), patch.object(PRE.support, "git"), \
+                    patch.object(PRE.support, "tree_inputs", return_value={}), \
+                    patch.object(PRE.support.source_evidence, "optional", return_value=bound), \
+                    patch.object(PRE.support.source_evidence, "validate_baseline") as baseline, \
+                    patch.object(PRE.support, "admit_signed_default_branch") as signed, \
+                    patch.object(policy_history, "skip_blob_precheck", return_value=[]) as skip:
+                code, out, err = self.invoke("--json")
+                self.assertEqual((code, err), (0, ""))
+                self.assertEqual(json.loads(out), {
+                    "status": "accepted",
+                    "checked_rules": [
+                        "base_commit", "head_commit", "source_tree", "source_evidence",
+                        "signed_default_branch" if bound is None else "source_baseline",
+                        "skip_baseline",
+                    ],
+                    "skipped_inputs": ({"source_evidence": 1, "skip_evidence": 1}
+                                       if bound is None else {"skip_evidence": 1}),
+                    "violations": {},
+                })
+                self.assertEqual(signed.called, bound is None)
+                self.assertEqual(baseline.called, bound is not None)
+                skip.assert_called_once()
+
+    def test_json_redacts_invalid_arguments_and_malformed_git_tree(self):
+        for args in (("--repo", "private-marker"), ("--unknown=private-marker",),
+                     ("--summary", "text"), ("--head", "a" * 39 + "\n")):
+            with self.subTest(args=args), patch.object(PRE.support, "git"):
+                code, out, err = self.invoke("--json", *args)
+                self.assertEqual(code, 2)
+                self.assertEqual(json.loads(out)["status"], "error")
+                self.assertNotIn("private-marker", out + err)
+        for raw in (b"private-marker\0", b"100644 blob bad\tprivate-marker\0", b"\xff\0"):
+            with self.subTest(raw=raw), patch.object(PRE.support, "git", return_value=raw), \
+                    patch.object(PRE.support.source_evidence, "optional") as optional:
+                code, out, err = self.invoke("--json")
+                self.assertEqual(code, 2)
+                report = json.loads(out)
+                self.assertEqual(report["violations"], {"input": 1})
+                self.assertEqual(report["checked_rules"][-1], "source_tree")
+                self.assertNotIn("private-marker", out + err)
+                optional.assert_not_called()
+
     def test_accepted_and_unavailable_evidence_keep_distinct_exit_codes(self):
         with patch.object(PRE, "precheck", return_value=(True, "private-marker")):
             self.assertEqual(self.invoke("--summary", "json"),
@@ -77,7 +121,7 @@ class AdmissionSummary(unittest.TestCase):
         with patch.object(PRE.support, "git"), patch.object(PRE.support, "tree_inputs", return_value={}), \
                 patch.object(PRE.support.source_evidence, "optional", return_value=None), \
                 patch.object(PRE.support, "admit_signed_default_branch"):
-            for invalid in (None, {}, "", [None]):
+            for invalid in (None, {}, "", [None], ["  "]):
                 with self.subTest(invalid=invalid), patch.object(policy_history, "skip_blob_precheck", return_value=invalid):
                     code, out, _ = self.invoke("--summary", "text")
                     self.assertEqual(code, 2)
@@ -127,6 +171,43 @@ class AdmissionPrecheck(unittest.TestCase):
         self.git("add", ".")
         self.git("-c", "commit.gpgsign=false", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "fixture", "--no-gpg-sign")
         return self.git("rev-parse", "HEAD")
+
+    def test_json_skip_rejection_precedes_signature_and_keeps_actions_redacted(self):
+        summary, output = self.source / "summary", self.source / "output"
+        env = {"GITHUB_ACTIONS": "true", "GITHUB_STEP_SUMMARY": str(summary), "GITHUB_OUTPUT": str(output)}
+        argv = ["--repo", "yueops", "--source", str(self.source), "--base", self.base,
+                "--head", self.base, "--json"]
+        out, err = io.StringIO(), io.StringIO()
+        with patch.dict(os.environ, env), patch.object(
+                policy_history, "skip_blob_precheck", return_value=["private-marker", self.base]), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            self.assertEqual(PRE.main(argv), 1)
+        report = json.loads(out.getvalue())
+        self.assertEqual(report["status"], "rejected")
+        self.assertEqual(report["violations"], {"skip_baseline": 2, "signature": 1})
+        self.assertIn("::error::ADMISSION_REJECTED:", err.getvalue())
+        self.assertIn("跳过用例基线不符", summary.read_text())
+        self.assertEqual(output.read_text(), "admission_rejected=true\n")
+        for marker in ("private-marker", self.base, str(self.source)):
+            self.assertNotIn(marker, out.getvalue() + err.getvalue() + summary.read_text())
+
+    def test_missing_source_and_malformed_committed_skip_evidence(self):
+        evidence = self.source / skip_bindings.OPS_SKIP_EVIDENCE
+        evidence.parent.mkdir(parents=True)
+        evidence.write_text('{"private-marker":')
+        head = self.commit()
+        for source, rule in ((self.source / "private-marker", "base_commit"), (self.source, "skip_baseline")):
+            out, err = io.StringIO(), io.StringIO()
+            with self.subTest(rule=rule), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = PRE.main(["--json", "--repo", "yueops", "--source", str(source),
+                                 "--base", self.base, "--head", head])
+                self.assertEqual(code, 2)
+                report = json.loads(out.getvalue())
+                self.assertEqual(report["status"], "error")
+                self.assertEqual(report["checked_rules"][-1], rule)
+                self.assertNotIn("skip_evidence", report["skipped_inputs"])
+                self.assertIn("input", report["violations"])
+                self.assertNotIn("private-marker", out.getvalue() + err.getvalue())
 
     def test_unsigned_commit_on_master_is_rejected(self):
         (self.source / "tests").mkdir()

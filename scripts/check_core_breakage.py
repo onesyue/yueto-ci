@@ -15,6 +15,9 @@ and legacy XTLS value that v26.11.9 still rejects with PrintRemovedFeatureError.
 Sibling subscribe and clientconfig coverage waits for a pin (R2-05 #483).
 This checker scans JSON and YAML documents already in the checkout. It does
 not clone yueboard, yuelink, or yue-node.
+
+Usage: check_core_breakage.py [--json] [ROOT]
+With --json, report only catalog counts and skipped input categories.
 """
 
 from __future__ import annotations
@@ -22,8 +25,9 @@ from __future__ import annotations
 import json
 import os
 import sys
+from collections import Counter
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import yaml
@@ -119,6 +123,26 @@ UNAMBIGUOUS.update({key: CATALOG_XRAY for key in XRAY_26_REMOVED_KEYS})
 
 class ScanError(Exception):
     """A carried document could not be parsed, so the check cannot pass."""
+
+    def __init__(self, message: str, category: str):
+        super().__init__(message)
+        self.category = category
+
+
+@dataclass
+class ScanStats:
+    documents: int = 0
+    violations: Counter[str] = field(default_factory=Counter)
+    skipped_inputs: Counter[str] = field(default_factory=Counter)
+
+    def emit(self, status: str) -> None:
+        print(json.dumps({
+            "status": status,
+            "documents": self.documents,
+            "checked_rules": [CATALOG_114, CATALOG_116, CATALOG_XRAY] if self.documents else [],
+            "violations": self.violations,
+            "skipped_inputs": self.skipped_inputs,
+        }, sort_keys=True))
 
 
 @dataclass(frozen=True)
@@ -246,49 +270,98 @@ def findings_in(node: object, pointer: str, relpath: str) -> list[Finding]:
     return found
 
 
+def _invalid_number(_value: str) -> None:
+    raise ValueError("non-finite JSON number")
+
+
 def iter_documents(path: Path) -> Iterator[object]:
-    text = path.read_text(encoding="utf-8")
-    if not text.strip():
-        return
     suffix = path.suffix.lower()
     try:
+        if not path.is_file():
+            raise ScanError(f"{path}: expected a regular file", "unreadable")
+        text = path.read_text(encoding="utf-8")
+        if not text.strip():
+            return
         if suffix == ".json":
-            yield json.loads(text)
+            yield json.loads(text, parse_constant=_invalid_number)
             return
         yield from yaml.safe_load_all(text)
-    except (json.JSONDecodeError, yaml.YAMLError, UnicodeError) as error:
-        raise ScanError(f"{path}: {error}") from error
+    except OSError as error:
+        raise ScanError(str(error), "unreadable") from error
+    except UnicodeError as error:
+        raise ScanError(f"{path}: {error}", "encoding") from error
+    # Explicit YAML scalar tags can fail inside the bool, int and timestamp
+    # constructors before PyYAML turns the failure into a YAMLError.
+    except (ValueError, OverflowError, LookupError, AttributeError, yaml.YAMLError) as error:
+        category = "invalid_json" if suffix == ".json" else "invalid_yaml"
+        raise ScanError(f"{path}: {error}", category) from error
 
 
-def scan_root(root: Path) -> tuple[list[Finding], int]:
+def _walk_error(error: OSError) -> None:
+    raise ScanError(str(error), "unreadable") from error
+
+
+def scan_root(root: Path, *, stats: ScanStats | None = None) -> tuple[list[Finding], int]:
     findings: list[Finding] = []
-    documents = 0
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [name for name in dirnames if name not in SKIP_DIRECTORIES]
+    stats = stats if stats is not None else ScanStats()
+    for dirpath, dirnames, filenames in os.walk(root, onerror=_walk_error):
+        directories = len(dirnames)
+        dirnames[:] = [
+            name for name in dirnames
+            if name not in SKIP_DIRECTORIES and not (Path(dirpath) / name).is_symlink()
+        ]
+        if len(dirnames) < directories:
+            stats.skipped_inputs["directory"] += directories - len(dirnames)
         for name in sorted(filenames):
             path = Path(dirpath) / name
             if path.suffix.lower() not in DOCUMENT_SUFFIXES:
+                stats.skipped_inputs["unsupported"] += 1
                 continue
             relpath = path.relative_to(root).as_posix()
-            for document in iter_documents(path):
-                if document is None:
-                    continue
-                documents += 1
-                findings.extend(findings_in(document, "", relpath))
-    return findings, documents
+            seen = False
+            try:
+                for document in iter_documents(path):
+                    seen = True
+                    if document is None:
+                        stats.skipped_inputs["null"] += 1
+                        continue
+                    matches = findings_in(document, "", relpath)
+                    stats.documents += 1
+                    stats.violations.update(item.catalog for item in matches)
+                    findings.extend(matches)
+            except RecursionError as error:
+                raise ScanError(f"{path}: recursive or deeply nested document", "nesting") from error
+            if not seen:
+                stats.skipped_inputs["empty"] += 1
+    return findings, stats.documents
 
 
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
-    if len(args) > 1:
-        print("usage: check_core_breakage.py [ROOT]", file=sys.stderr)
+    stats = ScanStats()
+    as_json = "--json" in args
+    if as_json:
+        args.remove("--json")
+    if len(args) > 1 or (as_json and args and args[0].startswith("-")):
+        if as_json:
+            stats.violations["usage"] = 1
+            stats.emit("error")
+        else:
+            print("usage: check_core_breakage.py [ROOT]", file=sys.stderr)
         return 2
     root = Path(args[0]) if args else ROOT
     try:
-        findings, documents = scan_root(root)
+        findings, documents = scan_root(root, stats=stats)
     except ScanError as error:
-        print(str(error), file=sys.stderr)
+        if as_json:
+            stats.violations[error.category] += 1
+            stats.emit("error")
+        else:
+            print(str(error), file=sys.stderr)
         return 1
+    if as_json:
+        stats.emit("rejected" if findings else "accepted")
+        return int(bool(findings))
     if findings:
         for item in findings:
             print(item.format(), file=sys.stderr)
