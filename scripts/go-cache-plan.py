@@ -25,6 +25,8 @@ GO_FIELDS = (
     "CGO_ENABLED CC CXX CGO_CFLAGS CGO_CPPFLAGS CGO_CXXFLAGS CGO_LDFLAGS "
     "GOFLAGS GOTOOLCHAIN GOMODCACHE GOCACHE"
 ).split()
+# Architecture-specific flags can be empty. These identify every supported build.
+REQUIRED_GO_FIELDS = ("GOVERSION", "GOOS", "GOARCH", "GOHOSTOS", "GOHOSTARCH", "CGO_ENABLED", "CC")
 
 
 def command(*args: str, env=None) -> str:
@@ -81,7 +83,8 @@ def plan(offline=False) -> tuple[dict[str, str], str]:
     if any(not value.strip() for value in runner.values()):
         return disabled, "missing-runner-metadata"
     go = json.loads(run("go", "env", "-json", *GO_FIELDS))
-    if not isinstance(go, dict):
+    if (not isinstance(go, dict) or "GOMODCACHE" not in go or "GOCACHE" not in go
+            or any(not isinstance(go.get(key), str) or not go[key].strip() for key in REQUIRED_GO_FIELDS)):
         return disabled, "metadata-unavailable"
     module_path = go.pop("GOMODCACHE")
     compiler_path = go.pop("GOCACHE")
@@ -90,9 +93,11 @@ def plan(offline=False) -> tuple[dict[str, str], str]:
            or re.search(r"[\x00-\x1f\x7f]", path)
            for path in (module_path, compiler_path)):
         return disabled, "invalid-cache-path"
-    if not isinstance(go.get("CC"), str) or not go["CC"].strip():
-        raise ValueError("missing Go compiler")
+    if any(not isinstance(value, str) for value in go.values()):
+        return disabled, "metadata-unavailable"
     compiler = run(*shlex.split(go["CC"]), "--version")
+    if not compiler:
+        return disabled, "metadata-unavailable"
     dependencies = {
         path: run("git", "show", f"{source}:{path}") for path in ("go.mod", "go.sum")
     }
@@ -125,17 +130,28 @@ def plan(offline=False) -> tuple[dict[str, str], str]:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
+    summary = any(arg.partition("=")[0] == "--summary" for arg in sys.argv[1:])
+    parser = argparse.ArgumentParser(description=__doc__, exit_on_error=not summary, allow_abbrev=not summary)
     parser.add_argument("--json", action="store_true",
                         help="explain the local cache plan without writing GITHUB_OUTPUT")
-    args = parser.parse_args()
+    parser.add_argument("--summary", choices=("json",),
+                        help="preview only the cache decision and reason, without keys or paths")
     try:
-        outputs, reason = plan(offline=args.json)
-    except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+        args = parser.parse_args()
+    except argparse.ArgumentError:
+        print(json.dumps({"ok": False, "reason": "configuration"}, sort_keys=True))
+        raise SystemExit(2) from None
+    try:
+        outputs, reason = plan(offline=args.json or bool(args.summary))
+    except (OSError, ValueError, KeyError, RecursionError, subprocess.SubprocessError):
         # Cache metadata is optional. The ordinary validation steps still
         # diagnose unavailable tools/source inputs and remain authoritative.
         outputs = {"enabled": "false"}
         reason = "metadata-unavailable"
+    if args.summary:
+        print(json.dumps({"dry_run": True, "enabled": outputs["enabled"] == "true",
+                          "reason": reason}, sort_keys=True))
+        return
     if args.json:
         print(json.dumps({**outputs, "enabled": outputs["enabled"] == "true",
                           "dry_run": True, "reason": reason}, sort_keys=True))

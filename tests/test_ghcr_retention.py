@@ -5,7 +5,7 @@ import json
 import re
 import sys
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
@@ -129,6 +129,72 @@ def deletes(fake):
 
 
 class GhcrRetention(unittest.TestCase):
+    def test_summary_redacts_versions_packages_and_invalid_arguments(self):
+        items = [version(654321, 60)]
+        fake = FakeGhcr({TOOLCHAIN: items})
+        harness = Harness(fake)
+        args = ("--summary", "json", "--package", TOOLCHAIN)
+        snapshot = {"now": ago(0), "packages": {TOOLCHAIN: {"versions": items}}}
+        with patch("sys.stdin", io.StringIO(json.dumps(snapshot))):
+            code, offline = harness.main(*args, "--json")
+        self.assertEqual(code, 0)
+        self.assertFalse(fake.calls)
+        code, preview = harness.main(*args, "--dry-run")
+        self.assertEqual(code, 0)
+        self.assertFalse(deletes(fake))
+        code, actual = harness.main(*args)
+        self.assertEqual(code, 0)
+        self.assertEqual(deletes(fake), ["654321"])
+        for raw in (offline, preview, actual):
+            self.assertEqual(len(raw.splitlines()), 1)
+            obj = json.loads(raw)
+            self.assertTrue(obj["ok"])
+            self.assertEqual(obj["would_delete" if obj["dry_run"] else "deleted"], 1)
+            for private in (REPO, TOKEN, TOOLCHAIN, "654321", digest(654321), ago(0)):
+                self.assertNotIn(private, raw)
+        with redirect_stderr(io.StringIO()) as err:
+            code, out = harness.main("--summary", "json", "--package", TOKEN)
+        self.assertEqual((code, err.getvalue()), (2, ""))
+        self.assertEqual(json.loads(out), {"ok": False, "reason": "configuration"})
+
+    def test_bad_version_pages_including_second_page_block_deletion(self):
+        path = f"/users/{OWNER}/packages/container/{TOOLCHAIN}/versions"
+        first = [version(i, 60) for i in range(1, 101)]
+        for body in (b"", b"null", b"{", b"{}", b"[null]", b"[{}]", b'[{"id":false}]',
+                     b'[{"id":0}]', b'[{"id":"2"}]', b'[{"id":1}]'):
+            with self.subTest(body=body):
+                fake = FakeGhcr({TOOLCHAIN: first})
+                fake.canned[("GET", path)] = [fake.reply(200, first), (200, {}, body)]
+                code, out = Harness(fake).main("--summary", "json", "--package", TOOLCHAIN)
+                self.assertEqual((code, json.loads(out)["errors"]), (1, 1))
+                self.assertFalse(deletes(fake))
+        fake = FakeGhcr()
+        code, out = Harness(fake).main("--summary", "json")
+        self.assertEqual((code, json.loads(out)["deleted"]), (0, 0))
+
+    def test_corrupt_verification_page_cannot_prove_deletion(self):
+        items = [version(1, 90)]
+        fake = FakeGhcr({TOOLCHAIN: items})
+        path = f"/users/{OWNER}/packages/container/{TOOLCHAIN}/versions"
+        fake.canned[("GET", path)] = [fake.reply(200, items), (200, {}, b"")]
+        code, out = Harness(fake).main("--summary", "json", "--package", TOOLCHAIN)
+        self.assertEqual((code, json.loads(out)["deleted"], json.loads(out)["errors"]), (1, 1, 1))
+
+    def test_malformed_protection_responses_never_expose_or_delete_children(self):
+        package = f"/users/{OWNER}/packages/container/{TOOLCHAIN}"
+        manifest = f"/v2/{OWNER}/{TOOLCHAIN}/manifests/{digest(1)}"
+        for path, body in ((f"/users/{OWNER}", []), (package, {"repository": TOKEN}),
+                           ("/token", {}), ("/token", {"token": [TOKEN]}), ("/token", {"token": "异常"}),
+                           (manifest, None), (manifest, []), (manifest, {}), (manifest, {"message": TOKEN}),
+                           (manifest, {"config": None}), (manifest, {"manifests": [{"digest": digest(2)}]})):
+            with self.subTest(path=path, body=body):
+                fake = FakeGhcr({TOOLCHAIN: [version(1, 60, ["release"]), version(2, 60)]})
+                fake.canned[("GET", path)] = [fake.reply(200, body)]
+                code, out = Harness(fake).main("--package", TOOLCHAIN, "--summary", "json")
+                self.assertEqual((code, json.loads(out)["errors"]), (1, 1))
+                self.assertNotIn(TOKEN, out)
+                self.assertFalse(deletes(fake))
+
     def test_json_protects_manifest_children_offline(self):
         fake = FakeGhcr()
         harness = Harness(fake, GITHUB_TOKEN="")
