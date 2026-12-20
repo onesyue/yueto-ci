@@ -20,6 +20,12 @@ for tool in cosign gh python3; do
   }
 done
 
+# All checks, including the final provenance comparison, use the same receipt.
+scratch=$(mktemp -d)
+trap 'rm -rf -- "$scratch"' EXIT
+cp -- "$receipt" "$scratch/receipt.json"
+receipt="$scratch/receipt.json"
+
 field() {
   python3 "$script_dir/release_pr.py" field "$receipt" "$1"
 }
@@ -41,15 +47,17 @@ for sbom_format in cyclonedx spdxjson; do
     --certificate-oidc-issuer "$issuer" \
     --type "$sbom_format" \
     "${image}@${digest}")"
-  python3 "$script_dir/verify-sbom-attestations.py" \
+  python3 "$script_dir/verify-sbom-attestations.py" --print-manifests \
     --image "$image" \
     --digest "$digest" \
     --expected-architectures "$architectures" \
-    --format "$sbom_format" <<<"$attestations"
+    --format "$sbom_format" <<<"$attestations" >"$scratch/$sbom_format"
 done
+if ! cmp -s "$scratch/cyclonedx" "$scratch/spdxjson"; then
+  echo "::error::SBOM platform manifests differ across formats" >&2
+  exit 1
+fi
 
-scratch=$(mktemp -d)
-trap 'rm -rf -- "$scratch"' EXIT
 python3 "$script_dir/release_pr.py" attestation-args \
   --image "$image" \
   --digest "$digest" >"$scratch/attest-args"

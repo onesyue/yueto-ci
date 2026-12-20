@@ -47,7 +47,10 @@ def provenance(body, **certificate):
     return [{
         "verificationResult": {
             "signature": {"certificate": cert},
-            "statement": {"subject": [{"digest": {"sha256": body["digest"][7:]}}]},
+            "statement": {
+                "predicateType": release_pr.PROVENANCE_PREDICATE,
+                "subject": [{"name": body["image"], "digest": {"sha256": body["digest"][7:]}}],
+            },
         },
     }]
 
@@ -86,6 +89,22 @@ class ReleasePrTest(unittest.TestCase):
             wrong = provenance(body)
             wrong[0]["verificationResult"]["statement"]["subject"][0]["digest"]["sha256"] = "e" * 64
             release_pr.check_provenance(wrong, body)
+
+    def test_every_result_must_bind_exactly_one_image_and_predicate(self):
+        body = receipt()
+        valid = provenance(body)
+        subject = valid[0]["verificationResult"]["statement"]["subject"][0]
+        for field, value in (
+            ("predicateType", "other"),
+            ("subject", [subject, subject]),
+            ("subject", [subject | {"name": "other"}]),
+            ("subject", [{"digest": subject["digest"]}]),
+            ("subject", [subject | {"digest": subject["digest"] | {"extra": "value"}}]),
+        ):
+            wrong = provenance(body)
+            wrong[0]["verificationResult"]["statement"][field] = value
+            with self.subTest(field=field, value=value), self.assertRaises(release_pr.ReleasePrError):
+                release_pr.check_provenance(valid + wrong, body)
 
     def test_cli_rejects_a_bad_digest(self):
         with tempfile.TemporaryDirectory() as tmp:

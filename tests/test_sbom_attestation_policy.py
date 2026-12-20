@@ -153,11 +153,22 @@ class SbomAttestationPolicyTests(unittest.TestCase):
 
     def test_distinct_spdx_amd64_and_arm64_predicates_pass(self) -> None:
         result = run_verifier(
-            [spdx_document("amd64"), spdx_document("arm64")],
+            [spdx_document("amd64"), spdx_document("arm64", platform_digest="sha256:" + "c" * 64)],
             "amd64,arm64",
             "spdxjson",
         )
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_spdx_retries_cannot_change_or_relabel_a_manifest(self) -> None:
+        first = spdx_document("amd64")
+        for other, expected in (
+            (spdx_document("arm64"), "amd64,arm64"),
+            (spdx_document("amd64", platform_digest="sha256:" + "c" * 64), "amd64"),
+        ):
+            with self.subTest(expected=expected):
+                result = run_verifier([first, other], expected, "spdxjson")
+                self.assertEqual(result.returncode, 1)
+                self.assertNotIn("Traceback", result.stderr)
 
     def test_spdx_duplicate_architecture_cannot_hide_missing_platform(self) -> None:
         result = run_verifier(

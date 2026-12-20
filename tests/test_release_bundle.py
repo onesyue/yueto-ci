@@ -6,12 +6,16 @@ import base64
 import importlib.util
 import io
 import json
+import os
+import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
+
+import yaml
 
 from test_release_pr import provenance, receipt, release_pr
 from test_sbom_attestation_policy import (
@@ -31,9 +35,6 @@ SPEC.loader.exec_module(sbom)
 def snapshot():
     promoted = receipt(service="yueboard", digest=DIGEST, architectures="arm64,amd64")
     results = provenance(promoted)
-    statement = results[0]["verificationResult"]["statement"]
-    statement["predicateType"] = release_pr.PROVENANCE_PREDICATE
-    statement["subject"][0]["name"] = IMAGE
     return {
         "schema": 1,
         "receipt": promoted,
@@ -60,6 +61,104 @@ def invoke(*args, stdin=""):
 
 
 class ReleaseBundleTest(unittest.TestCase):
+    def test_release_and_build_compare_verified_manifest_maps(self):
+        root = VERIFIER.parents[1]
+        workflow = yaml.safe_load((root / ".github/workflows/build.yml").read_text())
+        step = next(step for job in workflow["jobs"].values() for step in job.get("steps", [])
+                    if step.get("name") == "Sign & attest image (Sigstore keyless)")
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            (work / ".ci-policy").symlink_to(root, target_is_directory=True)
+            (work / "cosign").write_text(
+                '#!/bin/sh\ncase "$*" in\n'
+                '  verify-attestation*cyclonedx*) cat cyclonedx.json;;\n'
+                '  verify-attestation*spdxjson*) cat spdxjson.json;;\n'
+                '  verify\\ *) exit 0;;\n  *) exit 3;;\nesac\n'
+            )
+            (work / "gh").write_text("#!/bin/sh\ncat provenance.json\n")
+            for name in ("cosign", "gh"):
+                (work / name).chmod(0o755)
+            env = dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"],
+                       IMAGE=IMAGE, DIGEST=DIGEST, EXPECTED_ARCHITECTURES="amd64,arm64",
+                       AMD64_DIGEST="sha256:" + "b" * 64, ARM64_DIGEST="sha256:" + "c" * 64)
+            # Run the actual post-sign verification block with local cosign/gh doubles.
+            verify = step["run"][step["run"].index("ATTESTATIONS=$("):]
+            build = ["bash", "-euc", 'source .ci-policy/scripts/ci-retry.sh\nIDENTITY=test\nISSUER=test\n' + verify]
+            release = ["bash", root / "scripts/verify-promoted-supply-chain.sh", "receipt.json"]
+            bundle = snapshot()
+            for key in ("receipt", "provenance"):
+                (work / f"{key}.json").write_text(json.dumps(bundle[key]))
+            for fmt, docs in bundle["sbom"].items():
+                (work / f"{fmt}.json").write_text(json.dumps(docs))
+            for command in (release, build):
+                result = subprocess.run(command, cwd=work, env=env, capture_output=True, timeout=30)
+                self.assertEqual(result.returncode, 0, result.stderr)
+            wrong = "sha256:" + "d" * 64
+            result = subprocess.run(build, cwd=work, env=dict(env, ARM64_DIGEST=wrong),
+                                    capture_output=True, timeout=30)
+            self.assertIn(b"resolved platform manifests", result.stderr)
+            self.assertEqual(result.returncode, 1)
+            bundle["sbom"]["spdxjson"][0] = spdx_document("arm64", platform_digest=wrong)
+            (work / "spdxjson.json").write_text(json.dumps(bundle["sbom"]["spdxjson"]))
+            for command in (release, build):
+                result = subprocess.run(command, cwd=work, env=env, capture_output=True, timeout=30)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(b"platform manifests", result.stderr)
+
+    def test_json_results_are_single_redacted_records(self):
+        bundle = snapshot()
+        args = ("--image", IMAGE, "--digest", DIGEST, "--expected-architectures", "amd64")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "private-marker"
+            path.write_text(json.dumps(bundle))
+            promoted = Path(tmp) / "receipt.json"
+            promoted.write_text(json.dumps(bundle["receipt"]))
+            attest = Path(tmp) / "provenance.json"
+            attest.write_text(json.dumps(bundle["provenance"]))
+            command = ("check-provenance", "--receipt", str(promoted), "--attestation")
+            release = VERIFIER.with_name("release_pr.py")
+            for script, arguments, raw, code in (
+                (VERIFIER, args, json.dumps(document("amd64")), 0),
+                (VERIFIER, args, '{"private-marker":1}', 1),
+                (VERIFIER, args, b"\xff", 1),
+                (VERIFIER, (*args, "--format", "private-marker"), "", 2),
+                (VERIFIER, (*args, "--print-manifests"), "", 2),
+                (VERIFIER, ("diagnose-bundle", str(path)), "", 0),
+                (VERIFIER, ("diagnose-bundle", str(promoted)), "", 1),
+                (release, (*command, str(attest)), "", 0),
+                (release, (*command, str(path)), "", 1),
+                (release, (*command, str(path) + ".missing"), "", 1),
+                (release, ("check-provenance", "--private-marker"), "", 2),
+            ):
+                with self.subTest(arguments=arguments):
+                    result = subprocess.run(
+                        [sys.executable, script, *arguments, "--json"], capture_output=True,
+                        input=raw if isinstance(raw, bytes) else raw.encode(), timeout=15,
+                    )
+                    self.assertEqual((result.returncode, result.stderr), (code, b""))
+                    self.assertEqual(len(result.stdout.splitlines()), 1)
+                    report = json.loads(result.stdout)
+                    self.assertEqual((report["schema"], report["exit_code"]), (1, code))
+                    self.assertEqual(report["status"], ("consistent", "rejected", "error")[code])
+                    self.assertFalse(report["release_acceptance"])
+                    self.assertFalse(report["signature_verified"])
+                    self.assertEqual(bool(report["error"]), bool(code))
+                    for value in ("private-marker", tmp, DIGEST, IMAGE, "Traceback"):
+                        self.assertNotIn(value, json.dumps(report))
+
+    def test_repeated_markers_and_malformed_envelopes_give_no_coverage(self):
+        for fmt, doc in (("cyclonedx", document("amd64")), ("spdxjson", spdx_document("amd64"))):
+            stmt = json.loads(base64.b64decode(doc["payload"]))
+            predicate = stmt["predicate"]
+            if fmt == "cyclonedx":
+                props = predicate["metadata"]["component"]["properties"]
+                props.append(props[0])
+            else:
+                predicate["documentComment"] += "\n" + predicate["documentComment"].splitlines()[0]
+            for invalid in (envelope(stmt), doc | {"payloadType": "private-marker"}):
+                with self.subTest(fmt=fmt), self.assertRaises(ValueError):
+                    sbom.verify(json.dumps(invalid), IMAGE, DIGEST, frozenset({"amd64"}), fmt)
+
     def test_offline_success_and_no_network_or_subprocess(self):
         bundle = snapshot()
         bundle["sbom"]["cyclonedx"].append(document("amd64"))
@@ -176,7 +275,8 @@ class ReleaseBundleTest(unittest.TestCase):
         duplicate = b'{"predicate":{},"predicate":{}}'
         encoded = base64.b64encode(duplicate).decode()
         self.assertEqual(invoke(*args, "amd64", stdin=raw + raw)[0], 0)
-        for arch, text in (("amd64,", raw), ("amd64", raw + "{"),
+        for arch, text in (("amd64,", raw), ("amd64, amd64", raw), ("amd64", raw + "{"),
+                           ("amd64", raw + "\u00a0"),
                            ("amd64", '{"payload":"","payload":"x"}'),
                            ("amd64", raw + json.dumps({"payload": encoded}))):
             status, _, err = invoke(*args, arch, stdin=text)

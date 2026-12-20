@@ -2187,6 +2187,8 @@ jobs:
         env:
           DIGEST: ${{ steps.image_digest.outputs.digest }}
           IMAGE: ${{ steps.meta.outputs.image }}
+          AMD64_DIGEST: ${{ steps.platform_manifests.outputs.amd64_digest }}
+          ARM64_DIGEST: ${{ steps.platform_manifests.outputs.arm64_digest }}
           EXPECTED_ARCHITECTURES: ${{ contains(matrix.platforms, 'arm64') && 'amd64,arm64' || 'amd64' }}
         run: |
           set -euo pipefail
@@ -2214,11 +2216,11 @@ jobs:
             echo "FATAL: cosign attestation verification failed after bounded retries" >&2
             exit 1
           }
-          python3 .ci-policy/scripts/verify-sbom-attestations.py \
+          cdx_manifests=$(python3 .ci-policy/scripts/verify-sbom-attestations.py --print-manifests \
             --image "$IMAGE" \
             --digest "$DIGEST" \
             --expected-architectures "$EXPECTED_ARCHITECTURES" \
-            <<<"$ATTESTATIONS"
+            <<<"$ATTESTATIONS")
           SPDX_ATTESTATIONS=$(verify_cosign verify-attestation \
             --certificate-identity "$IDENTITY" \
             --certificate-oidc-issuer "$ISSUER" \
@@ -2227,12 +2229,18 @@ jobs:
             echo "FATAL: cosign SPDX attestation verification failed after bounded retries" >&2
             exit 1
           }
-          python3 .ci-policy/scripts/verify-sbom-attestations.py \
+          spdx_manifests=$(python3 .ci-policy/scripts/verify-sbom-attestations.py --print-manifests \
             --image "$IMAGE" \
             --digest "$DIGEST" \
             --expected-architectures "$EXPECTED_ARCHITECTURES" \
             --format spdxjson \
-            <<<"$SPDX_ATTESTATIONS"
+            <<<"$SPDX_ATTESTATIONS")
+          if [[ "$cdx_manifests" != "$spdx_manifests" ]] || ! jq -e \
+              --arg amd64 "$AMD64_DIGEST" --arg arm64 "$ARM64_DIGEST" \
+              '.amd64 == $amd64 and (.arm64 // "") == $arm64' <<<"$cdx_manifests" >/dev/null; then
+            echo "::error::SBOMs must agree with the resolved platform manifests" >&2
+            exit 1
+          fi
 
       - name: Generate signed GitHub build provenance
         if: steps.reuse.outputs.reuse != 'true'

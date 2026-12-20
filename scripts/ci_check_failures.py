@@ -64,15 +64,17 @@ def _split_failure(payload: str) -> tuple[str, str] | None:
     return node, payload[end + 2:].lstrip()
 
 
+def _safe_node(node: str) -> str:
+    # Keep distinct hidden nodes distinct through per-run aggregation.
+    return "tests/[已隐藏]" + node_hash(node) if _SENSITIVE.search(node) else node
+
+
 def pytest_failures(text: str):
     for payload in payloads(text):
         failure = _split_failure(payload)
         if failure:
             node, reason = failure
-            if _SENSITIVE.search(node):
-                # Keep distinct nodes distinct through per-run aggregation.
-                node = "tests/[已隐藏]" + node_hash(node)
-            yield node, "redacted" if _SENSITIVE.search(reason) else reason
+            yield _safe_node(node), "redacted" if _SENSITIVE.search(reason) else reason
 
 
 def display_node(node: str) -> str:
@@ -115,21 +117,43 @@ def _unknown_failure(line: str) -> bool:
     return line.endswith(" failed") and not re.search(r"\b0 failed$", line)
 
 
-def diagnostic_summary(text: str) -> dict:
+def _pytest_totals(line: str) -> dict[str, int]:
+    # Pytest can put warnings, deselections or other outcomes before the errors.
+    if not re.match(r"^(?:=+ )?[0-9]+ [a-z]+\b", line):
+        return {}
+    totals = {}
+    for number, outcome in re.findall(r"(?:^(?:=+ )?|, )([0-9]+) (failed|errors?)\b", line):
+        kind = "FAILED" if outcome == "failed" else "ERROR"
+        # Treat an oversized count as a gap without parsing an unbounded integer.
+        totals[kind] = int(number) if len(number) <= 10 else sys.maxsize
+    return totals
+
+
+def diagnostic_summary(text: str, *, hashes: bool = False) -> dict:
     """Count pytest records and gaps without emitting any log fields or synthetic IDs."""
-    nodes = set()
+    records = {"FAILED": set(), "ERROR": set()}
     parsed = truncated = unknown = 0
+    reported = {"FAILED": 0, "ERROR": 0}
     for line in payloads(text):
         failure = _split_failure(line)
         if failure:
-            nodes.add(failure[0])
+            records[line.split(maxsplit=1)[0]].add(_safe_node(failure[0]))
             parsed += 1
         elif _truncated(line):
             truncated += 1
+        elif totals := _pytest_totals(line):
+            for kind, count in totals.items():
+                reported[kind] = max(reported[kind], count)
         elif _unknown_failure(line):
             unknown += 1
+    if any(reported[kind] > len(nodes) for kind, nodes in records.items()):
+        unknown += 1
+    nodes = records["FAILED"] | records["ERROR"]
+    status = "incomplete" if truncated or unknown else "completed"
+    if hashes:
+        return {"count": len(nodes), "node_hashes": sorted(map(node_hash, nodes)), "status": status}
     return {"count": len(nodes), "failure_lines": parsed, "truncated_lines": truncated,
-            "unknown_lines": unknown, "status": "incomplete" if truncated or unknown else "completed"}
+            "unknown_lines": unknown, "status": status}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -148,14 +172,10 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     try:
         text = sys.stdin.read()
-        if args.diagnostics_json:
-            summary = diagnostic_summary(text)
+        if args.diagnostics_json or args.json:
+            summary = diagnostic_summary(text, hashes=args.json)
             print(json.dumps(summary, sort_keys=True))
             return 1 if summary["count"] or summary["status"] == "incomplete" else 0
-        if args.json:
-            hashes = sorted({node_hash(node) for node, _ in pytest_failures(text)})
-            print(json.dumps({"count": len(hashes), "node_hashes": hashes, "status": "completed"}, sort_keys=True))
-            return 1 if hashes else 0
         items = node_ids(text)
     except (OSError, TypeError, ValueError):
         if as_json:
