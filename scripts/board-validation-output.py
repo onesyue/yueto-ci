@@ -5,33 +5,67 @@ from __future__ import annotations
 import argparse
 import json
 import os
-from pathlib import Path
 import stat
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
 
 # Prepare may emit only this layout. There is no per-app fallback.
 FRONTEND_LAYOUT = 'workspace'
+MAX_RESULT_BYTES = 256
+
+
+class InvalidResult(ValueError):
+    """Only fixed reason codes and line numbers may leave the adapter."""
+
+    def __init__(self, reason: str, line: int | None = None):
+        self.reason = reason
+        self.line = line
+        message = 'required phase result missing' if reason == 'missing_result' else 'invalid phase result'
+        super().__init__(f'{message} ({reason})')
+
+
+def invalid_marker(data: bytes, expected: bytes) -> InvalidResult:
+    if not data:
+        return InvalidResult('empty_result')
+    if len(data) > MAX_RESULT_BYTES:
+        return InvalidResult('oversized_result')
+    if expected and expected.startswith(data.removesuffix(b'\n')):
+        return InvalidResult('truncated_result', 1)
+    # A complete marker followed by anything else invalidates the entire file.
+    extra = bool(expected and data.startswith(expected))
+    line = data.removeprefix(expected).partition(b'\n')[0].lstrip()
+    if line.startswith((b'{', b'[')):
+        # JSON is never a marker. Decode only to attribute a malformed line.
+        try:
+            json.loads(line.decode('utf-8'))
+        except ValueError:
+            return InvalidResult('malformed_json', 2 if extra else 1)
+    return InvalidResult('extra_line', 2) if extra else InvalidResult('unexpected_result', 1)
 
 
 def read_result(path: Path, role: str, phase: str, status: int) -> str:
-    allowed = {f'layout={FRONTEND_LAYOUT}\n'} if phase == 'prepare' else (
-        {'visual=compared\n'} if (role, phase) == ('e2e', 'test') else set())
-    if not path.exists() and not path.is_symlink():
-        if allowed and status == 0:
-            raise ValueError('successful phase did not produce its required result')
+    expected = ''
+    if phase == 'prepare':
+        expected = f'layout={FRONTEND_LAYOUT}\n'
+    elif (role, phase) == ('e2e', 'test'):
+        expected = 'visual=compared\n'
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        if expected and status == 0:
+            raise InvalidResult('missing_result') from None
         return ''
-    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(descriptor, 'rb') as handle:
         info = os.fstat(handle.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-            raise ValueError('phase result must be a regular file')
-        data = handle.read(257)
-    for result in allowed:
-        if data == result.encode('ascii'):
-            return result
-    raise ValueError('invalid phase result')
+            raise InvalidResult('unsafe_file')
+        data = handle.read(MAX_RESULT_BYTES + 1)
+    marker = expected.encode('ascii')
+    if not marker or data != marker:
+        raise invalid_marker(data, marker)
+    return expected
 
 
 class _Parser(argparse.ArgumentParser):
@@ -56,11 +90,15 @@ def main() -> int:
     parser.add_argument('--frontend-phase', required=True, choices=('prepare', 'lint', 'test', 'design'))
     parser.add_argument('--database-adapter', choices=('loopback', 'github-service'))
     args = parser.parse_args()
-    status = 2
+    phase_status = None
     value = ''
     problem = None
+    message = '阶段执行失败'
+    line = None
+    reason = 'create_temp'
     try:
         with tempfile.TemporaryDirectory(prefix='board-frontend.', dir=args.temp.resolve()) as directory:
+            reason = 'run_phase'
             result = Path(directory) / 'result'
             command = ['bash', str(args.policy.resolve() / 'scripts/board-validation.sh'), args.role,
                        str(args.source.resolve()), str(args.policy.resolve()), str(args.temp.resolve()),
@@ -72,25 +110,36 @@ def main() -> int:
             environment.pop('GITHUB_OUTPUT', None)
             stream = subprocess.DEVNULL if diagnostics else None
             status = subprocess.run(command, env=environment, check=False, stdout=stream, stderr=stream).returncode
-            status = status if status >= 0 else 128 - status
-            value = read_result(result, args.role, args.frontend_phase, status)
+            phase_status = status if status >= 0 else 128 - status
+            reason = 'read_result'
+            value = read_result(result, args.role, args.frontend_phase, phase_status)
             if value and os.environ.get('GITHUB_OUTPUT'):
+                reason = 'write_output'
                 with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
                     output.write(value)
+            reason = 'cleanup_temp'
     except OSError:
         problem = 'io_error'
-        if not diagnostics:
-            print('board-validation-output: 无法读写阶段结果或执行命令', file=sys.stderr)
-    except ValueError as error:
+        message = f'读写或执行失败 ({reason})'
+    except InvalidResult as error:
         problem = 'invalid_result'
-        if not diagnostics:
-            print(f'board-validation-output: {error}', file=sys.stderr)
-    if problem:
-        status = status or 2
+        reason, line = error.reason, error.line
+        message = str(error)
+    status = phase_status or (2 if problem else 0)
     if diagnostics:
-        print(json.dumps({'role': args.role, 'phase': args.frontend_phase,
-                          'status': problem or ('failed' if status else 'passed'),
-                          'exit_code': status, 'result': value.strip() or None}, sort_keys=True))
+        summary = {'role': args.role, 'phase': args.frontend_phase,
+                   'status': problem or ('failed' if status else 'passed'),
+                   'exit_code': status, 'result': value.strip() or None}
+        if problem:
+            summary.update(reason=reason, phase_exit_code=phase_status)
+            if line is not None:
+                summary['line'] = line
+        print(json.dumps(summary, sort_keys=True))
+    elif status:
+        location = f' 第 {line} 行' if line else ''
+        outcome = f'阶段退出码 {phase_status}' if phase_status is not None else '阶段未启动'
+        print(f'board-validation-output: {args.role}/{args.frontend_phase}{location} '
+              f'{message}，{outcome}', file=sys.stderr)
     return status
 
 
