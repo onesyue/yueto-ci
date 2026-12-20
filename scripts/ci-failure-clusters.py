@@ -15,10 +15,13 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from collections import Counter, defaultdict
+from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import TextIO
 
 _CI_LIB = str(Path(__file__).resolve().parent / "lib")
 if _CI_LIB not in sys.path:
@@ -36,7 +39,13 @@ PYTEST_STEPS = (
     "Run service-owned pytest selection",
     "Validate yueops backend",
 )
-_ANSI = re.compile(r"\x1b\[[0-9;]*m")
+# Complete CSI controls and OSC strings (including terminal hyperlinks).
+# Leave incomplete escapes intact so the shared parser rejects truncated IDs.
+_ANSI = re.compile(
+    r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]"
+    r"|(?:\x1b\]|\x9d)[^\x07\x1b\x9c\x9d\r\n]*(?:\x07|\x1b\\|\x9c)"
+)
+_MAX_LINE = 256 * 1024
 _YUEOPS_SHA = re.compile(r"\byueops ([0-9a-f]{40})\b")
 _SECRET = re.compile(r"(token|password|secret|authorization|bearer)", re.IGNORECASE)
 
@@ -60,19 +69,47 @@ def _test_cause(reason: str) -> str:
     return "other"
 
 
-def parse_log(text: str) -> tuple[dict[str, str], set[str]]:
+def _log_lines(source: str | Iterable[str]) -> Iterable[str]:
+    """Skip oversized records in full, never parse a fragment as a new failure."""
+    readline: Callable[[int], str] | None = getattr(source, "readline", None)
+    if isinstance(source, str):
+        for match in re.finditer(r"[^\r\n]+", source):
+            if match.end() - match.start() <= _MAX_LINE:
+                yield match[0]
+    elif readline is not None:
+        while line := readline(_MAX_LINE + 2):
+            if len(line.rstrip("\r\n")) <= _MAX_LINE:
+                yield line
+            else:
+                while line and not line.endswith("\n"):
+                    line = readline(_MAX_LINE + 2)
+    else:
+        if isinstance(source, (bytes, dict)):
+            raise TypeError("日志格式错误")
+        for line in source:
+            if not isinstance(line, str):
+                raise TypeError("日志格式错误")
+            if len(line) <= _MAX_LINE + 2 and len(line.rstrip("\r\n")) <= _MAX_LINE:
+                yield line
+
+
+def parse_log(text: str | Iterable[str]) -> tuple[dict[str, str], set[str]]:
     """Pick a stable example per node, and retain all observed cause categories."""
     reasons: dict[str, str] = {}
     causes = set()
-    for node, reason in ci_check_failures.pytest_failures(text):
-        reason = "redacted" if _SECRET.search(reason) else reason[:160]
-        causes.add(_test_cause(reason))
-        if not reasons.get(node) or (reason and reason < reasons[node]):
-            reasons[node] = reason
-    for line in ci_check_failures.payloads(text):
-        cause = admission_log_cause(line)
-        if cause:
-            causes.add(cause)
+    for raw in _log_lines(text):
+        line = strip_ansi(raw)
+        if "ADMISSION_" in line:
+            for payload in ci_check_failures.payloads(line):
+                cause = admission_log_cause(payload)
+                if cause:
+                    causes.add(cause)
+        if "FAILED" in line or "ERROR" in line:
+            for node, reason in ci_check_failures.pytest_failures(line):
+                reason = "redacted" if _SECRET.search(reason) else reason[:160]
+                causes.add(_test_cause(reason))
+                if not reasons.get(node) or (reason and reason < reasons[node]):
+                    reasons[node] = reason
     return reasons, causes or {"unparsed"}
 
 
@@ -152,7 +189,11 @@ def strip_ansi(text: str) -> str:
     return _ANSI.sub("", text)
 
 
-def gh_exec(args: list[str]) -> str:
+def _read_metadata(stream: TextIO) -> str:
+    return strip_ansi(stream.read())
+
+
+def gh_exec(args: list[str], *, read=_read_metadata):
     allowed = {"run", "api"}
     if not args or args[0] not in allowed:
         raise ValueError("refusing gh command")
@@ -160,16 +201,24 @@ def gh_exec(args: list[str]) -> str:
         raise ValueError("refusing gh command")
     env = os.environ.copy()
     env["NO_COLOR"] = "1"
-    last = "gh failed"
     for attempt in range(4):
-        result = subprocess.run(["gh", *args], capture_output=True, text=True, env=env, check=False)
-        if result.returncode == 0:
-            return strip_ansi(result.stdout)
-        detail = strip_ansi(result.stderr).strip().splitlines()
-        last = detail[0] if detail else "gh failed"
+        # Drain stdout while gh runs. Keep stderr off the pipe and only read
+        # its first line for retries. Discard partial evidence on failed attempts.
+        with tempfile.TemporaryFile() as errors:
+            with subprocess.Popen(
+                ["gh", *args], stdout=subprocess.PIPE, stderr=errors, text=True, env=env
+            ) as process:
+                assert process.stdout is not None
+                result = read(process.stdout)
+            if process.returncode == 0:
+                return result
+            del result
+            errors.seek(0)
+            last = strip_ansi(errors.readline(4096).decode("utf-8", "replace"))
         if not any(token in last.lower() for token in ("stream", "eof", "timeout", "reset", "temporarily")):
             break
-        time.sleep(attempt + 1)
+        if attempt < 3:
+            time.sleep(attempt + 1)
     raise RuntimeError("无法读取运行数据")
 
 
@@ -223,12 +272,15 @@ def collect(gh, repo: str, workflow: str, limit: int, workers: int = CI_FAILURE_
                 "admission": admission,
             }
             try:
-                log_text = gh(["run", "view", "--repo", repo, "--job", str(job_id), "--log-failed"])
-                reasons, causes = parse_log(log_text)
+                args = ["run", "view", "--repo", repo, "--job", str(job_id), "--log-failed"]
+                if gh is gh_exec:
+                    reasons, causes = gh_exec(args, read=parse_log)
+                else:
+                    reasons, causes = parse_log(gh(args))
             except (OSError, RuntimeError, TypeError, UnicodeError, subprocess.SubprocessError):
                 reasons, causes = {}, {"log_error"}
                 record["log_error"] = True
-            record.update(nodeids=list(reasons), reasons=reasons, causes=sorted(causes))
+            record.update(nodeids=sorted(reasons), reasons=reasons, causes=sorted(causes))
             found.append(record)
         return found
 
