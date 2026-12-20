@@ -25,6 +25,13 @@ def git(repo: Path, *args: str, offline=False) -> bytes:
                           capture_output=True).stdout
 
 
+def migration_error(message: str, name: str, status: str = "") -> ValueError:
+    # Keep ordinary relative SQL paths useful in the human-readable log.
+    if re.fullmatch(r"[\w./-]+\.sql", name) and status in ("", "D", "T"):
+        return ValueError(f"{message}: {status + ' ' if status else ''}{name}")
+    return ValueError(message)
+
+
 def changed(repo: Path, base: str, *, offline=False) -> dict[str, str]:
     def read(*args):
         return git(repo, *args, offline=offline)
@@ -39,39 +46,62 @@ def changed(repo: Path, base: str, *, offline=False) -> dict[str, str]:
     read("merge-base", "--is-ancestor", base, head)
     # No rename detection: a renamed SQL file includes a deletion and must fail.
     raw = read("diff", "--name-status", "-z", "--no-renames", base, head, "--", SQL_PATH)
+    if not raw:
+        # Only a successful diff of a verified range can establish an empty plan.
+        return {}
     fields = raw.decode("utf-8").split("\0")
-    if fields.pop() != "" or len(fields) % 2:
+    if fields.pop() != "" or len(fields) % 2 or not all(fields):
         raise ValueError("malformed migration diff")
     result = {}
     for status, name in zip(fields[::2], fields[1::2]):
         if status not in ("A", "M"):
-            raise ValueError(f"migration deletion/type change requires review: {status} {name}")
+            raise migration_error("migration deletion/type change requires review", name, status)
         if (not name.startswith(SQL_PREFIX) or not name.endswith(".sql") or "\\" in name
                 or any(part in ("", ".", "..") for part in name.split("/")) or name in result):
             raise ValueError("unexpected migration path")
         path = repo / name
         if path.resolve() != repo.resolve() / name or not path.is_file():
-            raise ValueError(f"migration is missing or not a regular file: {name}")
+            raise migration_error("migration is missing or not a regular file", name)
         if read("show", f"{head}:{name}") != path.read_bytes():
-            raise ValueError(f"migration bytes differ from the checked-out commit: {name}")
+            raise migration_error("migration bytes differ from the checked-out commit", name)
         result[name] = "added" if status == "A" else "modified"
     return dict(sorted(result.items()))
 
 
+def refuse(message: str, *, as_json: bool) -> None:
+    # stdout is reserved for verified plans, even in JSON mode.
+    if as_json:
+        reason = message.partition(": ")[0]
+        print(json.dumps({"ok": False, "checked": 0, "errors": [reason]}), file=sys.stderr)
+    else:
+        print(f"::error::cannot establish SQL migration coverage: {message}", file=sys.stderr)
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, exit_on_error="--json" not in sys.argv[1:])
     parser.add_argument("--base", required=True)
     parser.add_argument("--repo", type=Path, default=Path.cwd())
     parser.add_argument("--json", action="store_true",
-                        help="show a verified offline JSON lint plan instead of NUL-delimited paths")
-    args = parser.parse_args()
+                        help="show a verified offline JSON lint plan, or a JSON error on stderr")
+    try:
+        args = parser.parse_args()
+    except argparse.ArgumentError:
+        refuse("invalid command arguments", as_json=True)
+        return 2
     try:
         paths = changed(args.repo, args.base, offline=args.json)
-    except (ValueError, OSError, subprocess.SubprocessError) as exc:
-        print(f"::error::cannot establish SQL migration coverage: {exc}", file=sys.stderr)
+    except (OSError, subprocess.SubprocessError, RuntimeError):
+        refuse("cannot verify migration range or checkout", as_json=args.json)
+        return 1
+    except UnicodeError:
+        refuse("invalid migration diff encoding", as_json=args.json)
+        return 1
+    except ValueError as exc:
+        refuse(str(exc), as_json=args.json)
         return 1
     if args.json:
-        print(json.dumps({"dry_run": True, "base": args.base, "count": len(paths),
+        print(json.dumps({"ok": True, "checked": len(paths), "errors": [],
+                          "dry_run": True, "base": args.base, "count": len(paths),
                           "migrations": [{"path": path, "reason": reason} for path, reason in paths.items()]},
                          sort_keys=True))
         return 0

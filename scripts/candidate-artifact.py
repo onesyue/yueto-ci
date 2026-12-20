@@ -9,6 +9,7 @@ evidence must read that attempt, and must not invent a name for a missing one.
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import subprocess
 import sys
@@ -30,7 +31,9 @@ def load_artifacts(path: Path | None, run_id: str) -> list:
     if path is not None:
         raw = decode_json(path.read_bytes())
         if isinstance(raw, dict):
-            raw = raw.get("artifacts")
+            if "artifacts" not in raw:
+                raise Rejected("missing artifacts field")
+            raw = raw["artifacts"]
         if not isinstance(raw, list):
             raise Rejected("artifact list is not a list")
         return raw
@@ -140,38 +143,57 @@ def emit(selected: dict[str, str]) -> None:
         print(f"{key}={value}")
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
+def resolve(args: argparse.Namespace) -> tuple[dict[str, str], int]:
+    if RUN_ID.fullmatch(args.run_attempt) is None:
+        raise ValueError("invalid run attempt")
+    run_attempt = int(args.run_attempt)
+    # Only live lookups can change between retries.
+    retries = 2 if args.artifacts is None else 0
+    while True:
+        try:
+            artifacts = load_artifacts(args.artifacts, args.run_id)
+            selected = select(artifacts, family=args.family, run_id=args.run_id,
+                              run_attempt=run_attempt, service=args.service)
+            return selected, len(artifacts)
+        except ValueError as error:
+            if not retries or str(error) not in RETRYABLE:
+                raise
+            retries -= 1
+            time.sleep(ARTIFACT_RETRY_DELAY_SECONDS)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__, exit_on_error="--json" not in sys.argv[1:])
     parser.add_argument("operation", choices=("select",))
     parser.add_argument("--family", required=True, choices=("admission", "candidate"))
     parser.add_argument("--run-id", required=True)
     parser.add_argument("--run-attempt", required=True)
     parser.add_argument("--service", default=None)
     parser.add_argument("--artifacts", type=Path)
-    args = parser.parse_args()
-    if RUN_ID.fullmatch(args.run_attempt) is None:
-        raise ValueError("invalid run attempt")
-    run_attempt = int(args.run_attempt)
-    if args.artifacts is not None:
-        emit(select(load_artifacts(args.artifacts, args.run_id), family=args.family,
-                    run_id=args.run_id, run_attempt=run_attempt, service=args.service))
-        return
-    last: Exception | None = None
-    for attempt in range(1, 4):
-        try:
-            emit(select(load_artifacts(None, args.run_id), family=args.family,
-                        run_id=args.run_id, run_attempt=run_attempt, service=args.service))
-            return
-        except ValueError as error:
-            last = error
-            if str(error) not in RETRYABLE or attempt == 3:
-                break
-            time.sleep(ARTIFACT_RETRY_DELAY_SECONDS)
-    raise ValueError(str(last) if last else "no handoff artifact for this run")
+    parser.add_argument("--json", action="store_true", help="report verification without the artifact name")
+    try:
+        args = parser.parse_args()
+    except argparse.ArgumentError:
+        print(json.dumps({"ok": False, "checked": 0, "errors": ["invalid command arguments"]}))
+        return 2
+    try:
+        selected, checked = resolve(args)
+        if args.json:
+            print(json.dumps({"ok": True, "checked": checked, "errors": [],
+                              "built_attempt": selected["built_attempt"]}))
+        else:
+            emit(selected)
+        return 0
+    except (OSError, UnicodeError, subprocess.SubprocessError):
+        message = "artifact list is unreadable"
+    except ValueError as error:
+        message = str(error)
+    if args.json:
+        print(json.dumps({"ok": False, "checked": 0, "errors": [message]}))
+    else:
+        print(f"handoff artifact refused: {message}", file=sys.stderr)
+    return 1
 
 
 if __name__ == "__main__":
-    try:
-        main()
-    except (ValueError, OSError) as error:
-        raise SystemExit(f"handoff artifact refused: {error}") from error
+    raise SystemExit(main())

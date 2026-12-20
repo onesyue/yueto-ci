@@ -48,7 +48,12 @@ class ChangedMigrationsTest(unittest.TestCase):
     def test_json_sorted_verified_changes_and_empty_range(self):
         self.write(SQL, "SELECT 1;")
         base = self.commit()
-        self.assertEqual(json.loads(self.select(base, "--json").stdout)["migrations"], [])
+        empty = self.select(base, "--json")
+        self.assertEqual((empty.returncode, empty.stderr), (0, b""))
+        self.assertEqual(json.loads(empty.stdout), {
+            "ok": True, "checked": 0, "errors": [], "dry_run": True,
+            "base": base, "count": 0, "migrations": [],
+        })
         earlier = SQL.replace("223", "100")
         self.write(earlier, "SELECT 2;")
         self.write(SQL, "SELECT 3;")
@@ -57,11 +62,43 @@ class ChangedMigrationsTest(unittest.TestCase):
         self.assertEqual((result.returncode, result.stderr), (0, b""))
         plan = json.loads(result.stdout)
         self.assertTrue(plan["dry_run"])
+        self.assertEqual((plan["ok"], plan["checked"], plan["errors"]), (True, 2, []))
         self.assertEqual((plan["base"], plan["count"]), (base, 2))
         self.assertEqual(plan["migrations"], [{"path": earlier, "reason": "added"},
                                              {"path": SQL, "reason": "modified"}])
         invalid = self.select("HEAD", "--json")
         self.assertEqual((invalid.returncode, invalid.stdout), (1, b""))
+        error = json.loads(invalid.stderr)
+        self.assertEqual((error["ok"], error["checked"]), (False, 0))
+        self.assertIn("migration_base", error["errors"][0])
+        self.assertNotIn("migrations", error)
+
+    def test_failed_git_and_missing_arguments_never_emit_a_plan(self):
+        for args, code in ((["--base", "f" * 40], 1), (["--private-fixture"], 2)):
+            with self.subTest(code=code):
+                result = subprocess.run(
+                    [sys.executable, str(SELECTOR), "--json", "--repo", str(self.repo), *args],
+                    capture_output=True, timeout=10, check=False,
+                )
+                self.assertEqual((result.returncode, result.stdout), (code, b""))
+                self.assertNotIn(str(self.repo).encode(), result.stderr)
+                self.assertNotIn(b"private-fixture", result.stderr)
+                error = json.loads(result.stderr)
+                self.assertFalse(error["ok"])
+                self.assertEqual(error["checked"], 0)
+                self.assertTrue(error["errors"])
+
+    def test_truncated_or_empty_diff_fields_are_not_an_empty_range(self):
+        changed = runpy.run_path(str(SELECTOR))["changed"]
+        for raw in (b"\0", b"A\0", b"A\0\0", b"\0path\0", b"M\0path"):
+            with self.subTest(raw=raw):
+                def fake_git(repo, command, *args, raw=raw, **kwargs):
+                    if command == "diff":
+                        return raw
+                    return b"commit" if command == "cat-file" else self.base.encode()
+
+                with patch.dict(changed.__globals__, git=fake_git), self.assertRaisesRegex(ValueError, "diff"):
+                    changed(self.repo, self.base)
 
     def test_unexpected_diff_paths_rejected_before_reading_files(self):
         changed = runpy.run_path(str(SELECTOR))["changed"]
@@ -111,10 +148,16 @@ class ChangedMigrationsTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(result.stdout, b"")
         self.assertIn(b"deletion", result.stderr)
+        self.assertIn(f": D {SQL}".encode(), result.stderr)
+        rejected = self.select(baseline, "--json")
+        self.assertEqual((rejected.returncode, rejected.stdout), (1, b""))
+        self.assertNotIn(SQL.encode(), rejected.stderr)
+        self.assertIn("deletion", json.loads(rejected.stderr)["errors"][0])
 
     def test_zero_changes_is_only_green_with_verified_base(self):
         result = self.select()
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, b"")
         self.assertIn(b"0 changed", result.stderr)
 
     def test_workflow_invokes_selector_before_reading_output(self):

@@ -22,6 +22,20 @@ EXECUTOR = re.compile(
     r"|ops-service-owned\.sh|ui_static_units\.py[\"']?\s+validate|yueops-ci-toolchain-selfcheck)\b"
 )
 TIMEOUT = re.compile(r"\$\{\{\s*fromJSON\(env\.([A-Z][A-Z0-9_]*_STEP_TIMEOUT_MINUTES)\)\s*\}\}")
+SENSITIVE_LABEL = re.compile(
+    r"bearer\b|basic\s|password|secret|token|(?:private|api)[ _-]?key|gh[pousr]_|github_pat_|[a-z0-9]{32,}",
+    re.IGNORECASE,
+)
+
+
+class WorkflowLoader(yaml.BaseLoader):
+    """Keep scalar spelling and reject keys that would silently replace a check."""
+
+    def construct_mapping(self, node, deep=False):
+        mapping = super().construct_mapping(node, deep=deep)
+        if len(mapping) != len(node.value):
+            raise yaml.YAMLError("duplicate workflow key")
+        return mapping
 
 
 def runs_tests_or_builds(step):
@@ -68,19 +82,35 @@ def step_timeout_error(workflow, job, step):
     return None
 
 
+def valid_step(step):
+    if not isinstance(step, dict) or ("run" in step) == ("uses" in step):
+        return False
+    command = step.get("run", step.get("uses"))
+    return (isinstance(command, str) and bool(command.strip())
+            and all(isinstance(step.get(key, ""), str) for key in ("name", "id")))
+
+
 def check_workflow(workflow, *, json_output=False):
     errors = []
     checked = 0
     if not isinstance(workflow, dict) or not isinstance(workflow.get("jobs"), dict):
         return 0, ["workflow jobs must be a mapping"]
-    for job_name, job in workflow["jobs"].items():
-        if not isinstance(job, dict) or not isinstance(job.get("steps", []), list):
+    for number, (job_name, job) in enumerate(workflow["jobs"].items(), 1):
+        if not isinstance(job_name, str) or not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_-]*", job_name):
+            errors.append(f"job {number}: invalid job id")
+            continue
+        if SENSITIVE_LABEL.search(job_name):
+            job_name = f"job {number}"
+        if isinstance(job, dict) and "uses" in job:
+            # A reusable workflow call has no local steps.
+            if "steps" in job or not isinstance(job["uses"], str) or not job["uses"].strip():
+                errors.append(f"{job_name}: invalid reusable workflow")
+            continue
+        if not isinstance(job, dict) or not isinstance(job.get("steps"), list) or not job["steps"]:
             errors.append(f"{job_name}: expected a job with a list of steps")
             continue
-        for index, step in enumerate(job.get("steps", []), 1):
-            if not isinstance(step, dict) or any(
-                not isinstance(step.get(key, ""), str) for key in ("run", "uses")
-            ):
+        for index, step in enumerate(job["steps"], 1):
+            if not valid_step(step):
                 errors.append(f"{job_name} / step {index}: invalid step")
                 continue
             if not runs_tests_or_builds(step):
@@ -88,12 +118,10 @@ def check_workflow(workflow, *, json_output=False):
             checked += 1
             error = step_timeout_error(workflow, job, step)
             if error:
-                fallback = (
-                    f"step {index}"
-                    if json_output
-                    else step.get("run") or step.get("uses")
-                )
-                label = step.get("name") or step.get("id") or fallback
+                # Commands and expressions can contain credentials.
+                label = step.get("name") or step.get("id") or f"step {index}"
+                if not re.fullmatch(r"[\w .(),&/-]{1,100}", label) or SENSITIVE_LABEL.search(label):
+                    label = f"step {index}"
                 errors.append(f"{job_name} / {label}: {error}")
     if not checked and not errors:
         errors.append("no test or build steps found")
@@ -105,20 +133,24 @@ def timeout_errors(workflow):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, exit_on_error="--json" not in sys.argv[1:])
     parser.add_argument("workflow", nargs="?", type=Path, default=BUILD_WORKFLOW)
     parser.add_argument(
         "--json", action="store_true", help="print a JSON summary on stdout"
     )
-    args = parser.parse_args()
+    try:
+        args = parser.parse_args()
+    except argparse.ArgumentError:
+        print(json.dumps({"ok": False, "checked": 0, "errors": ["invalid command arguments"]}))
+        return 2
     try:
         with args.workflow.open(encoding="utf-8") as source:
             # Preserve scalar spelling so YAML cannot turn 01 or +1 into a valid minute.
-            workflow = yaml.load(source, Loader=yaml.BaseLoader)
+            workflow = yaml.load(source, Loader=WorkflowLoader)
         checked, errors = check_workflow(workflow, json_output=args.json)
     except (OSError, UnicodeError):
         checked, errors = 0, ["cannot read workflow"]
-    except (yaml.YAMLError, RecursionError):
+    except (yaml.YAMLError, RecursionError, ValueError, OverflowError):
         checked, errors = 0, ["invalid workflow YAML"]
     if args.json:
         print(json.dumps({"ok": not errors, "checked": checked, "errors": errors}))

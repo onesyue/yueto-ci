@@ -120,6 +120,75 @@ def test_timeout_invalid_workflow_reports_json_without_traceback(tmp_path, raw):
     assert summary(path, ok=False)["checked"] == 0
 
 
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b"\xff",
+        b'jobs: {ci: {steps: [{run: "\\UFFFFFFFF"}]}}',
+        b"jobs: {ci: {steps: [{run: pytest, run: echo}]}}",
+        b"jobs: {ci: {}, ci: {steps: [{run: pytest}]}}",
+    ],
+)
+def test_malformed_yaml_cannot_overwrite_a_check(tmp_path, raw):
+    path = tmp_path / "build.yml"
+    path.write_bytes(raw)
+    data = summary(path, ok=False)
+    assert data["checked"] == 0
+    assert data["errors"] in (["cannot read workflow"], ["invalid workflow YAML"])
+    default = run_checker(path)
+    assert (default.returncode, default.stdout) == (1, "")
+    assert default.stderr.splitlines() == data["errors"]
+
+
+@pytest.mark.parametrize(
+    "job",
+    [
+        {},
+        {"steps": []},
+        {"uses": "./.github/workflows/shared.yml", "steps": [{"run": "echo done"}]},
+        {"steps": [{"name": "private-fixture"}]},
+        {"steps": [{"run": " "}]},
+        {"steps": [{"uses": "action", "run": "echo private-fixture"}]},
+        {"steps": [{"name": ["private-fixture"], "run": "pytest"}]},
+    ],
+)
+def test_invalid_job_beside_a_bounded_step_fails(tmp_path, job):
+    path = tmp_path / "build.yml"
+    document = workflow(10)
+    document["jobs"]["broken"] = job
+    path.write_text(json.dumps(document))
+    data = summary(path, ok=False)
+    assert data["checked"] == 1
+    assert "broken" in data["errors"][0]
+    assert "private-fixture" not in str(data)
+
+
+def test_reusable_workflow_and_unnamed_step_diagnostics(tmp_path):
+    path = tmp_path / "build.yml"
+    document = workflow(10)
+    document["jobs"]["shared"] = {"uses": "./.github/workflows/shared.yml"}
+    path.write_text(json.dumps(document))
+    assert summary(path, ok=True)["checked"] == 1
+    document["jobs"]["ci"]["steps"].append({"run": "pytest private-fixture"})
+    path.write_text(json.dumps(document))
+    data = summary(path, ok=False)
+    assert "ci / step 2" in data["errors"][0]
+    assert "private-fixture" not in str(data) + run_checker(path).stderr
+    usage = run_checker(path, "--json", "--bad=private-fixture")
+    assert usage.returncode == 2 and usage.stderr == ""
+    assert "private-fixture" not in usage.stdout
+    assert not json.loads(usage.stdout)["ok"]
+
+
+def test_sensitive_labels_use_job_and_step_numbers(tmp_path):
+    path = tmp_path / "build.yml"
+    steps = [{"name": "Bearer private-fixture", "run": "pytest"}]
+    path.write_text(json.dumps({"jobs": {"secret-private-fixture": {"steps": steps}}}))
+    data = summary(path, ok=False)
+    assert data["errors"][0].startswith("job 1 / step 1:")
+    assert run_checker(path).stderr.splitlines() == data["errors"]
+
+
 def test_timeout_missing_and_literal_references_report_all_build_steps(tmp_path):
     path = tmp_path / "build.yml"
     steps = [

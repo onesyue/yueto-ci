@@ -61,6 +61,9 @@ def read_receipt(path: Path, expected: dict) -> str:
     # True and 1.0 compare equal to the integer schema version in Python.
     if type(record.get("schema")) is not int or record["schema"] != expected["schema"]:
         raise Rejected("invalid candidate receipt schema")
+    for key in expected:
+        if key not in record:
+            raise Rejected(f"missing candidate receipt field: {key}")
     value = digest(record.pop("digest", None))
     if admitted_record(record, expected) != expected:
         raise ValueError("candidate receipt identity differs from admitted plan")
@@ -70,11 +73,7 @@ def read_receipt(path: Path, expected: dict) -> str:
     return value
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("operation", choices=("write", "read"))
-    parser.add_argument("path", type=Path)
-    args = parser.parse_args()
+def process(args: argparse.Namespace) -> None:
     expected = identity()
     if args.operation == "write":
         expected["digest"] = digest(os.environ.get("CANDIDATE_DIGEST"))
@@ -83,11 +82,40 @@ def main() -> None:
             json.dump(expected, stream, sort_keys=True)
             stream.write("\n")
     else:
-        print(f"digest={read_receipt(args.path, expected)}")
+        value = read_receipt(args.path, expected)
+        if not args.json:
+            print(f"digest={value}")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__, exit_on_error="--json" not in sys.argv[1:])
+    parser.add_argument("operation", choices=("write", "read"))
+    parser.add_argument("path", type=Path)
+    parser.add_argument("--json", action="store_true",
+                        help="perform the operation and report its result without the digest")
+    try:
+        args = parser.parse_args()
+    except argparse.ArgumentError:
+        print(json.dumps({"ok": False, "checked": 0, "errors": ["invalid command arguments"]}))
+        return 2
+    try:
+        process(args)
+    except FileExistsError:
+        message = "candidate receipt already exists"
+    except (OSError, UnicodeError):
+        message = "cannot access candidate receipt"
+    except ValueError as error:
+        message = str(error)
+    else:
+        if args.json:
+            print(json.dumps({"ok": True, "checked": 1, "errors": [], "operation": args.operation}))
+        return 0
+    if args.json:
+        print(json.dumps({"ok": False, "checked": 0, "errors": [message]}))
+    else:
+        print(f"candidate receipt refused: {message}", file=sys.stderr)
+    return 1
 
 
 if __name__ == "__main__":
-    try:
-        main()
-    except (ValueError, OSError) as error:
-        raise SystemExit(f"candidate receipt refused: {error}") from error
+    raise SystemExit(main())
