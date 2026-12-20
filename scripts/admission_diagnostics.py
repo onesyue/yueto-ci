@@ -5,6 +5,7 @@ import re
 import sys
 from pathlib import Path
 
+_ADMISSION = re.compile(r"^(?:::error::|##\[error\])?ADMISSION_(REJECTED|ERROR):\s*(.*)$")
 _SENSITIVE = re.compile(
     r"""@|://|(?:token|secret|password|authorization|bearer|api[_-]?key)["']?\s*[:= ]|"""
     r"\b(?:gh[pousr]_|github_pat_|glpat-|xox[bpars]-|sk-)[\w-]{8,}|"
@@ -31,6 +32,9 @@ _CAUSES = {
 
 def admission_cause(reason):
     """Classify the precheck's own messages, including its signature wrapper."""
+    if not isinstance(reason, str) or not reason.strip():
+        return "unparsed"
+    reason = reason.strip()
     for key in ("skip_baseline", "default_branch", "signature"):
         if reason == _CAUSES[key]:
             return key
@@ -41,6 +45,14 @@ def admission_cause(reason):
     if "signature" in reason or "not a signed commit" in reason:
         return "signature"
     return "admission"
+
+
+def admission_log_cause(line: str) -> str | None:
+    """Recognize a complete marker, including GitHub's two annotation formats."""
+    match = _ADMISSION.fullmatch(line)
+    if not match:
+        return None
+    return "input" if match[1] == "ERROR" else admission_cause(match[2])
 
 
 def render_summary(fmt, status, counts, stats=None):
