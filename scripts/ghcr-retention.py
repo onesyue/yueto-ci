@@ -96,7 +96,8 @@ def parse_keep_digests(text: str) -> frozenset:
 
 def version_tags(version):
     """None when the metadata is missing (fail closed: such a version is kept)."""
-    container = ((version.get("metadata") or {}).get("container"))
+    metadata = version.get("metadata")
+    container = metadata.get("container") if isinstance(metadata, dict) else None
     if not isinstance(container, dict) or not isinstance(container.get("tags"), list):
         return None
     return container["tags"]
@@ -110,6 +111,8 @@ def version_keep_reason(version, now, keep_digests, protected_digests) -> str:
     if tags:
         return "tagged"
     digest = str(version.get("name", "")).lower()
+    if not DIGEST_RE.fullmatch(digest):
+        return "invalid-digest"
     if digest in keep_digests:
         return "KEEP_DIGESTS"
     if digest in protected_digests:
@@ -164,9 +167,19 @@ def protected_children(registry, package, roots):
         if not isinstance(manifest, dict):
             print(f"warning: {package} manifest {digest} not found (no children to protect)")
             continue
-        for child in manifest.get("manifests") or []:
+        media_type = str(manifest.get("mediaType", ""))
+        if ("index" in media_type or "manifest.list" in media_type) and "manifests" not in manifest:
+            raise ProtectionError("index missing manifest list")
+        children = manifest.get("manifests", [])
+        if not isinstance(children, list):
+            raise ProtectionError("invalid manifest list")
+        for child in children:
+            if not isinstance(child, dict):
+                raise ProtectionError("invalid manifest descriptor")
             child_digest = str(child.get("digest", "")).lower()
-            if not DIGEST_RE.match(child_digest) or child_digest in seen:
+            if not DIGEST_RE.fullmatch(child_digest):
+                raise ProtectionError("invalid child digest")
+            if child_digest in seen:
                 continue
             seen.add(child_digest)
             protected.add(child_digest)
@@ -174,6 +187,40 @@ def protected_children(registry, package, roots):
             if depth + 1 < INDEX_DEPTH and ("index" in media_type or "manifest.list" in media_type):
                 queue.append((child_digest, depth + 1))
     return protected
+
+
+class SnapshotRegistry:
+    def __init__(self, manifests):
+        if not isinstance(manifests, dict):
+            raise ConfigError("manifests must map digests to manifest objects")
+        self.manifests = manifests
+
+    def manifest(self, package, digest):
+        manifest = self.manifests.get(digest)
+        if not isinstance(manifest, dict) or not manifest:
+            raise ProtectionError(f"{package} snapshot lacks a required manifest")
+        return manifest
+
+
+def offline_plan(packages, keep_digests, budget):
+    data, now = _shared.read_snapshot({"packages"})
+    snapshots = data.get("packages", {})
+    if not isinstance(snapshots, dict) or snapshots.keys() - set(PACKAGES):
+        raise ConfigError("packages must map allowlisted package names to snapshots")
+    plans = {}
+    for package in sorted(set(packages)):
+        snapshot = snapshots.get(package, {})
+        if not isinstance(snapshot, dict) or snapshot.keys() - {"versions", "manifests"}:
+            raise ConfigError("expected versions and manifests for each package")
+        versions = _shared.snapshot_items(snapshot.get("versions", []), now)
+        registry = SnapshotRegistry(snapshot.get("manifests", {}))
+        protected = set()
+        if any(not version_keep_reason(v, now, keep_digests, protected) for v in versions):
+            tagged = {str(v.get("name", "")).lower() for v in versions if version_tags(v)}
+            protected = protected_children(registry, package, tagged | keep_digests)
+        plans[package] = _shared.retention_plan(
+            versions, lambda v, protected=protected: version_keep_reason(v, now, keep_digests, protected), budget)
+    return {"dry_run": True, "now": data.get("now"), "packages": plans}
 
 
 def owner_base(client, owner) -> str:
@@ -302,6 +349,10 @@ def main(argv=None, env=None, transport=urllib_transport, sleep=time.sleep, now=
     env = os.environ if env is None else env
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--repo", default=env.get("GITHUB_REPOSITORY", ""))
+    parser.add_argument("--json", action="store_true",
+                        help="offline dry run from stdin: JSON object with ISO now (timezone required) "
+                             "and packages mapping names to versions arrays and manifests keyed by digest; "
+                             "budget in ascending id order")
     parser.add_argument("--package", action="append", dest="packages",
                         help=f"repeatable; default both of {', '.join(PACKAGES)}")
     parser.add_argument("--dry-run", action="store_true",
@@ -311,13 +362,13 @@ def main(argv=None, env=None, transport=urllib_transport, sleep=time.sleep, now=
     args = parser.parse_args(argv)
     try:
         token = env.get("GITHUB_TOKEN", "")
-        if not token:
+        if not args.json and not token:
             raise ConfigError("GITHUB_TOKEN is required")
-        if not REPO_RE.match(args.repo):
+        if (not args.json or args.repo) and not REPO_RE.fullmatch(args.repo):
             raise ConfigError("--repo / GITHUB_REPOSITORY must be owner/name")
         owner = args.repo.split("/")[0]
         api_url = env.get("GITHUB_API_URL", _shared.DEFAULT_API_URL)
-        if not api_url.startswith("https://"):
+        if not args.json and not api_url.startswith("https://"):
             raise ConfigError("GITHUB_API_URL must be https")
         packages = args.packages or list(PACKAGES)
         for package in packages:
@@ -326,6 +377,12 @@ def main(argv=None, env=None, transport=urllib_transport, sleep=time.sleep, now=
         if args.readback_every < 1 or args.max_deletes < 1:
             raise ConfigError("--readback-every and --max-deletes must be positive")
         keep_digests = parse_keep_digests(env.get("KEEP_DIGESTS", ""))
+        if args.json:
+            print(json.dumps(offline_plan(packages, keep_digests, args.max_deletes), sort_keys=True))
+            return 0
+    except ProtectionError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
     except ConfigError as exc:
         print(f"config error: {exc}", file=sys.stderr)
         return 2

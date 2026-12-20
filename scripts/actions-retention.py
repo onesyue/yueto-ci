@@ -190,18 +190,29 @@ def _rate_limit_wait(headers, attempt, now) -> float:
 
 
 def parse_ts(value):
-    if not isinstance(value, str) or not value:
+    # fromisoformat also accepts bare dates, arbitrary separators and +01:75.
+    if not isinstance(value, str) or not re.fullmatch(
+        r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:[0-5]\d)", value
+    ):
         return None
     try:
-        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
     except ValueError:
         return None
-    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
 
 
 def newest(*values):
-    stamps = [stamp for stamp in map(parse_ts, values) if stamp is not None]
-    return max(stamps) if stamps else None
+    # An optional timestamp may be absent. Never let a corrupt newer timestamp
+    # silently fall back to an old creation date.
+    stamps = []
+    for value in values:
+        if value is None:
+            continue
+        stamp = parse_ts(value)
+        if stamp is None:
+            return None
+        stamps.append(stamp)
+    return max(stamps, default=None)
 
 
 @dataclass(frozen=True)
@@ -250,6 +261,8 @@ def run_keep_reason(run, now, keep: Keep) -> str:
 
 def artifact_keep_reason(artifact, now, keep: Keep, protected_run_ids) -> str:
     run = artifact.get("workflow_run") or {}
+    if not isinstance(run, dict):
+        return "invalid-run"
     run_id = run.get("id")
     kept = keep.run_kept(run_id, run.get("head_sha"))
     if kept:
@@ -265,12 +278,79 @@ def artifact_keep_reason(artifact, now, keep: Keep, protected_run_ids) -> str:
 
 
 def cache_keep_reason(cache, now) -> str:
+    ref = cache.get("ref")
+    if (not isinstance(ref, str)
+            or not re.fullmatch(r"refs/(?:(?:heads|tags)/.+|pull/[1-9][0-9]*/(?:head|merge))", ref)
+            or re.search(r"[\x00-\x20\x7f~^:?*\\\[]|\.\.|@\{", ref)
+            or any(not part or part.startswith(".") or part.endswith((".", ".lock")) for part in ref.split("/"))):
+        return "invalid-ref"
     stamp = parse_ts(cache.get("last_accessed_at"))
     if stamp is None:
         return "no-timestamp"
     if stamp >= now - timedelta(days=CACHE_RETENTION_DAYS):
         return "master-fresh" if cache.get("ref") == PROTECTED_CACHE_REF else "fresh"
     return ""
+
+
+def read_snapshot(keys):
+    """Both retention CLIs use a fixed snapshot clock, never wall time."""
+    raw = "" if sys.stdin.isatty() else sys.stdin.read()
+    try:
+        data = json.loads(raw) if raw.strip() else {}
+    except ValueError as exc:
+        raise ConfigError("invalid JSON snapshot") from exc
+    if not isinstance(data, dict) or data.keys() - keys - {"now"}:
+        raise ConfigError("unexpected snapshot fields")
+    now = parse_ts(data.get("now"))
+    if "now" in data and (now is None or now.year == 1):
+        raise ConfigError("snapshot now must be an ISO timestamp with a timezone")
+    return data, now
+
+
+def snapshot_items(items, now):
+    if not isinstance(items, list) or any(
+        not isinstance(item, dict) or type(item.get("id")) is not int or item["id"] <= 0
+        for item in items
+    ):
+        raise ConfigError("expected an array of objects with positive integer ids")
+    if items and now is None:
+        raise ConfigError("nonempty snapshot requires now")
+    if len({item["id"] for item in items}) != len(items):
+        raise ConfigError("duplicate snapshot id")
+    return sorted(items, key=lambda item: item["id"])
+
+
+def retention_plan(items, keep_reason, budget):
+    """Apply the per-category budget in stable id order for offline previews."""
+    decisions = []
+    kept = planned = deferred = 0
+    for item in items:
+        reason = keep_reason(item)
+        if reason:
+            action = "keep"
+            kept += 1
+        elif planned < budget:
+            action, reason = "would-delete", "expired"
+            planned += 1
+        else:
+            action, reason = "defer", "delete-budget"
+            deferred += 1
+        decisions.append({"id": item["id"], "action": action, "reason": reason})
+    return {"kept": kept, "would_delete": planned, "deferred": deferred, "decisions": decisions}
+
+
+def offline_plan(keep, budget):
+    data, now = read_snapshot({"runs", "artifacts", "caches"})
+    runs = snapshot_items(data.get("runs", []), now)
+    artifacts = snapshot_items(data.get("artifacts", []), now)
+    caches = snapshot_items(data.get("caches", []), now)
+    run_plan = retention_plan(runs, lambda item: run_keep_reason(item, now, keep), budget)
+    protected = {str(d["id"]) for d in run_plan["decisions"] if d["action"] == "keep"}
+    return {
+        "dry_run": True, "now": data.get("now"), "runs": run_plan,
+        "artifacts": retention_plan(artifacts, lambda item: artifact_keep_reason(item, now, keep, protected), budget),
+        "caches": retention_plan(caches, lambda item: cache_keep_reason(item, now), budget),
+    }
 
 
 @dataclass
@@ -382,6 +462,9 @@ def main(argv=None, env=None, transport=urllib_transport, sleep=time.sleep, now=
     env = os.environ if env is None else env
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--repo", default=env.get("GITHUB_REPOSITORY", ""))
+    parser.add_argument("--json", action="store_true",
+                        help="offline dry run from stdin: JSON object with ISO now (timezone required) "
+                             "and runs, artifacts, caches arrays of GitHub records; budget in ascending id order")
     parser.add_argument("--dry-run", action="store_true",
                         default=env.get("RETENTION_DRY_RUN", "").lower() in ("1", "true", "yes"))
     parser.add_argument("--max-deletes", type=int, default=DELETE_CAP,
@@ -390,16 +473,19 @@ def main(argv=None, env=None, transport=urllib_transport, sleep=time.sleep, now=
     args = parser.parse_args(argv)
     try:
         token = env.get("GITHUB_TOKEN", "")
-        if not token:
+        if not args.json and not token:
             raise ConfigError("GITHUB_TOKEN is required")
-        if not REPO_RE.match(args.repo):
+        if (not args.json or args.repo) and not REPO_RE.fullmatch(args.repo):
             raise ConfigError("--repo / GITHUB_REPOSITORY must be owner/name")
         api_url = env.get("GITHUB_API_URL", DEFAULT_API_URL)
-        if not api_url.startswith("https://"):
+        if not args.json and not api_url.startswith("https://"):
             raise ConfigError("GITHUB_API_URL must be https")
         if args.max_deletes < 1 or args.max_rounds < 1:
             raise ConfigError("--max-deletes and --max-rounds must be positive")
         keep = parse_keep(env.get("KEEP_RUN_IDS", ""), env.get("KEEP_SHAS", ""))
+        if args.json:
+            print(json.dumps(offline_plan(keep, args.max_deletes), sort_keys=True))
+            return 0
     except ConfigError as exc:
         print(f"config error: {exc}", file=sys.stderr)
         return 2

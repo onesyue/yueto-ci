@@ -111,6 +111,31 @@ class GoCachePolicyTest(unittest.TestCase):
         self.assertIn("enabled", values, "planner entry point must actually execute")
         return values
 
+    def test_json_explains_cache_policy_without_writing_workflow_outputs(self):
+        expected = self.plan()
+        output = Path(self.env["GITHUB_OUTPUT"])
+        output.write_text("untouched\n")
+
+        def preview(**changes):
+            env = dict(self.env, FIXTURE_GO_ENV=json.dumps(self.go_env), **changes)
+            result = subprocess.run([sys.executable, str(ROOT / "scripts/go-cache-plan.py"), "--json"],
+                                    cwd=self.source, env=env, text=True, capture_output=True, timeout=30, check=False)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(output.read_text(), "untouched\n")
+            return json.loads(result.stdout)
+
+        plan = preview()
+        self.assertTrue(plan["dry_run"])
+        self.assertIs(plan["enabled"], True)
+        self.assertEqual(plan["reason"], "eligible")
+        self.assertEqual(plan["compiler_key"], expected["compiler_key"])
+        self.assertEqual(preview(GITHUB_REF="refs/heads/master\n")["reason"], "untrusted-ref")
+        for path in ("", None, "../cache", "/tmp/../cache", "//host/share", "/", "/.", "/./."):
+            self.go_env = {**self.go_env, "GOCACHE": path}
+            self.assertEqual(preview()["reason"], "invalid-cache-path")
+        self.go_env = {}
+        self.assertEqual(preview()["reason"], "metadata-unavailable")
+
     def test_exact_hit_and_changed_source_use_actual_cache_inputs(self):
         first = self.plan()
         self.assertEqual(first["enabled"], "true")
@@ -201,6 +226,24 @@ class GoCachePolicyTest(unittest.TestCase):
     def test_missing_tool_metadata_is_optional_but_does_not_claim_a_cache_hit(self):
         (self.bin / "go").write_text("#!/bin/sh\nexit 1\n")
         self.assertEqual(self.plan(), {"enabled": "false"})
+
+    def test_checkout_switch_after_ancestry_check_disables_cache(self):
+        trusted = self.git("rev-parse", "HEAD")
+        (self.source / "go.sum").write_text("different dependencies\n")
+        self.git("add", "go.sum")
+        self.git("commit", "-qm", "unmerged dependencies")
+        other = self.git("rev-parse", "HEAD")
+        self.git("checkout", "-q", "--detach", trusted)
+        # Switch a disposable checkout between validating the ref and reading the index.
+        wrapper = self.bin / "git"
+        wrapper.write_text(
+            "#!/bin/sh\nset -eu\n"
+            'PATH=${PATH#*:}\n'
+            f'if [ "$1" = diff-index ]; then git checkout -q --detach {other}; fi\n'
+            'exec git "$@"\n')
+        wrapper.chmod(0o755)
+        self.assertEqual(self.plan(), {"enabled": "false"})
+        self.assertEqual(self.git("rev-parse", "HEAD"), other)
 
     def test_workflow_gates_and_optional_cache_failures_remain_independent(self):
         for name in ("Restore Go modules", "Restore and refresh Go compiler cache"):

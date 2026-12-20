@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import os
@@ -26,57 +27,77 @@ GO_FIELDS = (
 ).split()
 
 
-def command(*args: str) -> str:
-    return subprocess.check_output(args, text=True, stderr=subprocess.DEVNULL, timeout=GIT_COMMAND_TIMEOUT_SECONDS).strip()
+def command(*args: str, env=None) -> str:
+    output = subprocess.check_output(args, text=True, stderr=subprocess.DEVNULL,
+                                     timeout=GIT_COMMAND_TIMEOUT_SECONDS, env=env)
+    if args[:2] in (("git", "remote"), ("git", "rev-parse")):
+        return output.removesuffix("\n")
+    return output.strip()
 
 
 def digest(value: object) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
 
-def plan() -> dict[str, str]:
+def plan(offline=False) -> tuple[dict[str, str], str]:
     disabled = {"enabled": "false"}
-    if (
-        os.environ.get("GITHUB_REPOSITORY") != "onesyue/yueto-ci"
-        or os.environ.get("GITHUB_REF") != "refs/heads/master"
-        or os.environ.get("GITHUB_EVENT_NAME") != "workflow_dispatch"
-        or os.environ.get("CACHE_RUNNER") != "ubuntu-24.04"
-        or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted"
-    ):
-        return disabled
+    if os.environ.get("GITHUB_REPOSITORY") != "onesyue/yueto-ci":
+        return disabled, "untrusted-repository"
+    if os.environ.get("GITHUB_REF") != "refs/heads/master":
+        return disabled, "untrusted-ref"
+    if os.environ.get("GITHUB_EVENT_NAME") != "workflow_dispatch":
+        return disabled, "untrusted-event"
+    if (os.environ.get("CACHE_RUNNER") != "ubuntu-24.04"
+            or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted"):
+        return disabled, "untrusted-runner"
     kind = os.environ.get("VALIDATION_KIND")
     profile = os.environ.get("NODE_PROFILE", "")
     if kind not in ("yueboard", "yue-node") or (
         (kind == "yueboard" and profile) or (kind == "yue-node" and profile not in ("hy2", "vless"))
     ):
-        return disabled
+        return disabled, "unsupported-workload"
     repo = f"onesyue/{kind}"
     if os.environ.get("SOURCE_REPOSITORY") != repo:
-        return disabled
-    remote = command("git", "remote", "get-url", "origin").removesuffix(".git")
+        return disabled, "source-mismatch"
+
+    # Block lazy Git fetches and Go toolchain downloads during local previews.
+    env = dict(os.environ, GIT_ALLOW_PROTOCOL="", GIT_OPTIONAL_LOCKS="0",
+               GOPROXY="off", GOSUMDB="off") if offline else None
+
+    def run(*args):
+        return command(*args, env=env)
+
+    remote = run("git", "remote", "get-url", "origin").removesuffix(".git")
     if remote != f"{GITHUB_HTTPS_ORIGIN}/{repo}":
-        return disabled
-    source = command("git", "rev-parse", "HEAD")
+        return disabled, "remote-mismatch"
+    source = run("git", "rev-parse", "HEAD")
     if not re.fullmatch(r"[0-9a-f]{40}", source):
-        return disabled
+        return disabled, "invalid-head"
     # Checkout fetches all heads. Missing ancestry fails cold, never fetches or
     # admits arbitrary branch code as a writer of the shared trusted cache.
-    command("git", "merge-base", "--is-ancestor", source, "refs/remotes/origin/master")
-    command("git", "diff-index", "--quiet", "HEAD", "--")
+    run("git", "merge-base", "--is-ancestor", source, "refs/remotes/origin/master")
+    run("git", "diff-index", "--quiet", source, "--")
     runner = {key: os.environ.get(key, "") for key in ("RUNNER_OS", "RUNNER_ARCH", "ImageOS", "ImageVersion")}
-    if any(not value for value in runner.values()):
-        return disabled
-    go = json.loads(command("go", "env", "-json", *GO_FIELDS))
+    if any(not value.strip() for value in runner.values()):
+        return disabled, "missing-runner-metadata"
+    go = json.loads(run("go", "env", "-json", *GO_FIELDS))
+    if not isinstance(go, dict):
+        return disabled, "metadata-unavailable"
     module_path = go.pop("GOMODCACHE")
     compiler_path = go.pop("GOCACHE")
-    if any(not Path(path).is_absolute() or "\n" in path or "\r" in path for path in (module_path, compiler_path)):
-        return disabled
-    compiler = command(*shlex.split(go["CC"]), "--version")
+    if any(not isinstance(path, str) or not path.startswith("/") or path.startswith("//")
+           or path == "/" or any(part in (".", "..") for part in path.split("/"))
+           or re.search(r"[\x00-\x1f\x7f]", path)
+           for path in (module_path, compiler_path)):
+        return disabled, "invalid-cache-path"
+    if not isinstance(go.get("CC"), str) or not go["CC"].strip():
+        raise ValueError("missing Go compiler")
+    compiler = run(*shlex.split(go["CC"]), "--version")
     dependencies = {
-        path: command("git", "show", f"HEAD:{path}") for path in ("go.mod", "go.sum")
+        path: run("git", "show", f"{source}:{path}") for path in ("go.mod", "go.sum")
     }
     if kind == "yue-node":
-        dependencies["vendor/modules.txt"] = command("git", "show", "HEAD:vendor/modules.txt")
+        dependencies["vendor/modules.txt"] = run("git", "show", f"{source}:vendor/modules.txt")
     workload = digest({
         "workflow": (POLICY / ".github/workflows/build.yml").read_text(),
         "planner": Path(__file__).read_text(),
@@ -100,16 +121,26 @@ def plan() -> dict[str, str]:
         # One compatible prefix only: never fall back across trust, toolchain,
         # dependency, workload or runner-image boundaries.
         "compiler_restore": prefix,
-    }
+    }, "eligible"
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--json", action="store_true",
+                        help="explain the local cache plan without writing GITHUB_OUTPUT")
+    args = parser.parse_args()
     try:
-        outputs = plan()
+        outputs, reason = plan(offline=args.json)
     except (OSError, ValueError, KeyError, subprocess.SubprocessError):
         # Cache metadata is optional. The ordinary validation steps still
         # diagnose unavailable tools/source inputs and remain authoritative.
         outputs = {"enabled": "false"}
+        reason = "metadata-unavailable"
+    if args.json:
+        print(json.dumps({**outputs, "enabled": outputs["enabled"] == "true",
+                          "dry_run": True, "reason": reason}, sort_keys=True))
+        return
+    if reason == "metadata-unavailable":
         print("::notice::Go cache metadata unavailable; validation will run without remote cache")
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as stream:
         for key, value in outputs.items():
