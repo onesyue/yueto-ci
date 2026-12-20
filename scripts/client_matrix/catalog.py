@@ -6,6 +6,7 @@ The mihomo fork pin is the reviewed fork head the client ledger records.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
 LISTEN_HOST = "192.0.2.10"
@@ -160,15 +161,64 @@ CLIENTS = (
 )
 
 CLIENTS_BY_ID = {pin.client_id: pin for pin in CLIENTS}
+_CLIENT_FLAGS = {
+    "sing-box": ("run", "-c"),
+    "mihomo": ("-f",),
+    "yue-mihomo": ("-f",),
+    "xray": ("run", "-c"),
+}
 
 
-def is_commit_ref(value: str) -> bool:
-    if len(value) != REF_LENGTH:
+def is_commit_ref(value: object) -> bool:
+    if not isinstance(value, str) or len(value) != REF_LENGTH:
         return False
     return all(character in "0123456789abcdef" for character in value)
 
 
+def _valid_component(value: str) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.+-]*", value) is not None
+
+
+def validate_catalog(clients: tuple[ClientPin, ...]) -> None:
+    """Check pins before using them in URLs, cache paths, or a plan."""
+    seen: set[str] = set()
+    if not clients or not all(isinstance(pin, ClientPin) for pin in clients):
+        raise ValueError("invalid client catalog")
+    for pin in clients:
+        if not all(_valid_component(s) for s in (pin.client_id, pin.binary_name, pin.version)):
+            raise ValueError("invalid client name or version")
+        if pin.client_id in seen or pin.client_id not in _CLIENT_FLAGS:
+            raise ValueError("duplicate or unknown client id")
+        seen.add(pin.client_id)
+        repo = pin.repository.split("/") if isinstance(pin.repository, str) else []
+        if len(repo) != 2 or not all(map(_valid_component, repo)) or not is_commit_ref(pin.commit):
+            raise ValueError("invalid client repository or commit")
+        flags = (pin.speaks_hy2, pin.speaks_reality, pin.speaks_xhttp)
+        if not all(isinstance(flag, bool) for flag in flags):
+            raise ValueError("invalid client capabilities")
+        if pin.source_built:
+            if pin.asset != "" or pin.sha256 != "" or pin.version != pin.commit:
+                raise ValueError("invalid source client pin")
+        elif pin.archive not in ("gz", "tar.gz", "zip") or not _valid_component(pin.asset):
+            raise ValueError("invalid client archive")
+        elif not isinstance(pin.sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", pin.sha256):
+            raise ValueError("invalid client digest")
+
+
+def client_pin(client_id: str) -> ClientPin:
+    if not isinstance(client_id, str) or client_id not in _CLIENT_FLAGS:
+        raise KeyError("unknown matrix client")
+    return CLIENTS_BY_ID[client_id]
+
+
+def require_protocol(protocol: str) -> None:
+    if protocol not in PROTOCOLS:
+        raise KeyError("unknown matrix protocol")
+
+
 def client_speaks(pin: ClientPin, protocol: str) -> bool:
+    if not isinstance(pin, ClientPin) or not isinstance(protocol, str):
+        return False
     if protocol in {PROTOCOL_HY2_SALAMANDER, PROTOCOL_HY2_GECKO, PROTOCOL_HY2_PORT_HOP}:
         return pin.speaks_hy2
     if protocol in {PROTOCOL_REALITY_HYBRID, PROTOCOL_REALITY_CLASSICAL}:
@@ -181,6 +231,7 @@ def client_speaks(pin: ClientPin, protocol: str) -> bool:
 def listen_endpoint(protocol: str) -> tuple[str, int, str]:
     """Return listen host, port, and socket kind for one matrix protocol."""
 
+    require_protocol(protocol)
     if protocol == PROTOCOL_HY2_SALAMANDER:
         return LISTEN_HOST, HY2_SALAMANDER_PORT, "udp"
     if protocol == PROTOCOL_HY2_GECKO:
@@ -195,12 +246,14 @@ def listen_endpoint(protocol: str) -> tuple[str, int, str]:
 
 
 def node_profile(protocol: str) -> str:
+    require_protocol(protocol)
     if protocol in {PROTOCOL_HY2_SALAMANDER, PROTOCOL_HY2_GECKO, PROTOCOL_HY2_PORT_HOP}:
         return NODE_PROFILE_HY2
     return NODE_PROFILE_VLESS
 
 
 def node_group(protocol: str) -> str:
+    require_protocol(protocol)
     if protocol in {PROTOCOL_REALITY_HYBRID, PROTOCOL_REALITY_CLASSICAL}:
         return "vless-reality"
     return protocol
@@ -214,6 +267,8 @@ def address_commands() -> tuple[tuple[str, ...], ...]:
 
 
 def hop_commands(listen_port: int) -> tuple[tuple[str, ...], ...]:
+    if type(listen_port) is not int or not 1 <= listen_port <= 65535:
+        raise ValueError("listen port must be an integer from 1 to 65535")
     port_range = f"{HOP_PORT_FIRST}-{HOP_PORT_LAST}"
     return (
         ("nft", "delete", "table", "ip", NFT_TABLE),
@@ -256,14 +311,17 @@ def hop_commands(listen_port: int) -> tuple[tuple[str, ...], ...]:
 
 
 def client_argv(binary: str, client_id: str, config_path: str) -> tuple[str, ...]:
-    if client_id == "sing-box":
-        return (binary, "run", "-c", config_path)
-    if client_id in {"mihomo", "yue-mihomo"}:
-        return (binary, "-f", config_path)
-    if client_id == "xray":
-        return (binary, "run", "-c", config_path)
-    raise KeyError(client_id)
+    client_pin(client_id)
+    _check_paths(binary, config_path)
+    return (binary, *_CLIENT_FLAGS[client_id], config_path)
 
 
 def node_argv(binary: str, config_path: str) -> tuple[str, ...]:
+    _check_paths(binary, config_path)
     return (binary, "-c", config_path)
+
+
+def _check_paths(*paths: str) -> None:
+    for path in paths:
+        if not isinstance(path, str) or not path.strip() or any(c in path for c in "\0\r\n"):
+            raise ValueError("invalid binary or config path")

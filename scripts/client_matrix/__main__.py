@@ -1,5 +1,8 @@
 """Report-only interop matrix CLI.
 
+Use 'plan --json' for an offline plan. JSON summaries go to stdout and
+command errors to stderr. The report files retain per-cell diagnostics.
+
 `run --report-only` writes the matrix and exits 0 when the report is written.
 Pin mismatches, missing binaries, and a report that cannot be written exit non-zero.
 `--strict` is for tests; a failing cell exits non-zero and an unsupported cell does not.
@@ -9,20 +12,50 @@ from __future__ import annotations
 
 import argparse
 import json
+import subprocess
 import sys
 from pathlib import Path
+from typing import NoReturn
 from urllib.request import urlopen
 
-from client_matrix.catalog import CLIENTS, is_commit_ref
+from client_matrix.catalog import (
+    CLIENTS,
+    CLIENTS_BY_ID,
+    is_commit_ref,
+    validate_catalog,
+)
+from client_matrix.configs import validate_config_dir
 from client_matrix.live import FetchError, LiveDialer, resolve_client
 from client_matrix.material import generate_material
-from client_matrix.runner import build_report, execute, plans, strict_exit, write_report
+from client_matrix.runner import (
+    build_plan,
+    build_report,
+    execute,
+    plans,
+    strict_exit,
+    write_report,
+)
+
+
+class _JsonParser(argparse.ArgumentParser):
+    def error(self, message: str) -> NoReturn:
+        # argparse messages can include arbitrary argument values.
+        self.exit(2, json.dumps({"error": "invalid command arguments", "exit_code": 2}) + "\n")
+
+
+class _SourceError(ValueError):
+    """Source argument error safe to present without echoing paths."""
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="client_matrix")
+    argv = sys.argv[1:] if argv is None else argv
+    if argv == ["--json"]:
+        argv = ["plan", "--json"]
+    parser_type = _JsonParser if "--json" in argv else argparse.ArgumentParser
+    parser = parser_type(prog="client_matrix")
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("catalog")
+    catalog = commands.add_parser("catalog")
+    plan = commands.add_parser("plan", help="show the offline matrix without downloading or dialing")
     fetch = commands.add_parser("fetch")
     fetch.add_argument("--cache", required=True)
     fetch.add_argument("--source-client", action="append", default=[])
@@ -35,15 +68,58 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--source-client", action="append", default=[])
     run.add_argument("--cache", required=True)
     run.add_argument("--output", required=True)
+    for command in (parser, catalog, plan, fetch, run):
+        command.add_argument(
+            "--json",
+            action="store_true",
+            default=False if command is parser else argparse.SUPPRESS,
+            help="emit a JSON plan or diagnostic summary",
+        )
     args = parser.parse_args(argv)
-    if args.command == "catalog":
-        return _catalog()
-    if args.command == "fetch":
-        return _fetch(args.cache, args.source_client)
-    return _run(args)
+    try:
+        validate_catalog(CLIENTS)
+    except ValueError as exc:
+        return _error(args, str(exc))
+    if args.command in ("catalog", "plan"):
+        return _catalog(args)
+    if not args.cache.strip() or any(c in args.cache for c in "\0\r\n"):
+        return _error(args, "invalid cache path")
+    try:
+        if args.command == "run":
+            return _run(args)
+        resolved = _resolve_all(Path(args.cache), _source_map(args.source_client))
+        if args.json:
+            _summary(args, 0, clients=list(resolved), summary={"total": len(resolved)})
+        return 0
+    except (FetchError, _SourceError) as exc:
+        return _error(args, str(exc))
+    except subprocess.TimeoutExpired:
+        return _error(args, "matrix subprocess timed out")
+    except (OSError, subprocess.CalledProcessError, ValueError):
+        return _error(args, "matrix command failed, check paths, inputs and binaries")
 
 
-def _catalog() -> int:
+def _error(args: argparse.Namespace, message: str) -> int:
+    if args.json:
+        message = json.dumps({"command": args.command, "error": message, "exit_code": 2})
+    print(message, file=sys.stderr)
+    return 2
+
+
+def _summary(args: argparse.Namespace, code: int, **fields: object) -> None:
+    print(json.dumps({"command": args.command, "exit_code": code, **fields}, sort_keys=True))
+
+
+def _catalog(args: argparse.Namespace) -> int:
+    if args.command == "plan":
+        cells = plans()
+        if args.json:
+            _summary(args, 0, **build_plan(cells))
+        else:
+            for cell in cells:
+                status = "supported" if cell.supported else "unsupported"
+                print(cell.client_id, cell.protocol, status)
+        return 0
     pins = [
         {
             "client_id": pin.client_id,
@@ -55,61 +131,71 @@ def _catalog() -> int:
         }
         for pin in CLIENTS
     ]
-    json.dump(pins, sys.stdout, indent=2)
-    sys.stdout.write("\n")
-    return 0
-
-
-def _fetch(cache: str, source_clients: list[str]) -> int:
-    try:
-        _resolve_all(Path(cache), _source_map(source_clients))
-    except (FetchError, ValueError) as exc:
-        print(str(exc), file=sys.stderr)
-        return 2
+    if args.json:
+        _summary(args, 0, clients=pins, **build_plan(plans()))
+    else:
+        json.dump(pins, sys.stdout, indent=2)
+        sys.stdout.write("\n")
     return 0
 
 
 def _run(args: argparse.Namespace) -> int:
     if args.report_only == args.strict:
-        print("choose exactly one of --report-only or --strict", file=sys.stderr)
-        return 2
+        return _error(args, "choose exactly one of --report-only or --strict")
     if not is_commit_ref(args.yue_node_ref):
-        print("yue-node ref must be 40 lowercase hex characters", file=sys.stderr)
-        return 2
+        return _error(args, "yue-node ref must be 40 lowercase hex characters")
     node_bins = {"hy2": Path(args.node_hy2), "vless": Path(args.node_vless)}
     for path in node_bins.values():
         if not path.is_file():
-            print("missing node binary", file=sys.stderr)
-            return 2
+            return _error(args, "missing node binary")
+    output = Path(args.output)
+    if not output.name.strip() or output.name == ".." or any(c in args.output for c in "\0\r\n"):
+        return _error(args, "invalid report path")
     cache = Path(args.cache)
+    work = cache / "work"
+    cells = plans()
     try:
-        sources = _source_map(args.source_client)
-        client_bins = _resolve_all(cache, sources)
-    except (FetchError, ValueError) as exc:
-        print(str(exc), file=sys.stderr)
-        return 2
+        for group in {cell.group for cell in cells}:
+            validate_config_dir((work / group / "state").as_posix())
+    except ValueError as exc:
+        return _error(args, str(exc))
+    client_bins = _resolve_all(cache, _source_map(args.source_client))
+    try:
+        material = generate_material()
+    except RuntimeError as exc:
+        return _error(args, str(exc))
     dialer = LiveDialer(
         node_bins=node_bins,
         client_bins=client_bins,
-        material=generate_material(),
-        work=cache / "work",
+        material=material,
+        work=work,
     )
     try:
-        results = execute(plans(), dialer.dial)
+        results = execute(cells, dialer.dial)
     finally:
         dialer.close()
     report = build_report(args.yue_node_ref, args.report_only, results)
     try:
-        write_report(Path(args.output), report)
+        write_report(output, report)
     except OSError as exc:
-        print(f"report write failed: {exc}", file=sys.stderr)
-        return 2
-    if args.report_only:
-        return 0
-    return strict_exit(results)
+        return _error(args, "report write failed" if args.json else f"report write failed: {exc}")
+    code = 0 if args.report_only else strict_exit(results)
+    if args.json:
+        _summary(
+            args,
+            code,
+            yue_node_ref=args.yue_node_ref,
+            report_only=args.report_only,
+            summary=report["summary"],
+        )
+    return code
 
 
 def _resolve_all(cache: Path, sources: dict[str, str]) -> dict[str, Path]:
+    # Reject missing source builds before downloading the first release.
+    for pin in CLIENTS:
+        if pin.source_built and not Path(sources.get(pin.client_id, "")).is_file():
+            raise FetchError(f"missing source build for {pin.client_id}")
     resolved: dict[str, Path] = {}
     for pin in CLIENTS:
         resolved[pin.client_id] = resolve_client(
@@ -124,9 +210,15 @@ def _resolve_all(cache: Path, sources: dict[str, str]) -> dict[str, Path]:
 def _source_map(items: list[str]) -> dict[str, str]:
     found: dict[str, str] = {}
     for item in items:
+        if not isinstance(item, str):
+            raise _SourceError("source client must be client=path")
         client_id, separator, path = item.partition("=")
-        if separator != "=" or client_id == "" or path == "":
-            raise ValueError("source client must be client=path")
+        if separator != "=" or not client_id or not path.strip() or any(c in path for c in "\0\r\n"):
+            raise _SourceError("source client must be client=path")
+        if client_id not in CLIENTS_BY_ID or not CLIENTS_BY_ID[client_id].source_built:
+            raise _SourceError("unknown or non-source client")
+        if client_id in found:
+            raise _SourceError("duplicate source client")
         found[client_id] = path
     return found
 
