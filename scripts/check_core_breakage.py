@@ -14,16 +14,18 @@ and legacy XTLS value that v26.11.9 still rejects with PrintRemovedFeatureError.
 
 Sibling subscribe and clientconfig coverage waits for a pin (R2-05 #483).
 This checker scans JSON and YAML documents already in the checkout. It does
-not clone yueboard, yuelink, or yue-node.
+not clone yueboard, yuelink, or yue-node. Pass --json with an optional ROOT
+to emit a single report on stdout. Only a complete, clean scan returns 0.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 import yaml
@@ -107,6 +109,9 @@ DOCUMENT_SUFFIXES = (
 SKIP_DIRECTORIES = (
     ".git",
     ".lane",
+    ".ci-policy",
+    ".ci-yueboard",
+    ".serena",
     "__pycache__",
 )
 
@@ -119,6 +124,10 @@ UNAMBIGUOUS.update({key: CATALOG_XRAY for key in XRAY_26_REMOVED_KEYS})
 
 class ScanError(Exception):
     """A carried document could not be parsed, so the check cannot pass."""
+
+    def __init__(self, message: str, *, summary: str | None = None):
+        super().__init__(message)
+        self.summary = summary or message
 
 
 @dataclass(frozen=True)
@@ -144,10 +153,8 @@ def _is_dns_server(pointer: str) -> bool:
 
 
 def _is_dns_rule(pointer: str) -> bool:
-    if not pointer.startswith("/dns/rules/"):
-        return False
-    rest = pointer.removeprefix("/dns/rules/")
-    return rest.isdigit()
+    # Logical DNS rules can contain further rules. Route rules are unrelated.
+    return re.fullmatch(r"/dns(?:/rules/[0-9]+)+", pointer) is not None
 
 
 def _under_tls(pointer: str) -> bool:
@@ -224,7 +231,9 @@ def match_object(node: dict, pointer: str, relpath: str) -> list[Finding]:
                 CATALOG_XRAY,
             ))
 
-    if node.get(XRAY_26_SECURITY) == XRAY_26_REMOVED_SECURITY:
+    if node.get(XRAY_26_SECURITY) == XRAY_26_REMOVED_SECURITY and (
+        _under_stream_settings(pointer) or re.fullmatch(r"/(?:in|out)bounds/[0-9]+", pointer)
+    ):
         found.append(Finding(
             relpath,
             f"{pointer}/{XRAY_26_SECURITY}",
@@ -246,49 +255,83 @@ def findings_in(node: object, pointer: str, relpath: str) -> list[Finding]:
     return found
 
 
-def iter_documents(path: Path) -> Iterator[object]:
-    text = path.read_text(encoding="utf-8")
-    if not text.strip():
-        return
-    suffix = path.suffix.lower()
+def iter_documents(path: Path, relpath: str | None = None) -> Iterator[object]:
     try:
-        if suffix == ".json":
+        text = path.read_text(encoding="utf-8")
+        if path.suffix.lower() == ".json":
             yield json.loads(text)
             return
         yield from yaml.safe_load_all(text)
-    except (json.JSONDecodeError, yaml.YAMLError, UnicodeError) as error:
-        raise ScanError(f"{path}: {error}") from error
+    except (ValueError, yaml.YAMLError, OSError, RecursionError) as error:
+        # Preserve human diagnostics, keeping parser excerpts out of JSON.
+        raise ScanError(
+            f"{path}: {error}", summary=f"{relpath or path.name}: cannot read or parse document",
+        ) from error
 
 
 def scan_root(root: Path) -> tuple[list[Finding], int]:
+    def walk_error(error: OSError) -> None:
+        raise ScanError("cannot read scan directory") from error
+
     findings: list[Finding] = []
     documents = 0
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [name for name in dirnames if name not in SKIP_DIRECTORIES]
+    for dirpath, dirnames, filenames in os.walk(root, onerror=walk_error):
+        dirnames[:] = sorted(
+            name for name in dirnames if name not in SKIP_DIRECTORIES
+            and not (Path(dirpath).name == ".claude" and name == "worktrees")
+        )
         for name in sorted(filenames):
             path = Path(dirpath) / name
             if path.suffix.lower() not in DOCUMENT_SUFFIXES:
                 continue
             relpath = path.relative_to(root).as_posix()
-            for document in iter_documents(path):
+            for document in iter_documents(path, relpath):
                 if document is None:
                     continue
                 documents += 1
-                findings.extend(findings_in(document, "", relpath))
+                try:
+                    findings.extend(findings_in(document, "", relpath))
+                except RecursionError as error:
+                    raise ScanError(f"{relpath}: cyclic or deeply nested document") from error
+    if not documents:
+        raise ScanError("no JSON or YAML documents found")
     return findings, documents
+
+
+def report(documents: int = 0, findings: list[Finding] | None = None, *, error: str = "") -> None:
+    print(json.dumps({
+        "ok": not (error or findings),
+        "risk": "unknown" if error else "breaking" if findings else "safe",
+        "checked": documents,
+        "documents": documents,
+        "findings": [asdict(item) for item in findings or []],
+        "errors": [error] if error else [],
+    }, sort_keys=True))
 
 
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
-    if len(args) > 1:
-        print("usage: check_core_breakage.py [ROOT]", file=sys.stderr)
+    as_json = "--json" in args
+    if as_json:
+        args.remove("--json")
+    if len(args) > 1 or any(arg.startswith("-") for arg in args):
+        if as_json:
+            report(error="invalid command arguments")
+        else:
+            print("usage: check_core_breakage.py [ROOT]", file=sys.stderr)
         return 2
     root = Path(args[0]) if args else ROOT
     try:
         findings, documents = scan_root(root)
     except ScanError as error:
-        print(str(error), file=sys.stderr)
+        if as_json:
+            report(error=error.summary)
+        else:
+            print(str(error), file=sys.stderr)
         return 1
+    if as_json:
+        report(documents, findings)
+        return int(bool(findings))
     if findings:
         for item in findings:
             print(item.format(), file=sys.stderr)

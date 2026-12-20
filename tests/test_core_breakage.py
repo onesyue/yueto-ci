@@ -10,7 +10,6 @@ import tempfile
 import unittest
 from pathlib import Path
 
-
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "check_core_breakage.py"
 RUNNER = ROOT / "scripts" / "run-policy-tests.py"
@@ -27,17 +26,102 @@ def _load(path: Path, name: str):
 
 
 class CoreBreakageTest(unittest.TestCase):
+    def json_scan(self, root, expected_code, *extra):
+        result = subprocess.run(
+            [sys.executable, str(SCRIPT), "--json", str(root), *extra],
+            capture_output=True, text=True, timeout=15, check=False,
+        )
+        self.assertEqual((result.returncode, result.stderr), (expected_code, ""), result)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["ok"], expected_code == 0)
+        return report
+
+    def test_json_reports_only_breaking_changes_between_snapshots(self):
+        checker = _load(SCRIPT, "check_core_breakage")
+        stream, network = checker.XRAY_26_STREAM_SETTINGS, checker.XRAY_26_NETWORK
+        security, old = checker.XRAY_26_SECURITY, checker.XRAY_26_REMOVED_SECURITY
+        outbound = checker.SINGBOX_DNS_RULE_OUTBOUND
+        address_filter = checker.SINGBOX_116_DNS_ADDRESS_FILTER_KEYS[0]
+        rule = {address_filter: ["192.0.2.0/24"], checker.SINGBOX_116_MATCH_RESPONSE: True}
+        transport = {network: "tcp"}
+        config = {
+            "metadata": {security: old, network: checker.XRAY_26_REMOVED_TRANSPORTS[0]},
+            "route": {"rules": [{outbound: "direct"}]},
+            "dns": {"rules": [{"type": "logical", "rules": [rule]}]},
+            "a~/b": {stream: transport},
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "core.json"
+            original = json.dumps(config)
+            path.write_text(original)
+            before = self.json_scan(tmp, 0)
+            self.assertEqual((before["risk"], before["documents"], before["findings"]), ("safe", 1, []))
+
+            rule[checker.SINGBOX_116_MATCH_RESPONSE] = False
+            transport[security] = old
+            path.write_text(json.dumps(config))
+            after = self.json_scan(tmp, 1)
+            self.assertEqual((after["risk"], after["checked"], after["errors"]), ("breaking", 1, []))
+            self.assertEqual(after["findings"], [
+                {"path": path.name, "pointer": f"/dns/rules/0/rules/0/{address_filter}",
+                 "catalog": checker.CATALOG_116, "key": address_filter},
+                {"path": path.name, "pointer": f"/a~0~1b/{stream}/{security}",
+                 "catalog": checker.CATALOG_XRAY, "key": security},
+            ])
+            self.assertNotIn("192.0.2.0", json.dumps(after))
+            path.write_text(original)
+            self.assertEqual(self.json_scan(tmp, 0), before)
+
+    def test_multiple_yaml_documents_and_nested_checkouts(self):
+        checker = _load(SCRIPT, "check_core_breakage")
+        key = checker.SINGBOX_114_REMOVED_KEYS[0]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for directory in (".ci-policy", ".ci-yueboard", ".claude/worktrees/other"):
+                (root / directory).mkdir(parents=True)
+                (root / directory / "ignored.json").write_text("{")
+            (root / "fixture.yml").write_text(f"version: 1\n---\n{key}: true\n")
+            report = self.json_scan(root, 1)
+            self.assertEqual(report["documents"], 2)
+            self.assertEqual(report["findings"], [
+                {"path": "fixture.yml", "pointer": f"/{key}", "key": key, "catalog": checker.CATALOG_114},
+            ])
+
+    def test_incomplete_scan_never_passes_or_exposes_content(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.assertEqual(self.json_scan(root, 2, "--bad")["risk"], "unknown")
+            self.assertEqual(self.json_scan(root / "missing", 1)["risk"], "unknown")
+            self.assertEqual(self.json_scan(root, 1)["risk"], "unknown")
+            (root / "a.json").write_text("{}")
+            (root / "nested").mkdir()
+            for name, content in (("b.json", b""), ("b.yml", b"k: [secret-value"),
+                                  ("b.json", b"\xff"), ("b.yml", b"&cycle [*cycle]")):
+                with self.subTest(name=name, content=content):
+                    path = root / "nested" / name
+                    path.write_bytes(content)
+                    report = self.json_scan(root, 1)
+                    self.assertEqual((report["risk"], report["findings"]), ("unknown", []))
+                    self.assertIn(f"nested/{name}", report["errors"][0])
+                    self.assertNotIn("secret-value", json.dumps(report))
+                    self.assertNotIn(tmp, json.dumps(report))
+                    path.unlink()
+            path = root / "nested" / "bad.json"
+            path.write_text("{")
+            default = subprocess.run([sys.executable, str(SCRIPT), tmp], capture_output=True,
+                                     text=True, timeout=15, check=False)
+            self.assertEqual((default.returncode, default.stdout), (1, ""))
+            self.assertIn(f"{path}: Expecting property name", default.stderr)
+
     def test_carried_documents_exclude_removed_core_keys(self):
         checker = _load(SCRIPT, "check_core_breakage")
         runner = _load(RUNNER, "run_policy_tests")
         self.assertIn("test_core_breakage", runner.discovered_modules(ROOT / "tests"))
-        self.assertIn("R2-05 #483", checker.__doc__)
+        self.assertIn("R2-05 #483", checker.__doc__ or "")
         self.assertEqual(len(checker.UNAMBIGUOUS), len(set(checker.UNAMBIGUOUS)))
 
         source = Path(__file__).read_text(encoding="utf-8")
-        quoted = []
-        for key in checker.UNAMBIGUOUS:
-            quoted.append(key)
+        quoted = list(checker.UNAMBIGUOUS)
         quoted.extend(checker.SINGBOX_116_DNS_RULE_KEYS)
         quoted.extend(checker.SINGBOX_116_DNS_ADDRESS_FILTER_KEYS)
         quoted.append(checker.SINGBOX_116_TLS_ACME)
