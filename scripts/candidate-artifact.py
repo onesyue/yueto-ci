@@ -10,11 +10,15 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
+import stat
 import subprocess
 import sys
 import time
+from contextlib import ExitStack
 from pathlib import Path
+from typing import NoReturn
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from lib.ci_constants import ARTIFACT_RETRY_DELAY_SECONDS, GITHUB_HTTP_TIMEOUT_SECONDS
@@ -27,9 +31,35 @@ SAFE_OUTPUT = re.compile(r"[A-Za-z0-9_.:*-]+")
 RETRYABLE = {"no handoff artifact for this run", "artifact list is unreadable"}
 
 
+def _open_handoff(name: str, flags: int) -> int:
+    """Pin each directory before opening the next component without following links."""
+    path = Path(name)
+    if not path.name or ".." in path.parts or "\\" in name:
+        raise Rejected("unsafe handoff path")
+    # macOS exposes its system temporary directories via /var and /tmp links.
+    if sys.platform == "darwin" and path.parts[:2] in (("/", "var"), ("/", "tmp")):
+        path = Path("/private", *path.parts[1:])
+    with ExitStack() as stack:
+        parent = None
+        for part in path.parts[:-1]:
+            parent = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+            stack.callback(os.close, parent)
+        return os.open(path.name, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o666, dir_fd=parent)
+
+
+class _JsonParser(argparse.ArgumentParser):
+    def error(self, message: str) -> NoReturn:
+        # argparse can include arbitrary argument values in usage diagnostics.
+        print(json.dumps({"ok": False, "checked": 0, "errors": ["invalid command arguments"]}))
+        self.exit(2)
+
+
 def load_artifacts(path: Path | None, run_id: str) -> list:
     if path is not None:
-        raw = decode_json(path.read_bytes())
+        with open(path, "rb", opener=_open_handoff) as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise Rejected("artifact list must be a regular file")
+            raw = decode_json(stream.read())
         if isinstance(raw, dict):
             if "artifacts" not in raw:
                 raise Rejected("missing artifacts field")
@@ -61,7 +91,8 @@ def _name(item: object) -> str | None:
     if not isinstance(item, dict):
         raise Rejected("artifact entry is not an object")
     name = item.get("name")
-    if not isinstance(name, str) or not name.strip() or "\n" in name or "\r" in name:
+    if (not isinstance(name, str) or not name.strip() or not name.isprintable()
+            or name in {".", ".."} or "/" in name or "\\" in name):
         raise Rejected("invalid artifact name")
     if not isinstance(item.get("expired"), bool):
         raise Rejected("invalid artifact expiry flag")
@@ -70,13 +101,23 @@ def _name(item: object) -> str | None:
     return name
 
 
+def _attempt_number(value: str) -> int:
+    if not RUN_ID.fullmatch(value):
+        raise Rejected("invalid run attempt")
+    try:
+        return int(value)
+    except ValueError:
+        raise Rejected("invalid run attempt") from None
+
+
 def _attempt(name: str, *, family: str, run_id: str, service: str | None) -> int | None:
     if family == "candidate":
         prefix = f"candidate-{run_id}-"
-        suffix = f"-{service}"
-        if not (name.startswith(prefix) and name.endswith(suffix)):
+        if not name.startswith(prefix):
             return None
-        attempt = name[len(prefix):-len(suffix)]
+        attempt, _, candidate_service = name[len(prefix):].partition("-")
+        if candidate_service != service:
+            return None
     elif family == "admission":
         prefix = f"ops-admission-{run_id}-"
         if not name.startswith(prefix):
@@ -84,13 +125,29 @@ def _attempt(name: str, *, family: str, run_id: str, service: str | None) -> int
         attempt = name[len(prefix):]
     else:
         raise ValueError("unknown handoff family")
-    if not RUN_ID.fullmatch(attempt):
-        return None
-    return int(attempt)
+    return _attempt_number(attempt)
+
+
+def _verify_metadata(item: dict, run_id: str, *, live: bool) -> None:
+    # Offline lists may omit the archive digest. The download verifies the bytes.
+    if live or "digest" in item:
+        digest = item.get("digest")
+        if not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+            raise Rejected("invalid handoff artifact digest")
+    if "workflow_run" in item:
+        workflow = item["workflow_run"]
+        if (not isinstance(workflow, dict) or type(workflow.get("id")) is not int
+                or str(workflow["id"]) != run_id):
+            raise Rejected("invalid handoff workflow run")
+        sha = workflow.get("head_sha")
+        if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
+            raise Rejected("invalid handoff workflow SHA")
+        if live and "GITHUB_SHA" in os.environ and sha != os.environ["GITHUB_SHA"]:
+            raise Rejected("handoff workflow SHA differs from current run")
 
 
 def select(artifacts: list, *, family: str, run_id: str,
-           run_attempt: int, service: str | None) -> dict[str, str]:
+           run_attempt: int, service: str | None, live: bool = False) -> dict[str, str]:
     if family not in {"admission", "candidate"}:
         raise ValueError("unknown handoff family")
     if not isinstance(run_id, str) or not RUN_ID.fullmatch(run_id):
@@ -102,8 +159,7 @@ def select(artifacts: list, *, family: str, run_id: str,
             raise ValueError("invalid candidate service")
     elif service is not None:
         raise ValueError("admission selection has no service")
-    seen: set[str] = set()
-    counts: dict[int, int] = {}
+    attempts: set[int] = set()
     for item in artifacts:
         name = _name(item)
         if name is None:
@@ -111,23 +167,14 @@ def select(artifacts: list, *, family: str, run_id: str,
         attempt = _attempt(name, family=family, run_id=run_id, service=service)
         if attempt is None:
             continue
-        # Offline lists may omit the archive digest. The download verifies the bytes.
-        if "digest" in item:
-            digest = item["digest"]
-            if not isinstance(digest, str) or not re.fullmatch(
-                r"sha256:[0-9a-f]{64}", digest
-            ):
-                raise Rejected("invalid handoff artifact digest")
-        if name in seen:
+        _verify_metadata(item, run_id, live=live)
+        if attempt in attempts:
             raise ValueError("duplicate handoff artifact")
-        seen.add(name)
-        counts[attempt] = counts.get(attempt, 0) + 1
-        if counts[attempt] > 1:
-            raise ValueError("duplicate handoff artifact")
-    eligible = [attempt for attempt in counts if attempt <= run_attempt]
+        attempts.add(attempt)
+    eligible = [attempt for attempt in attempts if attempt <= run_attempt]
     if not eligible:
         raise ValueError("no handoff artifact for this run")
-    chosen = run_attempt if run_attempt in counts else max(eligible)
+    chosen = max(eligible)
     if family == "candidate":
         selected = f"candidate-{run_id}-{chosen}-{service}"
     else:
@@ -144,16 +191,14 @@ def emit(selected: dict[str, str]) -> None:
 
 
 def resolve(args: argparse.Namespace) -> tuple[dict[str, str], int]:
-    if RUN_ID.fullmatch(args.run_attempt) is None:
-        raise ValueError("invalid run attempt")
-    run_attempt = int(args.run_attempt)
+    run_attempt = _attempt_number(args.run_attempt)
     # Only live lookups can change between retries.
     retries = 2 if args.artifacts is None else 0
     while True:
         try:
             artifacts = load_artifacts(args.artifacts, args.run_id)
             selected = select(artifacts, family=args.family, run_id=args.run_id,
-                              run_attempt=run_attempt, service=args.service)
+                              run_attempt=run_attempt, service=args.service, live=args.artifacts is None)
             return selected, len(artifacts)
         except ValueError as error:
             if not retries or str(error) not in RETRYABLE:
@@ -163,7 +208,9 @@ def resolve(args: argparse.Namespace) -> tuple[dict[str, str], int]:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__, exit_on_error="--json" not in sys.argv[1:])
+    json_mode = "--json" in sys.argv[1:]
+    parser_type = _JsonParser if json_mode else argparse.ArgumentParser
+    parser = parser_type(description=__doc__, add_help=not json_mode, allow_abbrev=False)
     parser.add_argument("operation", choices=("select",))
     parser.add_argument("--family", required=True, choices=("admission", "candidate"))
     parser.add_argument("--run-id", required=True)
@@ -171,11 +218,7 @@ def main() -> int:
     parser.add_argument("--service", default=None)
     parser.add_argument("--artifacts", type=Path)
     parser.add_argument("--json", action="store_true", help="report verification without the artifact name")
-    try:
-        args = parser.parse_args()
-    except argparse.ArgumentError:
-        print(json.dumps({"ok": False, "checked": 0, "errors": ["invalid command arguments"]}))
-        return 2
+    args = parser.parse_args()
     try:
         selected, checked = resolve(args)
         if args.json:
