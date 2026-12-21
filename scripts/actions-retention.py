@@ -12,6 +12,9 @@ Deleted:
 Never deleted:
   * a run that is not ``completed`` (queued / in_progress / waiting / ...), nor the
     artifacts of such a run;
+  * each workflow's latest completed success and the run owning its latest
+    non-expired successful artifact, including all artifacts of both runs.
+    Rank by newest timestamp, then by id. Keep unidentifiable successes;
   * anything younger than the cutoff. A run's age is its NEWEST timestamp
     (created_at, run_started_at, updated_at), so a recent re-run protects it;
   * a run whose id is in KEEP_RUN_IDS or whose head SHA is in KEEP_SHAS, nor the
@@ -32,7 +35,8 @@ retried. 5xx / network errors are retried with backoff.
 Exit codes: 0 clean; 1 some deletions failed; 2 configuration error; 3 stopped
 by rate limiting. Nothing but ids, counts and reasons is logged; the token is
 never printed. ``--dry-run`` (or RETENTION_DRY_RUN=1) lists decisions without
-deleting.
+deleting. Both this preview and the offline ``--json`` plan report impact by
+workflow id, age and decision. ``--summary json`` remains counts only.
 """
 import argparse
 import json
@@ -166,17 +170,16 @@ class Client:
                 if not isinstance(data, dict):
                     raise ApiError(status, "invalid listing response")
                 batch = data.get(key)
-                if "total_count" in data:
-                    count = data["total_count"]
-                    if type(count) is not int or count < 0:
-                        raise ApiError(status, "invalid listing count")
-                    # GitHub caps filtered workflow searches at 1000 matches.
-                    expected = min(count, 1000) if key == "workflow_runs" and params else count
-                    if total is not None and total != expected:
-                        raise ApiError(status, "inconsistent listing count")
-                    total = expected
+                count = data.get("total_count")
+                if type(count) is not int or count < 0:
+                    raise ApiError(status, "invalid listing count")
+                if total is not None and total != count:
+                    raise ApiError(status, "inconsistent listing count")
+                total = count
             if not isinstance(batch, list) or len(batch) > PER_PAGE:
                 raise ApiError(status, "invalid listing page")
+            if total is not None and len(items) + len(batch) > total:
+                raise ApiError(status, "listing exceeds reported count")
             for item in batch:
                 ident = item.get("id") if isinstance(item, dict) else None
                 if type(ident) is not int or ident <= 0 or ident in seen:
@@ -245,6 +248,53 @@ def newest(*values):
     return max(stamps, default=None)
 
 
+def action_timestamp(item):
+    # A start/update alone cannot establish the age of a partial record.
+    if item.get("created_at") is None:
+        return None
+    return newest(item["created_at"], item.get("run_started_at"), item.get("updated_at"))
+
+
+def workflow_id(run):
+    ident = run.get("workflow_id")
+    return ident if type(ident) is int and ident > 0 else None
+
+
+def artifact_run_id(artifact):
+    run = artifact.get("workflow_run")
+    ident = run.get("id") if isinstance(run, dict) else None
+    return ident if type(ident) is int and ident > 0 else None
+
+
+def verified_floor(runs, artifacts):
+    """Return protected run ids and reasons. A success need not upload anything."""
+    successes = {r["id"]: workflow_id(r) for r in runs
+                 if r.get("status") == "completed" and r.get("conclusion") == "success"}
+    protected = {i: "unknown-workflow" for i, workflow in successes.items() if workflow is None}
+
+    def latest(items, parent_id):
+        winners = {}
+        for item in items:
+            owner = parent_id(item)
+            workflow = successes.get(owner)
+            if workflow is None:
+                continue
+            stamp = action_timestamp(item)
+            if stamp is None:  # Kept separately. Do not displace a rankable success.
+                continue
+            rank = (stamp, item["id"], owner)
+            if workflow not in winners or rank > winners[workflow]:
+                winners[workflow] = rank
+        return [owner for _, _, owner in winners.values()]
+
+    available = (a for a in artifacts if a.get("expired") is not True)
+    for owner in latest(available, artifact_run_id):
+        protected[owner] = "latest-verified-artifact"
+    for owner in latest(runs, lambda run: run["id"]):
+        protected[owner] = "latest-verified-run"
+    return protected
+
+
 @dataclass(frozen=True)
 class Keep:
     run_ids: frozenset = frozenset()
@@ -283,7 +333,7 @@ def run_keep_reason(run, now, keep: Keep) -> str:
     kept = keep.run_kept(run.get("id"), run.get("head_sha"))
     if kept:
         return kept
-    stamp = newest(run.get("created_at"), run.get("run_started_at"), run.get("updated_at"))
+    stamp = action_timestamp(run)
     if stamp is None:
         return "no-timestamp"
     if stamp >= now - timedelta(days=RUN_RETENTION_DAYS):
@@ -291,19 +341,21 @@ def run_keep_reason(run, now, keep: Keep) -> str:
     return ""
 
 
-def artifact_keep_reason(artifact, now, keep: Keep, protected_run_ids) -> str:
+def artifact_keep_reason(artifact, now, keep: Keep, run_reasons) -> str:
     run = artifact.get("workflow_run")
     if not isinstance(run, dict) or "id" not in run:
         return "invalid-run"
-    run_id = run.get("id")
-    if run_id is not None and (type(run_id) is not int or run_id <= 0):
+    run_id = artifact_run_id(artifact)
+    if run["id"] is not None and run_id is None:
         return "invalid-run"
     kept = keep.run_kept(run_id, run.get("head_sha"))
     if kept:
         return kept
-    if run_id is not None and str(run_id) in protected_run_ids:
+    if run_id is not None and run_id not in run_reasons:
+        return "unknown-run"
+    if run_reasons.get(run_id):
         return "run-protected"
-    stamp = newest(artifact.get("created_at"), artifact.get("updated_at"))
+    stamp = action_timestamp(artifact)
     if stamp is None:
         return "no-timestamp"
     if stamp >= now - timedelta(days=RUN_RETENTION_DAYS):
@@ -355,7 +407,7 @@ def snapshot_items(items, now):
 
 
 def retention_plan(items, keep_reason, budget):
-    """Apply the per-category budget in stable id order for offline previews."""
+    """Apply the per-category budget in the supplied order."""
     decisions = []
     kept = planned = deferred = 0
     for item in items:
@@ -373,16 +425,71 @@ def retention_plan(items, keep_reason, budget):
     return {"kept": kept, "would_delete": planned, "deferred": deferred, "decisions": decisions}
 
 
-def offline_plan(keep, budget):
+def plan_actions(runs, artifacts, now, keep, budget, max_rounds):
+    """Plan once, before any delete. Both lists are in ascending id order."""
+    floor = verified_floor(runs, artifacts)
+    reasons = {r["id"]: run_keep_reason(r, now, keep) or floor.get(r["id"], "") for r in runs}
+    artifact_plan = retention_plan(
+        artifacts, lambda a: artifact_keep_reason(a, now, keep, reasons), budget)
+    # Deleting a run also deletes its artifacts, bypassing their age and budget.
+    for artifact, decision in zip(artifacts, artifact_plan["decisions"]):
+        owner = artifact_run_id(artifact)
+        if decision["action"] != "would-delete" and owner in reasons and not reasons[owner]:
+            reasons[owner] = "artifact-protected"
+    # Preserve the previous upper bound of 1,000 run deletes per search round.
+    run_plan = retention_plan(runs, lambda r: reasons[r["id"]], min(budget, 1000 * max_rounds))
+    return run_plan, artifact_plan
+
+
+def age_bucket(item, now):
+    """Use the same inclusive upper bounds as the retention cutoffs."""
+    stamp = action_timestamp(item)
+    if stamp is None:
+        return "unknown"
+    age = now - stamp
+    if age <= timedelta(days=7):
+        return "<=7d"
+    if age <= timedelta(days=30):
+        return "7-30d"
+    if age <= timedelta(days=90):
+        return "30-90d"
+    return ">90d"
+
+
+def impact_summary(runs, artifacts, run_plan, artifact_plan, now):
+    """Sum known bytes after protection and budgets. Caches have no workflow."""
+    workflows = {r["id"]: str(workflow_id(r) or "unknown") for r in runs}
+    fields = {"keep": "kept", "would-delete": "would_delete", "defer": "deferred"}
+    empty = {"runs": 0, "artifacts": 0, "artifact_bytes": 0, "unknown_size_artifacts": 0}
+    totals = {field: empty.copy() for field in fields.values()}
+    groups = {}
+    for kind, items, plan in (("runs", runs, run_plan), ("artifacts", artifacts, artifact_plan)):
+        for item, decision in zip(items, plan["decisions"]):
+            owner = item["id"] if kind == "runs" else artifact_run_id(item)
+            workflow = workflows.get(owner, "unknown")
+            bucket = groups.setdefault(workflow, {}).setdefault(age_bucket(item, now), {})
+            field = fields[decision["action"]]
+            for counts in (totals[field], bucket.setdefault(field, empty.copy())):
+                counts[kind] += 1
+                if kind == "artifacts":
+                    size = item.get("size_in_bytes")
+                    if type(size) is int and size >= 0:
+                        counts["artifact_bytes"] += size
+                    else:
+                        counts["unknown_size_artifacts"] += 1
+    return {"totals": totals, "by_workflow": groups}
+
+
+def offline_plan(keep, budget, max_rounds=ROUND_CAP):
     data, now = read_snapshot({"runs", "artifacts", "caches"})
     runs = snapshot_items(data.get("runs", []), now)
     artifacts = snapshot_items(data.get("artifacts", []), now)
     caches = snapshot_items(data.get("caches", []), now)
-    run_plan = retention_plan(runs, lambda item: run_keep_reason(item, now, keep), budget)
-    protected = {str(d["id"]) for d in run_plan["decisions"] if d["action"] == "keep"}
+    run_plan, artifact_plan = plan_actions(runs, artifacts, now, keep, budget, max_rounds)
     return {
         "dry_run": True, "now": data.get("now"), "runs": run_plan,
-        "artifacts": retention_plan(artifacts, lambda item: artifact_keep_reason(item, now, keep, protected), budget),
+        "artifacts": artifact_plan,
+        "impact": impact_summary(runs, artifacts, run_plan, artifact_plan, now),
         "caches": retention_plan(caches, lambda item: cache_keep_reason(item, now), budget),
     }
 
@@ -391,6 +498,7 @@ def offline_plan(keep, budget):
 class Summary:
     deleted: dict = field(default_factory=lambda: {"artifacts": 0, "runs": 0, "caches": 0})
     kept: dict = field(default_factory=lambda: {"artifacts": 0, "runs": 0, "caches": 0})
+    impact: dict = field(default_factory=dict)
     errors: int = 0
     stopped: bool = False
 
@@ -413,48 +521,31 @@ def _delete(client, path, label, ident, summary, kind, dry_run) -> bool:
     return True
 
 
-def collect_old_runs(client, repo, now):
-    cutoff = (now - timedelta(days=RUN_RETENTION_DAYS)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    return client.paginate(f"/repos/{repo}/actions/runs", "workflow_runs", {"created": f"<{cutoff}"})
+def prune_actions(client, repo, now, keep, summary, dry_run, budget, max_rounds):
+    # Filtering by creation date hides newer successes and caps results at 1,000.
+    # Validate both listings in full before authorizing the first deletion.
+    base = f"/repos/{repo}/actions"
+    runs = sorted(client.paginate(f"{base}/runs", "workflow_runs"), key=lambda r: r["id"])
+    artifacts = sorted(client.paginate(f"{base}/artifacts", "artifacts"), key=lambda a: a["id"])
+    run_plan, artifact_plan = plan_actions(runs, artifacts, now, keep, budget, max_rounds)
+    if dry_run:
+        summary.impact = impact_summary(runs, artifacts, run_plan, artifact_plan, now)
 
-
-def prune_artifacts(client, repo, now, keep, protected_run_ids, summary, dry_run, budget):
-    for artifact in client.paginate(f"/repos/{repo}/actions/artifacts", "artifacts"):
-        if artifact.get("id") is None:
-            continue
-        if artifact_keep_reason(artifact, now, keep, protected_run_ids):
-            summary.kept["artifacts"] += 1
-            continue
-        if summary.deleted["artifacts"] >= budget:
-            client.log("artifact delete budget reached; remaining artifacts wait for the next run")
-            return
-        _delete(client, f"/repos/{repo}/actions/artifacts/{artifact['id']}", "artifact", artifact["id"],
-                summary, "artifacts", dry_run)
-
-
-def prune_runs(client, repo, now, keep, summary, dry_run, budget, max_rounds):
-    """The run listing is capped by the API (1000 per filtered search), so re-list after each pass."""
-    failed = set()
-    for round_no in range(max_rounds):
-        runs = collect_old_runs(client, repo, now)
-        doomed = [run for run in runs if run.get("id") is not None and run["id"] not in failed
-                  and not run_keep_reason(run, now, keep)]
-        if round_no == 0:
-            summary.kept["runs"] = sum(1 for run in runs if run_keep_reason(run, now, keep))
-        if not doomed:
-            return
-        progressed = False
-        for run in doomed:
-            if summary.deleted["runs"] >= budget:
-                client.log("run delete budget reached; remaining runs wait for the next run")
-                return
-            if _delete(client, f"/repos/{repo}/actions/runs/{run['id']}", "run", run["id"],
-                       summary, "runs", dry_run):
-                progressed = True
-            else:
-                failed.add(run["id"])
-        if dry_run or not progressed:
-            return
+    failed_parents = set()
+    for kind, items, plan in (("artifacts", artifacts, artifact_plan), ("runs", runs, run_plan)):
+        summary.kept[kind] = plan["kept"]
+        if plan["deferred"]:
+            client.log(f"{kind} delete budget reached; {plan['deferred']} deferred")
+        for item, decision in zip(items, plan["decisions"]):
+            if decision["action"] != "would-delete":
+                continue
+            ident = item["id"]
+            if kind == "runs" and ident in failed_parents:
+                summary.kept["runs"] += 1
+                continue
+            deleted = _delete(client, f"{base}/{kind}/{ident}", kind[:-1], ident, summary, kind, dry_run)
+            if not deleted and kind == "artifacts":
+                failed_parents.add(artifact_run_id(item))
 
 
 def prune_caches(client, repo, now, summary, dry_run, budget):
@@ -477,11 +568,7 @@ def run(client, repo, now, keep, dry_run=False, max_deletes=DELETE_CAP,
         max_rounds=ROUND_CAP) -> Summary:
     summary = Summary()
     try:
-        runs = collect_old_runs(client, repo, now)
-        protected = {str(item["id"]) for item in runs if item.get("id") is not None
-                     and run_keep_reason(item, now, keep)}
-        prune_artifacts(client, repo, now, keep, protected, summary, dry_run, max_deletes)
-        prune_runs(client, repo, now, keep, summary, dry_run, max_deletes, max_rounds)
+        prune_actions(client, repo, now, keep, summary, dry_run, max_deletes, max_rounds)
         prune_caches(client, repo, now, summary, dry_run, max_deletes)
     except RateLimited as exc:
         summary.stopped = True
@@ -530,12 +617,14 @@ def main(argv=None, env=None, transport=urllib_transport, sleep=time.sleep, now=
     parser.add_argument("--repo", default=env.get("GITHUB_REPOSITORY", ""))
     parser.add_argument("--json", action="store_true",
                         help="offline dry run from stdin: JSON object with ISO now (timezone required) "
-                             "and runs, artifacts, caches arrays of GitHub records; budget in ascending id order")
+                             "and runs, artifacts, caches arrays of GitHub records; budget in ascending id order; "
+                             "report impact by workflow id, age bucket and artifact bytes")
     parser.add_argument("--dry-run", action="store_true",
                         default=env.get("RETENTION_DRY_RUN", "").lower() in ("1", "true", "yes"))
     parser.add_argument("--max-deletes", type=int, default=DELETE_CAP,
                         help="per-category deletion budget for one invocation")
-    parser.add_argument("--max-rounds", type=int, default=ROUND_CAP)
+    parser.add_argument("--max-rounds", type=int, default=ROUND_CAP,
+                        help="limit run deletions in blocks of 1,000 in addition to --max-deletes")
     try:
         args = parse_retention_args(parser, argv)
     except argparse.ArgumentError:
@@ -555,7 +644,7 @@ def main(argv=None, env=None, transport=urllib_transport, sleep=time.sleep, now=
             raise ConfigError("--max-deletes and --max-rounds must be positive")
         keep = parse_keep(env.get("KEEP_RUN_IDS", ""), env.get("KEEP_SHAS", ""))
         if args.json:
-            plan = offline_plan(keep, args.max_deletes)
+            plan = offline_plan(keep, args.max_deletes, args.max_rounds)
             if args.summary:
                 return snapshot_summary(plan)
             print(json.dumps(plan, sort_keys=True))
@@ -571,7 +660,8 @@ def main(argv=None, env=None, transport=urllib_transport, sleep=time.sleep, now=
     if args.summary:
         return run_summary(summary, args.dry_run)
     print(json.dumps({"repo": args.repo, "dry_run": args.dry_run, "deleted": summary.deleted,
-                      "kept": summary.kept, "errors": summary.errors, "stopped": summary.stopped}))
+                      "kept": summary.kept, "errors": summary.errors, "stopped": summary.stopped,
+                      **({"impact": summary.impact} if args.dry_run else {})}))
     if summary.stopped:
         return 3
     return 1 if summary.errors else 0
