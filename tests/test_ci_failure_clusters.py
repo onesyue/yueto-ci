@@ -167,14 +167,31 @@ class FailureClusterTest(unittest.TestCase):
                 self.assertNotIn("private-marker", out)
 
     def test_metadata_and_job_logs_use_separate_decoding_policies(self):
-        with patch.object(CLUSTERS.subprocess, "run") as run:
-            run.return_value.returncode = 0
-            run.return_value.stdout = "\ufeff[]"
+        seen = []
+
+        class Process:
+            def __init__(self, stdout):
+                self.stdout = stdout
+                self.returncode = 0
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        def fake_popen(args, **kwargs):
+            seen.append(kwargs)
+            data = "\ufeff[]" if "list" in args else "log"
+            return Process(io.StringIO(data))
+
+        with patch.object(CLUSTERS.subprocess, "Popen", side_effect=fake_popen):
             self.assertEqual(CLUSTERS._json_loads(CLUSTERS.gh_exec(["run", "list"])), [])
-            self.assertEqual(run.call_args.kwargs["errors"], "strict")
-            CLUSTERS.gh_exec(["run", "view", "--log-failed"])
-            self.assertEqual(run.call_args.kwargs["encoding"], "utf-8")
-            self.assertEqual(run.call_args.kwargs["errors"], "replace")
+            self.assertEqual(seen[-1]["encoding"], "utf-8")
+            self.assertEqual(seen[-1]["errors"], "strict")
+            self.assertEqual(CLUSTERS.gh_exec(["run", "view", "--log-failed"]), "log")
+            self.assertEqual(seen[-1]["encoding"], "utf-8")
+            self.assertEqual(seen[-1]["errors"], "replace")
 
     def test_summary_deduplicates_shards_and_orders_causes_independently_of_api_order(self):
         logs = {

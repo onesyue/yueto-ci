@@ -11,7 +11,9 @@ import yaml
 
 BUILD_WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/build.yml"
 BUILD_ACTION = "docker/build-push-action@"
+MAX_STEP_MINUTES = 360
 TEST_OR_BUILD = re.compile(
+    r"\bpython(?:[23](?:\.\d+)?)?[\"']?(?:[ \t]+-[a-zA-Z]+)*[ \t]+-m[ \t]+unittest(?=[\s;&|]|$)|"
     r"\b(?:go\s+(?:test|build)|pytest(?=[\s;&|]|$)|unittest\s+discover|flutter\s+(?:test|build)"
     r"|node\s+--test|(?:npm|pnpm|yarn|bun|make|cargo|docker(?:\s+buildx)?)"
     r"\s+(?:run\s+)?(?:test|build)(?:[:.-][\w.-]+)?|playwright\s+test)\b"
@@ -41,6 +43,7 @@ class WorkflowLoader(yaml.BaseLoader):
 def runs_tests_or_builds(step):
     commands = "\n".join(line for line in step.get("run", "").splitlines()
                          if not line.lstrip().startswith("#"))
+    commands = commands.replace("\\\n", "")
     return (step.get("uses", "").startswith(BUILD_ACTION)
             or TEST_OR_BUILD.search(commands) or EXECUTOR.search(commands))
 
@@ -58,10 +61,17 @@ def positive_minutes(value):
 
 def step_timeout_error(workflow, job, step):
     reference = step.get("timeout-minutes")
+    if reference is None or reference == "":
+        return "timeout-minutes 缺少具名步骤超时变量引用"
     match = TIMEOUT.fullmatch(reference) if isinstance(reference, str) else None
     if not match:
+        if type(reference) is int or (isinstance(reference, str) and re.fullmatch(r"[+-]?[0-9]+", reference)):
+            minutes = positive_minutes(reference)
+            if minutes is None or minutes > MAX_STEP_MINUTES:
+                return f"timeout-minutes 必须引用值为 1-{MAX_STEP_MINUTES} 的整数分钟变量"
         return "timeout-minutes must reference a named step timeout"
     variable = match[1]
+    label = "步骤超时变量" if SENSITIVE_LABEL.search(variable) else variable
     job_minutes = positive_minutes(job.get("timeout-minutes"))
     if "timeout-minutes" in job and job_minutes is None:
         return "job timeout-minutes must be positive whole minutes"
@@ -71,14 +81,16 @@ def step_timeout_error(workflow, job, step):
         env = owner.get("env", {})
         if not isinstance(env, dict):
             return f"{scope} env must be a mapping"
-        if scope != "workflow" and variable not in env:
+        if variable not in env:
+            if scope == "workflow":
+                return f"workflow env 未定义 {label}"
             continue
         minutes = positive_minutes(env.get(variable))
-        if minutes is None or minutes > 360:
-            return f"{scope} env {variable} must be positive whole minutes (1-360)"
+        if minutes is None or minutes > MAX_STEP_MINUTES:
+            return f"{scope} env {label} must be positive whole minutes (1-{MAX_STEP_MINUTES})"
         effective_minutes = minutes
     if job_minutes is not None and effective_minutes >= job_minutes:
-        return f"{variable} must be below job timeout-minutes ({job_minutes})"
+        return f"{label} must be below job timeout-minutes ({job_minutes})"
     return None
 
 
@@ -133,10 +145,13 @@ def timeout_errors(workflow):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__, exit_on_error="--json" not in sys.argv[1:])
+    as_json = "--json" in sys.argv[1:]
+    parser = argparse.ArgumentParser(
+        description=__doc__, add_help=not as_json, exit_on_error=not as_json, allow_abbrev=False,
+    )
     parser.add_argument("workflow", nargs="?", type=Path, default=BUILD_WORKFLOW)
     parser.add_argument(
-        "--json", action="store_true", help="print a JSON summary on stdout"
+        "--json", action="store_true", help="以 JSON 格式输出检查结果"
     )
     try:
         args = parser.parse_args()
