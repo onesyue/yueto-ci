@@ -97,7 +97,10 @@ exit 22
         for error in ("TLS handshake timeout", "HTTP 503 Service Unavailable",
                       "rekor unavailable", "connection reset by peer", "MANIFEST_UNKNOWN",
                       "Temporary failure resolving 'archive.ubuntu.com'",
-                      "name or service not known", "network is unreachable"):
+                      "name or service not known", "network is unreachable",
+                      "Operation too slow. Less than 1024 bytes/sec transferred the last 20 seconds",
+                      "SSL_ERROR_SYSCALL", "fetch-pack: unexpected disconnect while reading sideband packet",
+                      "early EOF"):
             for command in ("keyless_cosign sign image", "keyless_cosign attest image",
                             "verify_cosign verify image",
                             "verify_cosign verify-attestation --type cyclonedx image",

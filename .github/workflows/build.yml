@@ -519,6 +519,8 @@ jobs:
           path: .ops-shard-source
           # Full history of this SHA, plus the default branch fetched below,
           # so admission can prove the commit is on master. Never uploaded.
+          # Keep blobs: ops-service-scope.py and resume-binding.py read
+          # control blobs at historical base commits after credentials drop.
           fetch-depth: 0
           persist-credentials: false
 
@@ -528,9 +530,13 @@ jobs:
           GIT_TOKEN: ${{ secrets.YUETO_CI_PAT }}
         run: |
           set -euo pipefail
-          auth=$(printf 'x-access-token:%s' "$GIT_TOKEN" | base64 -w0)
-          git -C .ops-shard-source \
-            -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${auth}" \
+          git_auth=$(printf 'x-access-token:%s' "$GIT_TOKEN" | base64 -w0)
+          source scripts/ci-retry.sh
+          ci_retry 4 5 3 git -C .ops-shard-source \
+            -c http.connectTimeout=15 \
+            -c http.lowSpeedLimit=1024 \
+            -c http.lowSpeedTime=20 \
+            -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${git_auth}" \
             fetch --no-tags origin +refs/heads/master:refs/remotes/origin/master
           git -C .ops-shard-source rev-parse --verify refs/remotes/origin/master >/dev/null
 
@@ -781,7 +787,10 @@ jobs:
           ref: ${{ matrix.ref }}
           token: ${{ secrets.YUETO_CI_PAT }}
           # Full history so a multi-commit push cannot hide an earlier SQL migration.
+          # yueops and yueboard credential-free tests read historical blobs via git show;
+          # yue-node and ui-* read only commits/trees and checked-out HEAD blobs.
           fetch-depth: 0
+          filter: ${{ (matrix.validation == 'yue-node' || startsWith(matrix.validation, 'ui-')) && 'blob:none' || '' }}
           persist-credentials: false
 
       - name: Checkout immutable central native-node policy
@@ -942,6 +951,7 @@ jobs:
           token: ${{ secrets.YUETO_CI_PAT }}
           path: .ci-yueboard
           fetch-depth: 0
+          filter: blob:none
           persist-credentials: false
 
       - name: Verify YueBoard checkout matches the Node plan
@@ -988,6 +998,7 @@ jobs:
           ref: ${{ steps.board.outputs.board }}
           token: ${{ secrets.YUETO_CI_PAT }}
           path: .ci-yueboard
+          # Keep blobs: Ops deployer contract tests read historical schema-floor.txt.
           fetch-depth: 0
           persist-credentials: false
 
@@ -1073,23 +1084,43 @@ jobs:
       # miss. The restore step must not fail the job; lockfile install stays strict.
       - name: Restore npm cache (yueops frontends)
         if: >-
-          matrix.validation == 'yueops' &&
+          (matrix.validation == 'yueops' || matrix.validation == 'ui-console' || matrix.validation == 'ui-miniapp') &&
           (github.event_name != 'workflow_dispatch' || github.event.inputs.runner != 'yue-local-release')
         continue-on-error: true
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.npm
           key: yue-npm-v1-${{ runner.os }}-${{ hashFiles('frontend/package-lock.json', 'telegram-bot/yue/miniapp/package-lock.json') }}
+          restore-keys: |
+            yue-npm-v1-${{ runner.os }}-
 
       - name: Restore pnpm store (yueboard frontends)
         if: >-
-          matrix.validation == 'yueboard' &&
+          (matrix.validation == 'yueboard' || matrix.validation == 'ui-board-web' || matrix.validation == 'ui-site') &&
           (github.event_name != 'workflow_dispatch' || github.event.inputs.runner != 'yue-local-release')
         continue-on-error: true
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.local/share/pnpm/store
-          key: yue-pnpm-v1-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml', 'web/pnpm-lock.yaml', 'web-admin/pnpm-lock.yaml') }}
+          key: yue-pnpm-v1-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml', 'web/pnpm-lock.yaml', 'web-admin/pnpm-lock.yaml', 'site/pnpm-lock.yaml') }}
+          restore-keys: |
+            yue-pnpm-v1-${{ runner.os }}-
+
+      - name: Restore Playwright Chromium (yueboard frontends)
+        if: >-
+          matrix.validation == 'yueboard' &&
+          (matrix.board_role == 'frontends' || matrix.board_role == 'components' || matrix.board_role == 'e2e') &&
+          (github.event_name != 'workflow_dispatch' || github.event.inputs.runner != 'yue-local-release')
+        timeout-minutes: 5
+        continue-on-error: true
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        env:
+          SEGMENT_DOWNLOAD_TIMEOUT_MINS: '2'
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ runner.os }}-${{ runner.arch }}-ms-playwright-${{ hashFiles('**/pnpm-lock.yaml') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-ms-playwright-
 
       - name: Require the toolchain NGINX and sing-box
         if: matrix.validation == 'yueops'
@@ -1211,9 +1242,17 @@ jobs:
           # without writing a credential helper or authenticated URL to Git
           # config and without exporting it into this shell.
           fork_auth="$(printf 'x-access-token:%s' "$YUETO_FORK_READ_TOKEN" | base64 -w0)"
-          GIT_CONFIG_COUNT=1 \
+          source .ci-policy/scripts/ci-retry.sh
+          ci_retry 3 5 3 env \
+          GIT_CONFIG_COUNT=4 \
           GIT_CONFIG_KEY_0=http.https://github.com/.extraheader \
           GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $fork_auth" \
+          GIT_CONFIG_KEY_1=http.connectTimeout \
+          GIT_CONFIG_VALUE_1=15 \
+          GIT_CONFIG_KEY_2=http.lowSpeedLimit \
+          GIT_CONFIG_VALUE_2=1024 \
+          GIT_CONFIG_KEY_3=http.lowSpeedTime \
+          GIT_CONFIG_VALUE_3=20 \
             make verify-fork-tags
 
       # Credential-free by construction: no secret, token or git auth config
@@ -1603,9 +1642,13 @@ jobs:
           GIT_TOKEN: ${{ secrets.YUETO_CI_PAT }}
         run: |
           set -euo pipefail
-          auth=$(printf 'x-access-token:%s' "$GIT_TOKEN" | base64 -w0)
-          git -C .admission-source \
-            -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${auth}" \
+          git_auth=$(printf 'x-access-token:%s' "$GIT_TOKEN" | base64 -w0)
+          source scripts/ci-retry.sh
+          ci_retry 4 5 3 git -C .admission-source \
+            -c http.connectTimeout=15 \
+            -c http.lowSpeedLimit=1024 \
+            -c http.lowSpeedTime=20 \
+            -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${git_auth}" \
             fetch --no-tags origin +refs/heads/master:refs/remotes/origin/master
           git -C .admission-source rev-parse --verify refs/remotes/origin/master >/dev/null
       - name: Bind artifacts to the latest execution of each selected Ops role
@@ -1766,6 +1809,7 @@ jobs:
           ref: ${{ matrix.ref }}
           token: ${{ secrets.YUETO_CI_PAT }}
           fetch-depth: 0
+          filter: blob:none
           persist-credentials: false
 
       # Vulnerability-gate policy (reviewed .trivyignore) lives in this repo,
@@ -2339,6 +2383,7 @@ jobs:
           ref: ${{ matrix.ref }}
           token: ${{ secrets.YUETO_CI_PAT }}
           fetch-depth: 0
+          filter: blob:none
           persist-credentials: false
 
       - name: Checkout build policy
@@ -2479,6 +2524,7 @@ jobs:
           ref: ${{ matrix.ref }}
           token: ${{ secrets.YUETO_CI_PAT }}
           fetch-depth: 0
+          filter: blob:none
           persist-credentials: false
 
       # Vulnerability-gate policy (reviewed .trivyignore) lives in this repo,
@@ -2501,6 +2547,7 @@ jobs:
           token: ${{ secrets.YUETO_CI_PAT }}
           path: .resume-evidence
           fetch-depth: 0
+          filter: blob:none
           persist-credentials: false
 
       - name: Install verified Docker Buildx

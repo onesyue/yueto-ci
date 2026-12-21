@@ -19,6 +19,7 @@ CACHE_PIN = "actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0"
 RESTORE_STEPS = (
     "Restore npm cache (yueops frontends)",
     "Restore pnpm store (yueboard frontends)",
+    "Restore Playwright Chromium (yueboard frontends)",
     "Restore Go modules",
     "Restore and refresh Go compiler cache",
     "Restore verified public UA core archives",
@@ -35,7 +36,7 @@ STRICT_STEPS = {
 # floating ref changes this map.
 ACTION_PINS = {
     "actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2": 1,
-    "actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0": 5,
+    "actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0": 6,
     "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1": 1,
     "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1": 19,
     "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333": 2,
