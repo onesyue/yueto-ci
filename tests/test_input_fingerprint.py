@@ -9,6 +9,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -27,7 +28,8 @@ class FingerprintTest(unittest.TestCase):
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.repo = Path(tmp.name)
+        self.repo = Path(tmp.name) / "repo"
+        self.repo.mkdir()
         self.env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
         self.env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
         self.git("init", "-q")
@@ -62,10 +64,10 @@ class FingerprintTest(unittest.TestCase):
         return self.git("rev-parse", "HEAD")
 
     def run_cli(
-        self, *args: str, entry: dict = ENTRY
+        self, *args: str, entry: dict = ENTRY, entries: list[dict] | None = None
     ) -> subprocess.CompletedProcess[str]:
-        services = self.repo / "services.json"
-        services.write_text(json.dumps([entry]), encoding="utf-8")
+        services = self.repo.parent / "services.json"
+        services.write_text(json.dumps([entry] if entries is None else entries), encoding="utf-8")
         return subprocess.run(
             [
                 sys.executable,
@@ -177,6 +179,140 @@ class FingerprintTest(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertIn("missing Dockerfile path", result.stderr)
         self.assertNotIn("Traceback", result.stderr)
+
+    def test_verify_cache_key_is_stable_across_seeds_and_local_edits(self) -> None:
+        self.write("Dockerfile", "FROM scratch\nARG OPT=private-default\nCOPY src/ /app/\n")
+        self.write("src/新", "tracked")
+        self.write(".gitattributes", "*.txt text\n")
+        rev = self.commit()
+        expected = fp.compute(self.source, rev, ENTRY)
+        self.env["PYTHONHASHSEED"] = "1"
+        first = self.run_cli("--verify-cache-key", "--json")
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertNotIn("private-default", first.stdout)
+        self.assertNotIn(str(self.repo), first.stdout)
+        (self.repo / "src/file").write_text("modified")
+        (self.repo / "src/extra").touch()
+        self.env["PYTHONHASHSEED"] = "97"
+        second = self.run_cli("--verify-cache-key", "--rev", rev, "--json")
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertEqual(first.stdout, second.stdout)
+        report = json.loads(first.stdout)
+        self.assertEqual(report["revision"], rev)
+        self.assertEqual(report["cache_key"], {
+            "deterministic": True, "drift": [],
+            "fingerprint": expected["fingerprint"], "context_tree": expected["context_tree"],
+        })
+        self.assertNotIn("strays", report)
+
+    def test_verify_cache_key_detects_order_sensitive_replay(self) -> None:
+        from scripts.input_fingerprint import audit
+
+        original = fp.compute
+        orders = []
+
+        def unstable(source, rev, entry, **kwargs):
+            orders.append(list(source.entries(rev)))
+            result = original(source, rev, entry, **kwargs)
+            if len(orders) == 2:
+                result["context_tree"] = "different"
+                result["build_args"] = [["OPT", "private-default"]]
+            return result
+
+        with patch.object(audit, "compute", unstable):
+            report, code = audit.inspect_local(self.repo, "HEAD", ENTRY, verify=True, strays=False)
+        self.assertEqual(orders[1], orders[0][::-1])
+        self.assertEqual(code, 1)
+        self.assertFalse(report["cache_key"]["deterministic"])
+        self.assertEqual(report["cache_key"]["drift"], ["context_tree", "build_args"])
+        self.assertNotIn("private-default", json.dumps(report))
+
+    def test_matching_replays_cannot_mask_a_noncanonical_key(self) -> None:
+        from scripts.input_fingerprint import audit
+
+        snapshot = fp.compute(self.source, self.base, ENTRY, details=True)
+        snapshot["fingerprint"] = snapshot["context_tree"]
+        with patch.object(audit, "compute", return_value=snapshot):
+            report, code = audit.inspect_local(self.repo, "HEAD", ENTRY, verify=True, strays=False)
+        self.assertEqual(code, 1)
+        self.assertEqual(report["cache_key"]["drift"], ["fingerprint"])
+
+    def test_strays_separate_git_status_from_build_impact(self) -> None:
+        self.write(".gitignore", "src/ignored/\n*.cache\n")
+        self.write("Dockerfile.dockerignore", "src/ignored/*\n!src/ignored/keep\n*.cache\n")
+        self.commit()
+        (self.repo / "src/ignored").mkdir()
+        strange = "src/-two\twords\n新"
+        for path in ("src/ignored/skip", "src/ignored/keep", strange, "notes", "a.cache"):
+            (self.repo / path).write_text("private-content")
+        (self.repo / "src/link").symlink_to("absent")
+        (self.repo / "src/file").write_text("modified")
+        self.write("src/staged", "staged")
+        before = self.git("status", "--porcelain", "--ignored", "-uall")
+        report = self.cli("--diagnose-strays", "--verify-cache-key", code=1)
+        self.assertTrue(report["cache_key"]["deterministic"])
+        self.assertEqual(report["strays"], {
+            "untracked": ["notes", strange, "src/link"],
+            "ignored": ["a.cache", "src/ignored/keep", "src/ignored/skip"],
+            "inputs": [strange, "src/ignored/keep", "src/link"],
+            "context_only": ["notes"],
+            "excluded": ["a.cache", "src/ignored/skip"],
+        })
+        self.assertNotIn("private-content", json.dumps(report))
+        self.assertEqual(before, self.git("status", "--porcelain", "--ignored", "-uall"))
+
+    def test_strays_excluded_only_are_advisory_but_context_drift_fails(self) -> None:
+        self.assertEqual(self.cli("--diagnose-strays")["strays"]["untracked"], [])
+        (self.repo / "scratch.tmp").touch()
+        report = self.cli("--diagnose-strays")
+        self.assertEqual(report["strays"]["excluded"], ["scratch.tmp"])
+        self.assertNotIn("cache_key", report)
+        (self.repo / "notes").touch()
+        self.assertEqual(self.cli("--diagnose-strays", code=1)["strays"]["context_only"], ["notes"])
+
+    def test_stray_controls_matter_even_when_excluded_from_copy(self) -> None:
+        self.write(".dockerignore", "Dockerfile.dockerignore\n.gitattributes\n")
+        self.commit()
+        (self.repo / "Dockerfile.dockerignore").touch()
+        (self.repo / ".gitattributes").touch()
+        report = self.cli("--diagnose-strays", code=1)
+        self.assertEqual(report["strays"]["inputs"], [".gitattributes", "Dockerfile.dockerignore"])
+
+    def test_stray_root_ignore_can_change_a_scoped_unit(self) -> None:
+        from scripts.input_fingerprint import audit
+
+        self.git("rm", "-q", ".dockerignore")
+        self.commit()
+        (self.repo / ".dockerignore").write_text("src/\n")
+        (self.repo / ".gitattributes").touch()
+        unit = dict(ENTRY, service="ui-sample")
+        with patch.object(fp._ui_units(), "unit_scope", return_value="src"):
+            report, code = audit.inspect_local(self.repo, "HEAD", unit, verify=False, strays=True)
+        self.assertEqual(code, 1)
+        self.assertEqual(report["strays"]["inputs"], [".dockerignore"])
+        self.assertEqual(report["strays"]["excluded"], [".gitattributes"])
+
+    def test_audit_rejects_ambiguous_service_in_either_order(self) -> None:
+        other = dict(ENTRY, dockerfile="missing")
+        for entries in ([ENTRY, other], [other, ENTRY]):
+            result = self.run_cli("--verify-cache-key", "--json", entries=entries)
+            self.assertEqual(result.returncode, 2, result.stdout)
+            self.assertNotIn("Traceback", result.stderr)
+
+    def test_audit_fails_closed_without_a_known_snapshot(self) -> None:
+        for mode in ("--verify-cache-key", "--diagnose-strays"):
+            report = self.cli(mode, "--rev", "absent", code=3)
+            self.assertIn("unknown", report)
+            self.assertNotIn("cache_key", report)
+            self.assertNotIn("strays", report)
+            conflict = self.run_cli(mode, "--base", "HEAD")
+            self.assertEqual(conflict.returncode, 2)
+        bare = self.cli("--repo", str(self.repo / ".git"), "--diagnose-strays", code=3)
+        self.assertEqual(bare["unknown"], "worktree")
+        self.assertNotIn("strays", bare)
+        self.write("Dockerfile", "FROM scratch\nCOPY missing/ /app/\n")
+        self.commit()
+        self.assertIn("unknown", self.cli("--verify-cache-key", "--diagnose-strays", code=3))
 
     def test_file_diff_distinguishes_content_mode_and_membership(self) -> None:
         oid = self.git("rev-parse", "HEAD:src/file")
