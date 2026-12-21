@@ -23,8 +23,10 @@ from pytest_shards.timing import (
     artifact_names_from_listing,
     choose_weight_artifact,
     fetch_previous_ordinary_weights,
+    load_weight_document,
     previous_ordinary_weights_command,
     publish_ordinary_weights,
+    resolve_ordinary_weights,
     select_weight_artifact,
     weights_from_events,
 )
@@ -52,6 +54,50 @@ def case(nodeid, seconds, kind="case", status="measured"):
 
 
 class OrdinaryShardWeightTest(unittest.TestCase):
+    def test_capacity_is_bounded_by_distinct_ordinary_modules(self):
+        modules = ["tests/test_b.py", "tests/test_a.py"]
+        for weights in (None, dict.fromkeys(modules, 10)):
+            self.assertEqual(assign_ordinary(modules, 1, weights),
+                             [{"id": "ordinary-000", "modules": sorted(modules)}])
+            for count in (0, -1, 3, True, False, 1.5, "2", None):
+                with self.subTest(count=count, weights=weights), self.assertRaisesRegex(
+                        ValueError, "invalid shard capacity"):
+                    assign_ordinary(modules, count, weights)
+            with self.assertRaises(ValueError):
+                assign_ordinary([], 1, weights)
+            with self.assertRaises(ValueError):
+                assign_ordinary(modules * 2, 2, weights)
+
+    def test_stride_and_equal_weight_ties_ignore_input_order(self):
+        modules = [f"tests/test_{i}.py" for i in range(5)]
+        expected = [{"id": f"ordinary-{i:03d}", "modules": modules[i::2]} for i in range(2)]
+        for order in (modules, modules[::-1], modules[2:] + modules[:2]):
+            for weights in (None, dict.fromkeys(reversed(order), 7)):
+                self.assertEqual(assign_ordinary(order, 2, weights), expected)
+
+    def test_empty_and_malformed_timing_preserves_valid_neighbors_or_stride(self):
+        module = "tests/test_a.py"
+        events = self._events([])
+        deep = b"[" * 2000 + b"0" + b"]" * 2000
+        bad = [b"", b" \n", b"null", b"{bad", b"\xff", deep,
+               b'{"tests/test_a.py":1,"tests/test_a.py":2}']
+        for index, data in enumerate(bad):
+            with self.subTest(index=index):
+                events.write_bytes(data)
+                self.assertIsNone(load_weight_document(events))
+                self.assertIsNone(resolve_ordinary_weights([module], None, events))
+        good = json.dumps(case(module + "::test_ok", 0.125)).encode()
+        duplicate = good.replace(b'"duration_seconds":', b'"duration_seconds": 1, "duration_seconds":')
+        events.write_bytes(b"\n".join([good, *bad, duplicate, good]))
+        self.assertEqual(weights_from_events(events, [module]), {module: 250})
+        self.assertEqual(resolve_ordinary_weights([module], {}, events.parent), {module: 250})
+
+    def test_phase_order_does_not_change_rounding_at_half_a_millisecond(self):
+        module = "tests/test_a.py"
+        rows = [case(module + "::test_one", seconds) for seconds in (0.1, 0.2, 0.0005)]
+        for order in (rows, rows[::-1]):
+            self.assertEqual(weights_from_events(self._events(order), [module]), {module: 300})
+
     def test_stride_matches_module_index_and_weights_split_the_slow_group(self):
         modules = [f"tests/test_{index:02d}.py" for index in range(16)]
         count = 4

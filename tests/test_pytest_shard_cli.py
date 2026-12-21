@@ -16,6 +16,7 @@ from scripts.pytest_shards.collection import (
     require_reference_join,
     require_shard_indices,
 )
+from scripts.pytest_shards.sharding import validate_plan
 from scripts.pytest_shards.support import encoded, sha
 
 
@@ -69,11 +70,52 @@ class ShardDiagnostics(unittest.TestCase):
         self.assertEqual(report["module_counts"], {"ordinary-000": 2, "ordinary-001": 1, "serial": 1})
         self.assertIsNone(report["collected_count"])
         self.assertIsNone(report["imbalance_ratio"])
+        self.assertIsNone(report["duration_balance"])
         self.assertEqual(report["artifacts"], {"load": "loaded", "save": "not_requested"})
         self.assertEqual(report["config_overrides"], ["serial_module"])
         for value, code in (("0", 1), ("-1", 1), ("5", 1), ("PRIVATE", 2)):
             with self.subTest(value=value):
                 self.invoke(fixture, *args, value, code=code)
+
+    def test_plan_duration_balance_uses_only_ordinary_time_and_keeps_plan_sealed(self):
+        fixture = self.fixture()
+        context = fixture.base / "PRIVATE.json"
+        context.write_text(json.dumps(fixture.context))
+        events = fixture.base / "PRIVATE.jsonl"
+        samples = {"tests/test_a.py": 0.9, "tests/test_b é.py": 0.1,
+                   "tests/test_skip_module.py": 0.2, "tests/test_c.py": 20}
+        events.write_text("bad row\n" + "".join(
+            json.dumps({"event": "phase_timing", "report_kind": "case",
+                        "nodeid": module + "::test_PRIVATE", "duration_status": "measured",
+                        "duration_seconds": seconds}) + "\n"
+            for module, seconds in samples.items()))
+        args = ("plan", "--source", fixture.source, "--context", context,
+                "--timing", events, "--serial-module", "tests/test_c.py", "--shards")
+        report = self.invoke(fixture, *args, "2")
+        self.assertTrue(report["weighted"])
+        self.assertIsNone(report["imbalance_ratio"])
+        self.assertEqual(report["duration_balance"], {
+            "shard_ms": {"ordinary-000": 900, "ordinary-001": 300},
+            "min_ms": 300, "max_ms": 900, "spread_ms": 600, "imbalance_ratio": 1.5,
+        })
+        single = self.invoke(fixture, *args, "1")["duration_balance"]
+        self.assertEqual(single["shard_ms"], {"ordinary-000": 1200})
+        self.assertEqual(single["spread_ms"], 0)
+        self.assertEqual(single["imbalance_ratio"], 1.0)
+
+        raw = subprocess.check_output(
+            [sys.executable, fixture.policy / "scripts/pytest-shards.py", *args, "2"],
+            cwd=fixture.source, env=fixture.env, timeout=30,
+        )
+        plan = validate_plan(json.loads(raw))
+        self.assertEqual(plan["assignments"][0]["modules"], ["tests/test_a.py"])
+        events.write_bytes(b"")
+        self.assertIsNone(self.invoke(fixture, *args, "2")["duration_balance"])
+        weights = fixture.base / "PRIVATE-weights.json"
+        weights.write_text('{"tests/test_a.py":' + "9" * 4300 + "}")
+        fallback = self.invoke(fixture, *args, "1", "--weights", weights)
+        self.assertFalse(fallback["weighted"])
+        self.assertIsNone(fallback["duration_balance"])
 
     def test_required_artifact_failures_are_redacted(self):
         fixture = self.fixture()
@@ -193,6 +235,12 @@ class ShardDiagnostics(unittest.TestCase):
             self.assertEqual(report["config_overrides"], ["weights"])
             self.assertEqual(report["artifacts"]["weights"], state)
             self.assertEqual(report["weighted"], state == "loaded")
+            if state == "loaded":
+                self.assertEqual(report["duration_balance"]["shard_ms"],
+                                 {f"ordinary-{i:03d}": 42 for i in range(4)})
+                self.assertEqual(report["duration_balance"]["imbalance_ratio"], 1.0)
+            else:
+                self.assertIsNone(report["duration_balance"])
         path.write_text(json.dumps(fixture.admission))
         args = (
             "run",

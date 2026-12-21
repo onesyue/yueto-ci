@@ -11,14 +11,17 @@ from .timing import resolve_ordinary_weights
 
 
 def assign_ordinary(modules, count, weights):
-    """Stride when weights is None. Otherwise longest-processing-time.
+    """Stride over sorted paths, or schedule longest processing time first.
 
     The tie break is (load, index). A positive weight makes the first
     ``count`` heaviest modules fill distinct shards, because an empty shard
     has load 0 and index 0 is not preferred once it is no longer empty.
     """
+    require(type(count) is int and 1 <= count <= len(modules), "invalid shard capacity")
+    require(len(set(modules)) == len(modules), "duplicate ordinary module")
     if weights is None:
-        grouped = [list(modules[i::count]) for i in range(count)]
+        ordered = sorted(modules)
+        grouped = [ordered[i::count] for i in range(count)]
     else:
         ranked = sorted(modules, key=lambda module: (-weights[module], module))
         grouped = [[] for _ in range(count)]
@@ -31,6 +34,28 @@ def assign_ordinary(modules, count, weights):
             bucket.sort()
     require(all(grouped), "ordinary weight assignment left an empty shard")
     return [{"id": f"ordinary-{i:03d}", "modules": grouped[i]} for i in range(count)]
+
+
+def duration_balance(assignments, weights):
+    """Estimate ordinary shard loads from the same aligned weights used to plan.
+
+    Serial work is scheduled separately. Stride has no duration estimate.
+    As for case counts, imbalance is the maximum divided by the mean.
+    """
+    if weights is None:
+        return None
+    loads = {
+        item["id"]: sum(weights[module] for module in item["modules"])
+        for item in assignments if item["id"].startswith("ordinary-")
+    }
+    total = sum(loads.values())
+    if not total:
+        return None
+    low, high = min(loads.values()), max(loads.values())
+    return {
+        "shard_ms": loads, "min_ms": low, "max_ms": high, "spread_ms": high - low,
+        "imbalance_ratio": high * len(loads) / total,
+    }
 
 
 def plan(source, context, count, serial, weights=None, timing=None):
@@ -86,7 +111,6 @@ def plan(source, context, count, serial, weights=None, timing=None):
     require(len(set(serial)) == len(serial) and set(serial) <= set(modules),
             "serial modules are duplicate or outside the inventory")
     ordinary = [p for p in modules if p not in serial]
-    require(type(count) is int and 1 <= count <= len(ordinary), "invalid shard capacity")
     used = resolve_ordinary_weights(ordinary, weights, timing)
     assignments = assign_ordinary(ordinary, count, used)
     if serial:

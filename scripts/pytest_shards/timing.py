@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import math
 import shutil
 import subprocess
 import sys
@@ -10,7 +11,7 @@ import tempfile
 from pathlib import Path, PurePosixPath
 
 from .config import ORDINARY_WEIGHTS_PREFIX, PASSIVE_TIMING_PREFIX
-from .support import ROOT, read_json
+from .support import ROOT, read_json, source_evidence
 
 
 def detach_ordinary_weights(value):
@@ -19,7 +20,8 @@ def detach_ordinary_weights(value):
 
 
 def _positive_millis(value):
-    return type(value) is int and value >= 1
+    # Match the timing conversion range so shard sums remain JSON-encodable.
+    return type(value) is int and 1 <= value <= sys.float_info.max
 
 
 def _measured_seconds(value):
@@ -56,19 +58,19 @@ def align_weights(modules, raw):
 
 def weights_from_events(path, ordinary):
     """Sum measured case phases into integer milliseconds, minimum 1."""
-    if not isinstance(path, Path) or not path.is_file() or path.is_symlink():
-        return {}
     try:
-        text = path.read_text()
-    except (OSError, UnicodeError):
+        if not isinstance(path, Path) or not path.is_file() or path.is_symlink():
+            return {}
+        lines = path.read_bytes().splitlines()
+    except OSError:
         return {}
     ordinary = set(ordinary)
     seconds = {}
-    for line in text.splitlines():
+    for line in lines:
         if not line.strip():
             continue
         try:
-            row = json.loads(line)
+            row = source_evidence.decode_json(line)
         except ValueError:
             continue
         if not isinstance(row, dict):
@@ -83,9 +85,14 @@ def weights_from_events(path, ordinary):
         module = nodeid.split("::", 1)[0]
         if module not in ordinary:
             continue
-        seconds[module] = seconds.get(module, 0.0) + row["duration_seconds"]
+        seconds.setdefault(module, []).append(row["duration_seconds"])
     result = {}
-    for module, total in seconds.items():
+    for module, samples in seconds.items():
+        # Avoid order-dependent millisecond rounding when phases are interleaved.
+        try:
+            total = math.fsum(samples)
+        except OverflowError:
+            continue
         if not _measured_seconds(total):
             continue
         result[module] = max(1, int(round(total * 1000)))
@@ -94,14 +101,13 @@ def weights_from_events(path, ordinary):
 
 def resolve_ordinary_weights(modules, weights, timing):
     """Return a complete weight map, or None when the stride must be kept."""
-    if weights is not None:
-        return align_weights(modules, weights)
-    events = timing
-    if isinstance(timing, Path) and timing.is_dir():
-        events = timing / "events.jsonl"
-    if not isinstance(events, Path):
+    aligned = align_weights(modules, weights)
+    if aligned is not None:
+        return aligned
+    if not isinstance(timing, Path):
         return None
     try:
+        events = timing / "events.jsonl" if timing.is_dir() else timing
         measured = weights_from_events(events, modules)
     except (OSError, UnicodeError, ValueError):
         return None
@@ -115,8 +121,8 @@ def load_weight_document(path):
     try:
         if not path.is_file() or path.is_symlink():
             return None
-        value = json.loads(path.read_text())
-    except (OSError, UnicodeError, json.JSONDecodeError, ValueError):
+        value = source_evidence.decode_json(path.read_bytes())
+    except (OSError, ValueError):
         return None
     return value if isinstance(value, dict) else None
 

@@ -29,7 +29,7 @@ from .collection import (
 from .config import DIAGNOSTIC_OVERRIDES, NATIVE_TARGETS, SHA, SKIP_BASELINE
 from .policy_history import skip_blob_precheck_command
 from .reporting import aggregate, envelope
-from .sharding import plan, validate_plan
+from .sharding import duration_balance, plan, validate_plan
 from .skip_baseline import generate_skip_baseline
 from .skip_bindings import admit_skips, load_ops_skip_evidence, prepare_skip_bindings
 from .support import (
@@ -603,8 +603,11 @@ def _parse_args():
     expand_cli.add_argument("--capacity", type=int, required=True)
     expand_cli.add_argument("--shards", type=int, required=True)
     expand_cli.add_argument("--validation-only", action="store_true")
-    expand_cli.add_argument("--timing", type=Path)
-    expand_cli.add_argument("--weights", type=Path)
+    for command in (create, expand_cli):
+        command.add_argument("--timing", type=Path, help="计时文件 events.jsonl 或其所在目录。")
+        command.add_argument("--weights", type=Path, help="模块耗时权重 JSON 文件，单位为毫秒，优先于计时文件。")
+        command.epilog = ("诊断中的 duration_balance 仅统计普通分片的预计耗时。"
+                          "失衡比为最大耗时除以平均耗时，缺少可用计时时不估算。")
     run_cli = sub.add_parser("run")
     run_cli.add_argument("--admission", type=Path, required=True)
     run_cli.add_argument("--source", type=Path, required=True)
@@ -707,7 +710,9 @@ def _shard_command(args, report):
         require(args.shards > 0, "invalid shard capacity")
         if args.command == "plan":
             result = plan(args.source, load_artifact(args.context, artifacts),
-                          args.shards, args.serial_module)
+                          args.shards, args.serial_module, timing=args.timing,
+                          weights=optional_weights(args.weights, artifacts))
+            used_weights = detach_ordinary_weights(result)
             planned = result
         else:
             result = expand(load_artifact(args.targets, artifacts), args.source, args.board,
@@ -715,9 +720,11 @@ def _shard_command(args, report):
                             weights=optional_weights(args.weights, artifacts),
                             validation_only=args.validation_only)
             planned = result["ops_plan"]
+            used_weights = result.get("ordinary_weights")
         if report is not None and planned is not None:
             report["module_counts"] = {a["id"]: len(a["modules"]) for a in planned["assignments"]}
-            report["weighted"] = "ordinary_weights" in result
+            report["weighted"] = used_weights is not None
+            report["duration_balance"] = duration_balance(planned["assignments"], used_weights)
         return result
     if args.command in ("aggregate", "verify-plan"):
         value = load_artifact(args.plan, artifacts)
