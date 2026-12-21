@@ -2378,10 +2378,9 @@ class BuildPolicyTest(unittest.TestCase):
         self,
     ) -> None:
         self.assertEqual(self.native_contract["version"], 9)
-        # The pin is informational. Computed checks at the commit under build
-        # replace pin equality; schema_floor stays a positive integer here.
+        # The pin is informational. schema_floor is a monotonic minimum (candidate >= contract).
         self.assertIsInstance(self.native_contract["schema_floor"], int)
-        self.assertGreater(self.native_contract["schema_floor"], 0)
+        self.assertGreaterEqual(self.native_contract["schema_floor"], 183)
         self.assertRegex(self.native_contract["yueboard_contract_pin"], r"^[0-9a-f]{40}$")
         self.assertEqual(
             self.native_contract["presence"],

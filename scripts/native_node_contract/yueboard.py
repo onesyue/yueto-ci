@@ -195,10 +195,12 @@ def check_yueboard_schema_floor(
             board_root, contract=contract, promoted_ref=promoted_ref
         )
     released_floor = parse_schema_floor(released, label="released schema floor")
-    if candidate < released_floor:
-        raise RuntimeError(
-            "YueBoard schema floor is below the native-node contract"
-        )
+    # candidate_floor >= contract_floor: a compatible expand may ship before yueto-ci moves.
+    if candidate >= released_floor:
+        return
+    raise RuntimeError(
+        "YueBoard schema floor is below the native-node contract"
+    )
 
 
 def _validate_yueboard_proto(contract: dict, sources: dict[str, object]) -> None:
