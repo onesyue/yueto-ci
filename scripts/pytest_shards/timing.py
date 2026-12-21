@@ -20,7 +20,8 @@ def detach_ordinary_weights(value):
 
 
 def _positive_millis(value):
-    return type(value) is int and value >= 1
+    # Match the timing conversion range so shard sums remain JSON-encodable.
+    return type(value) is int and 1 <= value <= sys.float_info.max
 
 
 def _measured_seconds(value):

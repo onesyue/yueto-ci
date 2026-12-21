@@ -36,6 +36,28 @@ def assign_ordinary(modules, count, weights):
     return [{"id": f"ordinary-{i:03d}", "modules": grouped[i]} for i in range(count)]
 
 
+def duration_balance(assignments, weights):
+    """Estimate ordinary shard loads from the same aligned weights used to plan.
+
+    Serial work is scheduled separately. Stride has no duration estimate.
+    As for case counts, imbalance is the maximum divided by the mean.
+    """
+    if weights is None:
+        return None
+    loads = {
+        item["id"]: sum(weights[module] for module in item["modules"])
+        for item in assignments if item["id"].startswith("ordinary-")
+    }
+    total = sum(loads.values())
+    if not total:
+        return None
+    low, high = min(loads.values()), max(loads.values())
+    return {
+        "shard_ms": loads, "min_ms": low, "max_ms": high, "spread_ms": high - low,
+        "imbalance_ratio": high * len(loads) / total,
+    }
+
+
 def plan(source, context, count, serial, weights=None, timing=None):
     """Select whole tracked modules before importing pytest or product code.
 
