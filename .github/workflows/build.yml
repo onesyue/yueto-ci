@@ -229,6 +229,7 @@ jobs:
       yueboard_contract_ref: ${{ steps.plan.outputs.yueboard_contract_ref }}
       promoted_board_ref: ${{ steps.plan.outputs.promoted_board_ref }}
       ops_selection_matrix: ${{ steps.ops_scope.outputs.ops_selection_matrix || '[]' }}
+      ops_non_runtime_only: ${{ steps.ops_scope.outputs.ops_non_runtime_only || 'false' }}
     steps:
       - name: "Checkout policy (Board ${{ inputs.yueboard_contract_ref || 'none' }}, migration base ${{ inputs.migration_base || 'none' }})"
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -564,6 +565,10 @@ jobs:
               --selection-output "$selection" <"$plan" >"$next"
           fi
           mv -- "$next" "$plan"
+          if jq -e '.ops_non_runtime_only == true' "$plan" >/dev/null; then
+            echo "OPS_NON_RUNTIME_ONLY: true"
+            echo "ops_non_runtime_only=true" >> "$GITHUB_OUTPUT"
+          fi
           {
             echo "matrix=$(jq -c '.matrix' "$plan")"
             echo "has_builds=$(jq -r '.has_builds' "$plan")"
@@ -704,7 +709,7 @@ jobs:
 
   validate:
     needs: [plan]
-    if: needs.plan.outputs.evidence_run == ''
+    if: needs.plan.outputs.evidence_run == '' && needs.plan.outputs.validation_matrix != '[]'
     container:
       # Visual baselines were captured on the host; an empty image disables the job container.
       image: ${{ matrix.board_role != 'e2e' && 'ghcr.io/onesyue/yueops-ci-toolchain@sha256:016577cdcc2a267a5712235bdbe9f5f2cde732c17a125d3425b497053a8f6241' || '' }}
@@ -1581,7 +1586,7 @@ jobs:
             < "$RUNNER_TEMP/validation-jobs.json" >> "$GITHUB_OUTPUT"
 
       - name: Checkout exact Ops objects for independent evidence verification
-        if: needs.plan.outputs.evidence_run == '' && needs.plan.outputs.ops_mode == 'sharded'
+        if: needs.plan.outputs.evidence_run == '' && (needs.plan.outputs.ops_mode == 'sharded' || needs.plan.outputs.ops_non_runtime_only == 'true')
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: onesyue/yueops
@@ -1593,7 +1598,7 @@ jobs:
           persist-credentials: false
 
       - name: Fetch the default branch for evidence admission
-        if: needs.plan.outputs.evidence_run == '' && needs.plan.outputs.ops_mode == 'sharded'
+        if: needs.plan.outputs.evidence_run == '' && (needs.plan.outputs.ops_mode == 'sharded' || needs.plan.outputs.ops_non_runtime_only == 'true')
         env:
           GIT_TOKEN: ${{ secrets.YUETO_CI_PAT }}
         run: |

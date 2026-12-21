@@ -422,6 +422,9 @@ def filter_plan(
         ]
         copied["has_builds"] = len(copied["matrix"]) > 0
     if not chosen:
+        if validations and not affected and not full_validation:
+            copied["ops_non_runtime_only"] = True
+            copied["ops_source_ref"] = validations[0]["ref"]
         copied["validation_matrix"] = [
             row for row in copied["validation_matrix"] if row.get("validation") != OPS_VALIDATION
         ]

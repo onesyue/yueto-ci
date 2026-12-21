@@ -67,21 +67,45 @@ def _expansion_inputs(targets, runner, capacity, shards, validation_only):
     require(type(shards) is int and shards > 0, "invalid shard capacity")
     require(runner in ("ubuntu-24.04", "yue-local-release"), "unsupported runner")
     matrix = targets["validation_matrix"]
-    require(isinstance(matrix, list) and matrix and all(isinstance(m, dict) for m in matrix),
+    non_runtime_empty = (
+        targets.get("ops_non_runtime_only") is True
+        and targets.get("matrix") == []
+        and matrix == []
+    )
+    require(isinstance(matrix, list) and (bool(matrix) or non_runtime_empty)
+            and all(isinstance(m, dict) for m in matrix),
             "empty or invalid validation matrix")
     selected = [m for m in matrix if m.get("validation") == "yueops"]
     require(len(selected) <= 1, "duplicate Ops validation records")
     return matrix, selected
 
 
-def expand(targets, source, board, runner, capacity, shards, timing=None, weights=None, *, validation_only=False):
+def expand(targets, source, board, runner, capacity, shards, timing=None, weights=None, *,
+           validation_only=False, ops_source=None):
     """Expand an exact target plan, without pytest collection or import."""
     matrix, selected = _expansion_inputs(targets, runner, capacity, shards, validation_only)
     value = {"schema": 1, "identity": workflow_identity(), "mode": "none",
              "source_revision": None, "board_revision": board,
              "ops_plan": None, "validation_matrix": matrix}
     used_weights = None
-    if selected:
+    if not selected and targets.get("ops_non_runtime_only") is True:
+        ops_ref = ops_source or targets.get("ops_source_ref") or targets.get("ops_source")
+        require(isinstance(ops_ref, str) and SHA.fullmatch(ops_ref),
+                "Ops source must be resolved exactly")
+        require(isinstance(board, str) and SHA.fullmatch(board),
+                "invalid reviewed Board identity")
+        require(not any(m.get("validation") == "yueops" for m in targets.get("matrix", [])),
+                "Ops non-runtime plan cannot build Ops images")
+        require(source is not None, "Ops source checkout missing")
+        if validation_only:
+            source_evidence.verify_signed_commit(source, ops_ref)
+            value["validation_only"] = True
+        else:
+            admit_signed_default_branch(source, ops_ref)
+            value["admission_rule"] = "signed-default-branch"
+        value.update(mode="none", non_runtime_only=True, source_revision=ops_ref,
+                     board_revision=board, ops_plan=None, validation_matrix=matrix)
+    elif selected:
         ops = selected[0]
         require(ops.get("repo") == "onesyue/yueops" and SHA.fullmatch(ops.get("ref", "")),
                 "Ops source must be resolved exactly")
@@ -145,10 +169,10 @@ def expand(targets, source, board, runner, capacity, shards, timing=None, weight
                     1 if isinstance(row.get("ops_role"), str)
                     and row["ops_role"].startswith("reference-")
                     else 4 if row.get("ops_role") else 3))
-    value["max_parallel"] = min(capacity, len(value["validation_matrix"]))
+    value["max_parallel"] = max(1, min(capacity, len(value["validation_matrix"])))
     if runner == "yue-local-release":
         value["max_parallel"] = 1
-    if source is not None and isinstance(value.get("source_revision"), str):
+    if value["mode"] != "none" and source is not None and isinstance(value.get("source_revision"), str):
         record = load_ops_skip_evidence(source, value["source_revision"])
         if record is not None:
             value["ops_skip_evidence"] = record
@@ -468,11 +492,21 @@ def join(value, evidence, validation_result, expected_sha, source=None, role_art
         require(source is not None, "validation_only join requires the source checkout")
         source_evidence.verify_signed_commit(source, value["source_revision"])
     verify_source_evidence(value, source)
-    if (value.get("mode") == "sharded"
+    if (value.get("mode") in ("sharded", "none")
             and value.get("admission_rule") == "signed-default-branch"):
         require(source is not None, "source checkout required")
         admit_signed_default_branch(source, value["source_revision"])
     require(value["admission_sha256"] == expected_sha, "plan job admission digest differs")
+    if (value.get("mode") == "none"
+            and value.get("non_runtime_only") is True
+            and value.get("validation_matrix") == []):
+        require(validation_result in ("skipped", "success"),
+                "selected validation matrix did not succeed")
+        return {"schema": 1, "status": "COMPLETE", "mode": "none",
+                "non_runtime_only": True,
+                "release_acceptance": not bool(value.get("validation_only", False)),
+                "admission_sha256": value["admission_sha256"],
+                "sharded_corpus_evaluated": False}
     require(validation_result == "success", "selected validation matrix did not succeed")
     if value["mode"] != "sharded":
         return {"schema": 1, "status": "VALIDATION_MATRIX_COMPLETE",
@@ -603,6 +637,7 @@ def _parse_args():
     expand_cli.add_argument("--capacity", type=int, required=True)
     expand_cli.add_argument("--shards", type=int, required=True)
     expand_cli.add_argument("--validation-only", action="store_true")
+    expand_cli.add_argument("--ops-source")
     for command in (create, expand_cli):
         command.add_argument("--timing", type=Path, help="计时文件 events.jsonl 或其所在目录。")
         command.add_argument("--weights", type=Path, help="模块耗时权重 JSON 文件，单位为毫秒，优先于计时文件。")
@@ -718,7 +753,8 @@ def _shard_command(args, report):
             result = expand(load_artifact(args.targets, artifacts), args.source, args.board,
                             args.runner, args.capacity, args.shards, timing=args.timing,
                             weights=optional_weights(args.weights, artifacts),
-                            validation_only=args.validation_only)
+                            validation_only=args.validation_only,
+                            ops_source=getattr(args, "ops_source", None))
             planned = result["ops_plan"]
             used_weights = result.get("ordinary_weights")
         if report is not None and planned is not None:

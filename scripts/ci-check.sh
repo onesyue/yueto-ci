@@ -70,10 +70,20 @@ fi
 base=""
 if [ "$repo" = yueops ]; then
   base=${CI_CHECK_MIGRATION_BASE:-}
+  base_source="CI_CHECK_MIGRATION_BASE"
   if [ -z "$base" ]; then
-    base=$(gh api --method GET "repos/onesyue/$repo/commits/$full_sha" --jq '.parents[0].sha // empty')
+    export YUETO_ROOT=${YUETO_ROOT:-$(dirname "$ROOT")}
+    if base=$(python3 "$ROOT/scripts/ci_check_ops_base.py" --root "$YUETO_ROOT" \
+         --candidate "$full_sha" --checkout "${YUEOPS_CHECKOUT:-}" 2>/dev/null) &&
+       [[ "$base" =~ ^[0-9a-f]{40}$ ]]; then
+      base_source="signed release.yaml"
+    else
+      base=$(gh api --method GET "repos/onesyue/$repo/commits/$full_sha" --jq '.parents[0].sha // empty')
+      base_source="first parent"
+    fi
   fi
   [[ "$base" =~ ^[0-9a-f]{40}$ ]] || fail 'migration base must be a full commit SHA'
+  echo "ci-check: migration_base=$base ($base_source)" >&2
 fi
 [ -z "$(git -C "$ROOT" status --porcelain --untracked-files=no)" ] || fail 'commit policy edits before validation'
 policy_sha=$(git -C "$ROOT" rev-parse HEAD)
@@ -163,6 +173,16 @@ sha, dest = sys.argv[1:]
 json.dump({'matrix': [], 'validation_matrix': [{'validation': 'yueops', 'repo': 'onesyue/yueops', 'ref': sha}],
            'has_builds': False}, open(dest, 'w'))
 PY
+if [ -f "$policy/scripts/ops-service-scope.py" ] &&
+   python3 "$policy/scripts/ops-service-scope.py" changed-paths \
+     --source "$source" --base "$base" > "$output/ops-changed-paths.txt" 2>/dev/null; then
+  python3 "$policy/scripts/ops-service-scope.py" filter-plan \
+    --dispatch yueops --source "$source" --base "$base" \
+    --paths "$output/ops-changed-paths.txt" \
+    --selection-output "$output/ops-selection-matrix.json" \
+    < "$output/targets.json" > "$output/targets.next.json"
+  mv -- "$output/targets.next.json" "$output/targets.json"
+fi
 python3 "$policy/scripts/pytest-shards.py" expand --targets "$output/targets.json" \
   --source "$source" --board "$board_sha" --runner ubuntu-24.04 --capacity 20 --shards 16 \
   --validation-only > "$output/admission.json" 2> "$output/planner.log"

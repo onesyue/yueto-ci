@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 
 from .collection import inspect_session, require_evidence_root, require_reference_join
-from .config import SKIP_BASELINE
+from .config import SHA, SKIP_BASELINE
 from .sharding import validate_plan
 from .skip_baseline import skip_baseline
 from .support import (
@@ -119,11 +119,38 @@ def envelope(value):
     require(value.get("identity") == workflow_identity(), "stale workflow admission")
     require(value.get("mode") in ("none", "legacy", "sharded"), "unknown admission mode")
     matrix = value.get("validation_matrix")
-    require(isinstance(matrix, list) and matrix, "missing selected validators")
+    non_runtime_only = value.get("non_runtime_only") is True
+    non_runtime_empty = (
+        value.get("mode") == "none"
+        and non_runtime_only
+        and isinstance(value.get("source_revision"), str)
+        and SHA.fullmatch(value["source_revision"]) is not None
+    )
+    require(isinstance(matrix, list) and (bool(matrix) or non_runtime_empty)
+            and all(isinstance(m, dict) for m in matrix),
+            "missing selected validators")
     ops = [m for m in matrix if m.get("validation") == "yueops"]
     if value["mode"] == "none":
         require(not ops and value.get("ops_plan") is None, "unexpected Ops selection")
+        if non_runtime_only:
+            require(isinstance(value.get("source_revision"), str)
+                    and SHA.fullmatch(value["source_revision"]) is not None
+                    and isinstance(value.get("board_revision"), str)
+                    and SHA.fullmatch(value["board_revision"]) is not None,
+                    "invalid non-runtime Ops admission")
+            require(value.get("validation_only") is None or value.get("validation_only") is True,
+                    "validation_only must be absent or true")
+            if value.get("validation_only") is True:
+                require(value.get("admission_rule") is None,
+                        "validation-only does not carry a release admission rule")
+            else:
+                require(value.get("admission_rule") == "signed-default-branch",
+                        "non-runtime release admission requires signed-default-branch")
+        else:
+            require(value.get("non_runtime_only") is None and value.get("source_revision") is None,
+                    "unexpected non-runtime marker or source revision")
     else:
+        require(value.get("non_runtime_only") is None, "unexpected non-runtime marker")
         require(all(m.get("ref") == value["source_revision"]
                     and m.get("repo") == "onesyue/yueops" for m in ops),
                 "Ops matrix source differs")

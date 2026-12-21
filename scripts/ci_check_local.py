@@ -88,6 +88,11 @@ def _matches(value: object, pattern: str) -> bool:
 
 def admitted_roles(value: dict) -> list[str]:
     """Keep the planner's role order and append the single controller-owned join."""
+    if (value.get('validation_only') is True
+            and value.get('mode') == 'none'
+            and value.get('non_runtime_only') is True
+            and value.get('validation_matrix') == []):
+        return []
     if value.get('validation_only') is not True or value.get('mode') != 'sharded':
         raise ValueError('local replay requires the signed validation-only sharded plan')
     matrix = value.get('validation_matrix')
@@ -154,6 +159,45 @@ def run(source: Path, board: Path, policy: Path, admission: Path, output: Path, 
     minimum_free = int(os.environ.get('CI_CHECK_MIN_FREE_BYTES', '0'))
     if minimum_free < 0:
         raise ValueError('minimum free disk space must not be negative')
+    if not expected_roles:
+        output.mkdir(parents=True, exist_ok=True)
+        evidence = output / 'evidence'
+        evidence.mkdir(exist_ok=True)
+        join_env = os.environ | {
+            'GITHUB_SHA': identity['policy_revision'],
+            'GITHUB_RUN_ID': identity['run_id'],
+            'GITHUB_RUN_ATTEMPT': identity['run_attempt'],
+            'GITHUB_REPOSITORY': 'onesyue/yueto-ci',
+            'RUNNER_OS': 'Linux',
+            'RUNNER_ARCH': 'X64',
+            'ImageVersion': 'yueops-ci-toolchain',
+        }
+        joined = subprocess.run(
+            [
+                sys.executable,
+                str(policy / 'scripts/pytest-shards.py'),
+                'join',
+                '--admission', str(admission),
+                '--source', str(source),
+                '--evidence', str(evidence),
+                '--validation-result', 'skipped',
+                '--expected-sha', value['admission_sha256'],
+            ],
+            env=join_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if joined.returncode != 0:
+            raise ValueError(f'non-runtime evidence join failed: {joined.stderr.strip()}')
+        (evidence / 'join.json').write_text(joined.stdout)
+        (output / 'execution.json').write_text(
+            json.dumps({'complete': True, 'roles': [], 'exit_codes': {}, 'non_runtime_only': True}) + '\n'
+        )
+        (output / 'failures.txt').write_text('')
+        print('ci-check: non-runtime-only signed commit verified; 0 container roles needed',
+              file=sys.stderr, flush=True)
+        return 0
     image = image_from_workflow()
     available = subprocess.run(['docker', 'image', 'inspect', image], stdout=subprocess.DEVNULL,
                                stderr=subprocess.DEVNULL, check=False)
