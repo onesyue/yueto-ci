@@ -441,8 +441,18 @@ class OpsServiceScopeTest(unittest.TestCase):
         manifest = scope.load_manifest()
         self.assertEqual(
             manifest["non_runtime_prefixes"],
-            ["docs/", ".claude/", "README.md", "scripts/ONEOFF-ARCHIVE-INDEX.json"],
+            [
+                "docs/",
+                ".claude/",
+                ".agents/",
+                ".grok/",
+                "README.md",
+                "AGENTS.md",
+                "CLAUDE.md",
+                "scripts/ONEOFF-ARCHIVE-INDEX.json",
+            ],
         )
+        self.assertNotIn("docs/runbook/cn-admission.md", manifest["owned"]["yueops-web"])
         for removed in (
             ".claude/skills/yueops-telegram/SKILL.md",
             "scripts/ONEOFF-ARCHIVE-INDEX.json",
@@ -451,13 +461,23 @@ class OpsServiceScopeTest(unittest.TestCase):
         only = [
             ["docs/README.md"],
             ["docs/runbook/future.md"],
+            ["docs/runbook/cn-admission.md"],
             [".claude/skills/yueops-telegram/SKILL.md"],
+            [".agents/skills/yueops-telegram/SKILL.md"],
+            [".grok/rules/ops.md"],
             ["README.md"],
+            ["AGENTS.md"],
+            ["CLAUDE.md"],
             ["scripts/ONEOFF-ARCHIVE-INDEX.json"],
             [
                 "docs/a.md",
+                "docs/runbook/cn-admission.md",
                 ".claude/skills/yueops-ai-support/SKILL.md",
+                ".agents/skills/yueops-ai-support/SKILL.md",
+                ".grok/settings.json",
                 "README.md",
+                "AGENTS.md",
+                "CLAUDE.md",
                 "scripts/ONEOFF-ARCHIVE-INDEX.json",
             ],
         ]
@@ -482,6 +502,12 @@ class OpsServiceScopeTest(unittest.TestCase):
         self.assertEqual(ops[0]["ops_services"], ["yue-bot"])
         self.assertEqual(
             scope.affected_services(["docs/runbook/cn-admission.md", "README.md"]),
+            [],
+        )
+        owned_wins = json.loads(json.dumps(manifest))
+        owned_wins["non_runtime_prefixes"].append("web/docs/")
+        self.assertEqual(
+            scope.affected_services(["web/docs/guide.md", "README.md"], owned_wins),
             ["yueops-web"],
         )
 

@@ -7,7 +7,6 @@
     "yueops-web": [
       "alembic/",
       "alembic.ini",
-      "docs/runbook/cn-admission.md",
       "frontend/",
       "qa/tests/console-knowledge-gap.spec.ts",
       "scripts/cn-admission.py",
@@ -33,7 +32,11 @@
   "non_runtime_prefixes": [
     "docs/",
     ".claude/",
+    ".agents/",
+    ".grok/",
     "README.md",
+    "AGENTS.md",
+    "CLAUDE.md",
     "scripts/ONEOFF-ARCHIVE-INDEX.json"
   ],
   "host_and_validation_files": [

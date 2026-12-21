@@ -697,6 +697,14 @@ class EvidenceProbeTest(unittest.TestCase):
             ("README.md", "docs/contract-facts.md"),
             (".github/workflows/weekly-vuln-sbom.yml", "scripts/install-verified-govulncheck.sh"),
             (".github/workflows/alert-chain-deadman.yml", "deadman/canonical/yueops-producer.json"),
+            (".quality/complexity-baseline.json", "scripts/complexity-ratchet.py"),
+            ("scripts/actions-retention.py", "scripts/ghcr-retention.py"),
+            (
+                "scripts/audit-workflow-hygiene.py",
+                "scripts/check_step_timeouts.py",
+                "scripts/ci-failure-clusters.py",
+                "scripts/merge-hygiene-audit.py",
+            ),
         ):
             with self.subTest(paths=paths):
                 self.compare = self.release_only(paths)

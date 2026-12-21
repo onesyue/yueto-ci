@@ -67,10 +67,18 @@ HOST_IMAGE_JOBS = frozenset({"plan", "validation-evidence", "validate-yueboard-e
 # tests/test_input_shadow_policy.py proves every entry stays post-validation.
 POST_VALIDATION_PATHS = frozenset({
     "README.md",
+    ".quality/complexity-baseline.json",
     "policy/weekly-vuln-scan-targets.json",
+    "scripts/actions-retention.py",
+    "scripts/audit-workflow-hygiene.py",
+    "scripts/check_step_timeouts.py",
+    "scripts/ci-failure-clusters.py",
+    "scripts/complexity-ratchet.py",
+    "scripts/ghcr-retention.py",
     "scripts/head_scan_policy.py",
     "scripts/install-verified-dart.sh",
     "scripts/install-verified-govulncheck.sh",
+    "scripts/merge-hygiene-audit.py",
     "scripts/plan-yueops-master-validate.py",
     "scripts/release_pr.py",
     "scripts/resolve-deployed-yueops-revision.py",
