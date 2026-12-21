@@ -89,18 +89,48 @@ def _control_blob(source, tree: dict, path: str) -> bytes:
     return source.blob(oid)
 
 
+def _tree_paths(tree: dict) -> list[str]:
+    for path in tree:
+        if (not isinstance(path, str) or "\x00" in path or
+                any(part in ("", ".", "..") for part in path.split("/"))):
+            raise Unknown("unsafe tree path")
+        path.encode("utf-8")  # LocalGit preserves undecodable bytes via surrogateescape.
+    return sorted(tree)
+
+
+def _check_source_links(tree: dict, paths: list[str], sources: list[str]) -> None:
+    # Git records a link itself, never its children. Match only prefixes of
+    # equal depth so a link *inside* a copied directory remains a normal row.
+    parents: dict[int, list[str]] = {}
+    for src in sources:
+        for parent in PurePosixPath(src).parents:
+            if parent.parts:
+                parents.setdefault(len(parent.parts), []).append(str(parent))
+    if parents:
+        for path in paths:
+            if tree[path][0] == "120000" and selected(path, parents.get(path.count("/") + 1, [])):
+                raise Unknown(f"build source traverses symlink {path}")
+
+
 def compute(source, rev: str, entry: dict, *, details: bool = False) -> dict:
     """Return the input fingerprint or an unknown reason.
 
-    Set details for diff() to retain control object IDs and context rows.
+    Set details to retain control object IDs, context rows and selection skips.
     These are never added to either hash or the default result.
     """
     result: dict = {"schema": SCHEMA, "service": entry["service"], "revision": rev}
     try:
         if entry.get("context", ".") != ".":
             raise Unknown(f"non-root build context {entry.get('context')!r} is not modelled")
-        dockerfile = _clean(entry["dockerfile"])
-        tree = source.entries(rev)
+        path = entry.get("dockerfile")
+        if (not isinstance(path, str) or not path.strip() or path.startswith("/") or
+                ".." in path.split("/") or "\x00" in path):
+            raise Unknown("unsafe Dockerfile path")
+        dockerfile = _clean(path)
+        # Reject duplicate API paths before they collapse into a last-wins map.
+        tree = (source.entries(rev, strict=True) if isinstance(source, GitHubTree)
+                else source.entries(rev))
+        paths = _tree_paths(tree)
         if dockerfile not in tree:
             raise Unknown(f"{dockerfile} not present at {rev[:12]}")
         facts = parse_dockerfile(_control_blob(source, tree, dockerfile).decode("utf-8"))
@@ -113,31 +143,22 @@ def compute(source, rev: str, entry: dict, *, details: bool = False) -> dict:
         if ignore_path:
             rules = IgnoreRules.parse(_control_blob(source, tree, ignore_path).decode("utf-8"))
         docker_dir = dockerfile.rpartition("/")[0]
-        dead = sorted(
-            p for p in tree
+        dead = [
+            p for p in paths
             if p.rpartition("/")[0] == docker_dir and p.rsplit("/", 1)[-1] == ".dockerignore"
             and p != ignore_path
-        )
-        attributes = sorted(p for p in tree if p.rsplit("/", 1)[-1] == ".gitattributes")
+        ]
+        attributes = [p for p in paths if p.rsplit("/", 1)[-1] == ".gitattributes"]
         for attr in attributes:
             if re.search(rb"(^|\s)filter=", _control_blob(source, tree, attr)):
                 raise Unknown(f"{attr} declares a checkout filter")
-        # Git records the link itself, but never lists its target's children
-        # under the link path. A second valid COPY could mask that omission.
-        for src in facts.sources:
-            for parent in PurePosixPath(src).parents:
-                path = str(parent)
-                if path in tree and tree[path][0] == "120000" and not rules.ignored(path):
-                    raise Unknown(f"build source traverses symlink {path}")
-        files = sorted(
-            [path, tree[path][0], tree[path][2]]
-            for path in tree
-            if selected(path, facts.sources) and not rules.ignored(path)
-        )
+        _check_source_links(tree, paths, facts.sources)
         scope = _ui_scope(entry)
+
+        def in_unit(path: str) -> bool:
+            return scope is None or _ui_units().path_in_unit(path, scope, dockerfile)
+
         if scope is not None:
-            def in_unit(path: str) -> bool:
-                return _ui_units().path_in_unit(path, scope, dockerfile)
             escaped = sorted(
                 src for src in set(facts.sources)
                 if not (src == scope or src.startswith(scope + "/"))
@@ -146,18 +167,28 @@ def compute(source, rev: str, entry: dict, *, details: bool = False) -> dict:
                 raise Unknown(
                     f"{entry['service']} build inputs escape {scope}: {', '.join(escaped[:6])}"
                 )
-            files = [row for row in files if in_unit(row[0])]
             attributes = [path for path in attributes if in_unit(path)]
             dead = [path for path in dead if in_unit(path)]
             if ignore_path and not in_unit(ignore_path):
                 ignore_path = ""
-        context_rows = sorted(
-            [path, mode, oid]
-            for path, (mode, kind, oid) in tree.items()
-            if kind in ("blob", "commit") and not rules.ignored(path)
-        )
-        if scope is not None:
-            context_rows = [row for row in context_rows if in_unit(row[0])]
+        files, context_rows, skipped = [], [], []
+        for path in paths:
+            if not in_unit(path):
+                reason = "outside_scope"
+            elif rules.ignored(path):
+                reason = "ignored"
+            else:
+                mode, kind, oid = tree[path]
+                if kind in ("blob", "commit"):
+                    context_rows.append([path, mode, oid])
+                if selected(path, facts.sources):
+                    files.append([path, mode, oid])
+                    continue
+                reason = "not_selected"
+            if details:
+                skipped.append({"path": path, "reason": reason})
+        if details:
+            result["skipped"] = skipped
         context_tree = _digest(context_rows)
         if not files:
             raise Unknown("no build-context file selected (scan floor)")
@@ -281,7 +312,7 @@ def changed_paths(base: dict, head: dict) -> list[str]:
     return sorted(p for p in a.keys() | b.keys() if a.get(p) != b.get(p))
 
 
-def explain(snapshot: dict) -> dict:
+def explain(snapshot: dict, *, diagnostics: bool = False) -> dict:
     """Summarize a compute() result without file contents or ARG defaults."""
     fields = (
         "schema", "service", "revision", "fingerprint", "context_tree", "unknown",
@@ -291,6 +322,12 @@ def explain(snapshot: dict) -> dict:
     summary = {key: snapshot[key] for key in fields if key in snapshot}
     if "build_args" in snapshot:
         summary["build_arg_names"] = [name for name, _ in snapshot["build_args"]]
+    if diagnostics and "skipped" in snapshot:
+        summary["files"] = [
+            {"path": path, "mode": mode, "oid": oid}
+            for path, mode, oid in snapshot.get("files", [])
+        ]
+        summary["skipped"] = snapshot["skipped"]
     return summary
 
 
@@ -306,13 +343,13 @@ def _file_diff(before: list, after: list) -> dict:
     }
 
 
-def diff(base: dict, head: dict) -> dict:
+def diff(base: dict, head: dict, *, diagnostics: bool = False) -> dict:
     """Explain both COPY-scoped comparison and context-only reuse misses."""
     inputs = compare(base, head)
     reasons = []
     result = {
         "inputs": inputs, "context": "unknown", "reasons": reasons,
-        "base": explain(base), "head": explain(head),
+        "base": explain(base, diagnostics=diagnostics), "head": explain(head, diagnostics=diagnostics),
     }
     if inputs == "unknown":
         reasons.append("unknown")
@@ -562,7 +599,10 @@ def main(argv: list[str] | None = None) -> int:
                         help="recompute the committed input and context keys in reverse tree order")
     parser.add_argument("--diagnose-strays", action="store_true",
                         help="classify untracked and Git-ignored paths using committed build rules")
-    parser.add_argument("--json", action="store_true", help="emit one JSON object")
+    parser.add_argument(
+        "--json", action="store_true",
+        help="include sorted COPY/ADD/bind files and skip reasons in JSON; controls are in metadata",
+    )
     args = parser.parse_args(argv)
     audit = args.verify_cache_key or args.diagnose_strays
     if audit and args.base is not None:
@@ -589,11 +629,11 @@ def main(argv: list[str] | None = None) -> int:
         report, code = inspect_local(args.repo, args.head, entry,
                                      verify=args.verify_cache_key, strays=args.diagnose_strays)
     elif args.base is None:
-        report = explain(snapshot(args.head))
+        report = explain(snapshot(args.head), diagnostics=args.json)
         code = 3 if "unknown" in report else 0
     else:
         head = snapshot(args.head)
-        report = diff(snapshot(args.base), head)
+        report = diff(snapshot(args.base), head, diagnostics=args.json)
         code = 3 if report["inputs"] == "unknown" else int(bool(report["reasons"]))
     if args.json:
         print(json.dumps(report, indent=2, sort_keys=True))

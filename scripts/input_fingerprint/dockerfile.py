@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Iterator
 
 from .constants import PINNED_IMAGE, Unknown
 from .ignore import _clean, _pattern_regex
@@ -79,28 +80,76 @@ def _split_args(rest: str) -> list[str]:
             raise Unknown("unparseable JSON-form instruction") from exc
         if not all(isinstance(v, str) for v in values):
             raise Unknown("non-string JSON-form argument")
-        if any(not v or "\x00" in v for v in values):
+        if any(not v or "\x00" in v or re.search(r"[\ud800-\udfff]", v) for v in values):
             raise Unknown("empty or invalid JSON-form argument")
         return values
     return rest.split()
 
 
-def _copy_args(rest: str) -> tuple[dict[str, str], list[str]]:
+def _copy_args(instr: str, rest: str) -> tuple[dict[str, str], list[str]]:
     # Flags precede the entire operand list, including a JSON array. Never
     # reinterpret a literal "--..." inside that array as an option.
     flags = {}
+    valued = {"--chown", "--chmod", "--exclude", "--from" if instr == "COPY" else "--checksum"}
+    boolean = {"--link", "--parents"} if instr == "COPY" else {"--link", "--keep-git-dir", "--unpack"}
     while rest.startswith("--"):
         flag, *tail = rest.split(None, 1)
         rest = tail[0] if tail else ""
         if flag == "--":
             break
-        name, _, value = flag.partition("=")
-        if name in ("--from", "--checksum", "--chown", "--chmod") and not value:
-            raise Unknown(f"{name} without a value")
-        if name == "--from" and name in flags:
-            raise Unknown("duplicate --from")
+        name, sep, value = flag.partition("=")
+        if name in flags and name != "--exclude":
+            raise Unknown(f"duplicate {name}")
+        if name in valued:
+            if not value:
+                raise Unknown(f"{name} without a value")
+        elif name in boolean:
+            if sep and value.lower() not in ("true", "false", "1", "0"):
+                raise Unknown(f"invalid {name} value")
+        else:
+            raise Unknown(f"unsupported {instr} flag")
         flags[name] = value
     return flags, _split_args(rest)
+
+
+def _context_source(src: str) -> str:
+    # A leading slash anchors COPY at the context root. Strip it before
+    # cleaning so that attempts to walk above that root remain visible.
+    source = _clean(src.lstrip("/"))
+    if source == ".." or source.startswith("../"):
+        raise Unknown("build source escapes the build context")
+    _source_regex(source)  # Validate even if another COPY matches every path.
+    return source
+
+
+def _mount_options(rest: str) -> Iterator[dict[str, str]]:
+    """Read RUN flags only, leaving the shell command untouched."""
+    while rest.startswith("--"):
+        flag, *tail = rest.split(None, 1)
+        rest = tail[0] if tail else ""
+        if flag == "--":
+            break
+        # Splitting a quoted/escaped flag could hide a subsequent bind mount.
+        if any(ch in flag for ch in "\"'\\`"):
+            raise Unknown("quoted or escaped RUN flag is not modelled")
+        name, _, spec = flag.partition("=")
+        if name != "--mount":
+            continue
+        if not rest:
+            raise Unknown("RUN mount without a command")
+        opts = {}
+        for field in spec.split(","):
+            key, _, value = field.partition("=")
+            key = {"src": "source", "dst": "target", "destination": "target"}.get(key, key)
+            if not key or key in opts or (key in ("type", "source", "from", "target") and not value):
+                raise Unknown("malformed or duplicate RUN mount option")
+            opts[key] = value
+        kind = opts.get("type", "bind")
+        if kind not in ("bind", "cache", "tmpfs", "secret", "ssh"):
+            raise Unknown("unsupported RUN mount type")
+        if kind == "bind" and not opts.get("target"):
+            raise Unknown("bind mount without a target")
+        yield opts
 
 
 def parse_dockerfile(text: str) -> DockerfileFacts:
@@ -160,7 +209,7 @@ def parse_dockerfile(text: str) -> DockerfileFacts:
                     continue
                 facts.build_args.append([name, default if sep else None])
         elif instr in ("COPY", "ADD"):
-            flags, operands = _copy_args(rest)
+            flags, operands = _copy_args(instr, rest)
             if len(operands) < 2:
                 facts.problems.append(f"{instr} with fewer than two operands")
                 continue
@@ -189,21 +238,18 @@ def parse_dockerfile(text: str) -> DockerfileFacts:
                 if "$" in src:
                     facts.problems.append(f"{instr} source uses a variable: {src}")
                     continue
-                source = _clean(src)
-                _source_regex(source)  # Validate even when an earlier COPY matches every path.
-                facts.sources.append(source)
+                facts.sources.append(_context_source(src))
         elif instr == "RUN":
-            for m in re.finditer(r"--mount=(\S+)", rest):
-                opts = {kv.partition("=")[0]: kv.partition("=")[2] for kv in m.group(1).split(",")}
+            for opts in _mount_options(rest):
                 kind = opts.get("type", "bind")
                 if kind == "bind":
                     if opts.get("from"):
                         continue
-                    src = opts.get("source", opts.get("src", "."))
+                    src = opts.get("source", ".")
                     if "$" in src:
                         facts.problems.append(f"bind mount source uses a variable: {src}")
                     else:
-                        facts.sources.append(_clean(src))
+                        facts.sources.append(_context_source(src))
                 elif kind == "secret":
                     facts.problems.append("RUN secret mount is an unfingerprinted input")
         elif instr == "ONBUILD" and re.search(r"\b(COPY|ADD)\b", rest, re.IGNORECASE):

@@ -314,6 +314,77 @@ class FingerprintTest(unittest.TestCase):
         self.commit()
         self.assertIn("unknown", self.cli("--verify-cache-key", "--diagnose-strays", code=3))
 
+    def test_json_contributions_and_skips_are_sorted_and_separate_from_hashes(self) -> None:
+        self.write("Dockerfile", "FROM scratch\nARG TOKEN=private-default\nCOPY src /app\n")
+        self.write(".dockerignore", "**/*.tmp\n!src/keep.tmp\n")
+        self.write("src/z.tmp", "ignored")
+        self.write("src/keep.tmp", "private-content")
+        head = self.commit()
+        plain = fp.compute(self.source, head, ENTRY)
+        self.assertNotIn("skipped", plain)
+        report = self.cli()
+        for key in ("fingerprint", "context_tree"):
+            self.assertEqual(report[key], plain[key])
+        self.assertEqual(report["files"], [
+            {"path": path, "mode": "100644", "oid": self.git("rev-parse", f"HEAD:{path}")}
+            for path in ("src/file", "src/keep.tmp", "src/old")
+        ])
+        self.assertEqual(report["skipped"], [
+            {"path": ".dockerignore", "reason": "not_selected"},
+            {"path": "Dockerfile", "reason": "not_selected"},
+            {"path": "other", "reason": "not_selected"},
+            {"path": "src/z.tmp", "reason": "ignored"},
+        ])
+        self.assertNotIn("private-", json.dumps(report))
+        text = self.run_cli()
+        self.assertEqual(text.returncode, 0)
+        self.assertNotIn("\nfiles:", text.stdout)
+        self.assertNotIn("\nskipped:", text.stdout)
+        diff = self.cli("--base", self.base, code=1)
+        self.assertEqual(diff["head"], report)
+        self.assertEqual(diff["files"]["added"], ["src/keep.tmp"])
+        self.assertEqual(diff["base"]["file_count"], len(diff["base"]["files"]))
+
+    def test_tree_iteration_order_and_hash_seed_do_not_affect_diagnostics(self) -> None:
+        self.write("Dockerfile", DOCKERFILE + "COPY src/file other /also/\n")
+        self.write("src/z", "z")
+        self.write("a.tmp", "ignored")
+        rev = self.commit()
+        tree = self.source.entries(rev)
+        baseline = fp.compute(self.source, rev, ENTRY, details=True)
+        with patch.object(self.source, "entries", return_value=dict(reversed(tree.items()))):
+            self.assertEqual(fp.compute(self.source, rev, ENTRY, details=True), baseline)
+        self.env["PYTHONHASHSEED"] = "1"
+        first = self.run_cli("--json")
+        self.assertEqual(first.returncode, 0)
+        self.env["PYTHONHASHSEED"] = "13"
+        self.assertEqual(first.stdout, self.run_cli("--json").stdout)
+        self.assertEqual([row["path"] for row in json.loads(first.stdout)["files"]],
+                         ["other", "src/file", "src/old", "src/z"])
+
+    def test_empty_selection_explains_skips_without_a_partial_hash(self) -> None:
+        self.write(".dockerignore", "src/\n")
+        self.commit()
+        report = self.cli(code=3)
+        self.assertIn("scan floor", report["unknown"])
+        self.assertNotIn("fingerprint", report)
+        self.assertEqual(report["files"], [])
+        self.assertIn({"path": "src/file", "reason": "ignored"}, report["skipped"])
+
+    def test_duplicate_api_paths_are_unknown_in_either_order(self) -> None:
+        api = fp.GitHubTree("example/offline", "unused")
+        rows = [
+            {"path": path, "mode": mode, "type": kind, "sha": oid}
+            for path, (mode, kind, oid) in self.source.entries(self.base).items()
+        ]
+        rows.append({"path": "src/file", "mode": "100644", "type": "blob", "sha": "a" * 40})
+        with patch.object(api, "blob", side_effect=self.source.blob):
+            for order in (rows, rows[::-1]):
+                with patch.object(api, "_get", return_value={"truncated": False, "tree": order}):
+                    result = fp.compute(api, self.base, ENTRY)
+                self.assertIn("duplicate", result.get("unknown", ""))
+                self.assertNotIn("fingerprint", result)
+
     def test_file_diff_distinguishes_content_mode_and_membership(self) -> None:
         oid = self.git("rev-parse", "HEAD:src/file")
         self.git("update-index", "--cacheinfo", f"120000,{oid},src/file")
@@ -386,6 +457,41 @@ class FingerprintTest(unittest.TestCase):
                 self.assertIn("symlink", result["unknown"])
                 self.assertNotIn("fingerprint", result)
 
+    def test_dangling_links_contribute_only_their_committed_mode_and_oid(self) -> None:
+        self.write("src/link", "../../missing-outside")
+        oid = self.git("rev-parse", ":src/link")
+        self.git("update-index", "--cacheinfo", f"120000,{oid},src/link")
+        self.commit()
+        report = self.cli()
+        self.assertIn({"path": "src/link", "mode": "120000", "oid": oid}, report["files"])
+        self.assertNotIn("missing-outside", json.dumps(report))
+
+    def test_globs_and_ignore_rules_cannot_hide_traversal_through_a_link(self) -> None:
+        self.write("aliases/link", "../src")
+        oid = self.git("rev-parse", ":aliases/link")
+        self.git("update-index", "--cacheinfo", f"120000,{oid},aliases/link")
+        self.write(".dockerignore", "aliases/\n!aliases/link/file\n")
+        for source in ("aliases/link/file", "aliases/l*/file", "*/link/file"):
+            with self.subTest(source=source):
+                self.write("Dockerfile", DOCKERFILE + f"COPY {source} /etc/\n")
+                result = fp.compute(self.source, self.commit(), ENTRY)
+                self.assertIn("symlink aliases/link", result["unknown"])
+                self.assertNotIn("fingerprint", result)
+
+    def test_unsafe_control_or_tree_paths_are_unknown(self) -> None:
+        for path in ("/Dockerfile", "../Dockerfile", "link/../Dockerfile"):
+            with self.subTest(dockerfile=path):
+                result = fp.compute(self.source, self.base, {**ENTRY, "dockerfile": path})
+                self.assertIn("unknown", result)
+        tree = self.source.entries(self.base)
+        for path in ("src/../../escape", "/abs", "src//file", "src/./file"):
+            with self.subTest(path=path), patch.object(
+                self.source, "entries", return_value={**tree, path: tree["other"]}
+            ):
+                result = fp.compute(self.source, self.base, ENTRY)
+                self.assertIn("unsafe tree path", result["unknown"])
+                self.assertNotIn("context_tree", result)
+
     def test_bad_control_bytes_and_patterns_are_unknown(self) -> None:
         for path, data in (
             (".dockerignore", b"[z-a]"),
@@ -432,6 +538,19 @@ class FingerprintParserTest(unittest.TestCase):
         self.assertFalse(rules.ignored("dir/a.txt"))
         self.assertTrue(rules.ignored("a.txt.bak"))
 
+    def test_ignore_negation_after_path_cleanup_and_escaped_literals(self) -> None:
+        for pattern in ("./!keep", "/!keep", "tmp/../!keep"):
+            with self.subTest(pattern=pattern):
+                rules = IgnoreRules.parse(f"**\n{pattern}\n!!literal\n")
+                self.assertFalse(rules.ignored("keep/file"))
+                self.assertFalse(rules.ignored("!literal"))
+                self.assertTrue(rules.ignored("!keep"))
+        self.assertTrue(IgnoreRules.parse(r"\!keep").ignored("!keep"))
+        self.assertTrue(IgnoreRules.parse(r"file[a-bc-d\-]").ignored("file-"))
+        for pattern in ("./!", "[a-b-c]", "[a--b]"):
+            with self.subTest(pattern=pattern), self.assertRaisesRegex(Unknown, "ignore line 2"):
+                IgnoreRules.parse("valid\n" + pattern)
+
     def test_invalid_rules_do_not_escape_as_regex_errors(self) -> None:
         for pattern in ("!", "!  ", "[", "[]", "[z-a]", "bad\\", "x\x00y"):
             with self.subTest(pattern=pattern), self.assertRaises(Unknown):
@@ -452,6 +571,21 @@ class FingerprintParserTest(unittest.TestCase):
         self.assertFalse(facts.problems)
         self.assertEqual(facts.sources, ["src"])
 
+    def test_mounts_are_read_before_the_shell_command_and_never_partially(self) -> None:
+        facts = parse_dockerfile(
+            DOCKERFILE + "RUN --mount=type=cache,target=/cache "
+            "--mount=type=bind,src=tools,dst=/t,ro make\n"
+        )
+        self.assertEqual(facts.sources, ["src", "tools"])
+        for flags in (
+            '--mount=type=cache,target="/a b" --mount=type=bind,src=tools,target=/t',
+            '--mount=target=/t,src="foo bar"',
+            r"--mount=target=/t,src=foo\ bar",
+            "--mount=type=bnd,source=tools,target=/t",
+        ):
+            with self.subTest(flags=flags), self.assertRaises(Unknown):
+                parse_dockerfile(DOCKERFILE + f"RUN {flags} make\n")
+
     def test_malformed_dockerfiles_cannot_leave_usable_partial_inputs(self) -> None:
         for text in (
             "COPY . /app",
@@ -466,6 +600,18 @@ class FingerprintParserTest(unittest.TestCase):
             DOCKERFILE + "COPY [bad /app",
             DOCKERFILE + "COPY src/[bad /app",
             DOCKERFILE + "COPY only",
+            DOCKERFILE + "COPY ../escape /out",
+            DOCKERFILE + 'ADD ["dir/../../escape", "/out"]',
+            DOCKERFILE + "COPY /../../escape /out",
+            DOCKERFILE + "RUN --mount=type=bind,src=../escape,target=/x true",
+            DOCKERFILE + "RUN --mount=source=src/[bad,target=/x true",
+            DOCKERFILE + "RUN --mount=type=bind,src=,target=/x true",
+            DOCKERFILE + "RUN --mount=src=a,source=b,target=/x true",
+            DOCKERFILE + "RUN --mount= true",
+            DOCKERFILE + "COPY src/[a-b-c] /out",
+            DOCKERFILE + "COPY --unknown=1 src /out",
+            DOCKERFILE + "COPY --chmod=644 --chmod=600 src /out",
+            DOCKERFILE + r'COPY ["\ud800", "/out"]',
         ):
             with self.subTest(text=text):
                 try:

@@ -24,6 +24,16 @@ def _clean(pattern: str) -> str:
     return "/".join(parts) or "."
 
 
+def _class_char(pattern: str, i: int) -> tuple[str, int]:
+    if i == len(pattern) or pattern[i] in "-]":
+        raise Unknown("invalid glob range")
+    if pattern[i] == "\\":
+        i += 1
+        if i == len(pattern):
+            raise Unknown("trailing escape in character class")
+    return re.escape(pattern[i]), i + 1
+
+
 def _pattern_regex(pattern: str, *, recursive: bool = True) -> re.Pattern[str]:
     """Translate Unix globs. Only ignore rules give ** recursive semantics."""
     # Moby matches a leading ** followed by a literal suffix at any depth.
@@ -61,18 +71,14 @@ def _pattern_regex(pattern: str, *, recursive: bool = True) -> re.Pattern[str]:
                 i += 1
             start = i
             while i < len(pattern) and pattern[i] != "]":
-                if pattern[i] == "\\":
+                # Consume a complete range. Python re accepts a second
+                # unescaped dash in [a-b-c] as a literal, unlike Go globs.
+                char, i = _class_char(pattern, i)
+                out += char
+                if pattern.startswith("-", i):
                     i += 1
-                    if i == len(pattern):
-                        raise Unknown("trailing escape in character class")
-                    out += re.escape(pattern[i])
-                elif pattern[i] == "-":
-                    if i == start or pattern.startswith("]", i + 1):
-                        raise Unknown("invalid glob range")
-                    out += "-"
-                else:
-                    out += re.escape(pattern[i])
-                i += 1
+                    end, i = _class_char(pattern, i)
+                    out += "-" + end
             if i == start or i == len(pattern):
                 raise Unknown("empty or unterminated glob character class")
             out += "]"
@@ -108,6 +114,13 @@ class IgnoreRules:
                 if not line:
                     raise Unknown(f"ignore line {number}: empty negation")
             cleaned = _clean(line)
+            # Path cleanup can expose the matcher's leading ! (e.g. ./!keep).
+            # An explicit !!name already denotes the literal path !name.
+            if not negate and cleaned.startswith("!"):
+                negate = True
+                cleaned = cleaned[1:].strip()
+                if not cleaned:
+                    raise Unknown(f"ignore line {number}: empty negation")
             if cleaned == ".":
                 continue
             try:
