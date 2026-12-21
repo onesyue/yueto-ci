@@ -293,7 +293,8 @@ def validate_yuelink_trust(root: Path, contract: dict) -> None:
         "this.pubKeyB64 = kClientConfigCurrentPubKeyB64",
         "json['key_id'] != kClientConfigCurrentKeyId",
         "SignedJson.verify(json, pubKeyB64: pubKeyB64)",
-        "client config rollback or equivocation",
+        "ClientConfigResult.staleVersion",
+        "ClientConfigResult.versionConflict",
     ], "YueLink client config verifier")
     for rel in (
         "lib/infrastructure/transport/roster_loader.dart",

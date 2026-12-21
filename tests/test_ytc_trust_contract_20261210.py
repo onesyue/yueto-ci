@@ -53,7 +53,8 @@ def yuelink_files(roster: str = KEYS["roster"], config_key_id: str = "client-con
             "this.pubKeyB64 = kClientConfigCurrentPubKeyB64,\n"
             "if (json['key_id'] != kClientConfigCurrentKeyId) {}\n"
             "final payload = await SignedJson.verify(json, pubKeyB64: pubKeyB64);\n"
-            "throw const FormatException('client config rollback or equivocation');\n"
+            "throw const _RejectedConfig(ClientConfigResult.staleVersion);\n"
+            "throw const _RejectedConfig(ClientConfigResult.versionConflict);\n"
         ),
         "lib/infrastructure/transport/roster_loader.dart": "pubKeyB64 ?? kRosterPubKeyB64;\n",
         "lib/infrastructure/transport/site_roster_loader.dart": "pubKeyB64 ?? kRosterPubKeyB64;\n",
