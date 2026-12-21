@@ -6,7 +6,6 @@ import tempfile
 import unittest
 from pathlib import Path
 
-
 ROOT = Path(__file__).resolve().parents[1]
 HELPER = ROOT / 'scripts/lib/apt-mirror-fallback.sh'
 NODE = ROOT / 'scripts/ops-validation-node.sh'
@@ -176,6 +175,8 @@ exit "${APT_EXIT:-0}"
             env=self.environment(**extra),
             capture_output=True,
             text=True,
+            timeout=15,
+            check=False,
         )
 
     def text(self, path):
@@ -232,7 +233,19 @@ exit "${APT_EXIT:-0}"
 
     def test_probe_success_update_failure_fails_the_helper(self):
         result = self.run_helper(CURL_EXIT='0', APT_EXIT='100')
-        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.returncode, 100)
+
+    def test_update_deadline_applies_to_root_and_sudo_on_both_paths(self):
+        self.executable(self.bin / 'timeout', """\
+[ "$1 $2 $3 $4" = "-k 10s 300s $YUETO_APT_GET" ] || exit 98
+exit 124
+""")
+        for uid, probe in (('0', '0'), ('1001', '1')):
+            with self.subTest(uid=uid):
+                result = self.run_helper(FAKE_UID=uid, CURL_EXIT=probe)
+                self.assertEqual(result.returncode, 124)
+                self.assertIn('apt-get update timed out', result.stderr)
+                self.assertFalse(self.apt_log.exists())
 
     def test_probe_failure_rewrites_only_ubuntu_archive_hosts(self):
         for uid, label in (('0', 'root'), ('1001', 'sudo')):
@@ -290,6 +303,8 @@ exit "${APT_EXIT:-0}"
     def test_rejects_missing_or_unsafe_codename_before_probe(self):
         cases = (
             ('missing', None, 'OS release file is missing'),
+            ('no field', 'NAME=Ubuntu\n', 'unsupported VERSION_CODENAME'),
+            ('substitution', 'VERSION_CODENAME=$(printf noble)\n', 'unsupported VERSION_CODENAME'),
             ('empty', 'VERSION_CODENAME=\n', 'unsupported VERSION_CODENAME'),
             ('capital', 'VERSION_CODENAME="Noble"\n', 'unsupported VERSION_CODENAME'),
             ('digits', 'VERSION_CODENAME=24\n', 'unsupported VERSION_CODENAME'),
@@ -303,7 +318,7 @@ exit "${APT_EXIT:-0}"
                 else:
                     self.os_release.write_text(body)
                 before = (self.sources / 'sources.list').read_text()
-                result = self.run_helper()
+                result = self.run_helper(VERSION_CODENAME='jammy')
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(message, result.stderr)
                 self.assertNotIn('::notice::', result.stdout)
@@ -311,6 +326,53 @@ exit "${APT_EXIT:-0}"
                 self.assertFalse(self.curl_log.exists())
                 self.assertFalse(self.apt_log.exists())
         self.write_os('jammy')
+
+    def test_reads_quoted_codename_without_executing_release_file(self):
+        for value in ('"noble"', "'noble'"):
+            with self.subTest(value=value):
+                self.os_release.write_text(f'exit 42\nVERSION_CODENAME={value}')
+                result = self.run_helper(CURL_EXIT='0')
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.text(self.curl_log).strip(), PROBE.format(codename='noble'))
+
+    def test_rejects_unsafe_source_roots_before_writing(self):
+        linked = self.root / 'linked'
+        linked.symlink_to(self.sources)
+        for path in (str(self.root / 'missing'), f'{linked}//', f'{linked}/.',
+                     f'{self.sources}/../apt'):
+            with self.subTest(path=path):
+                result = self.run_helper(YUETO_APT_SOURCES_DIR=path)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual((self.sources / 'sources.list').read_text(), LIST_BEFORE)
+                self.assertFalse(self.apt_log.exists())
+
+    def test_rejects_linked_drop_in_directory_before_any_rewrite(self):
+        listed = self.sources / 'sources.list.d'
+        outside = self.root / 'external'
+        listed.rename(outside)
+        (outside / 'extra.list').write_text(UNTOUCHED)
+        for target in (outside, self.root / 'missing'):
+            with self.subTest(target=target):
+                listed.symlink_to(target)
+                result = self.run_helper()
+                listed.unlink()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('sources.list.d', result.stderr)
+                self.assertEqual((self.sources / 'sources.list').read_text(), LIST_BEFORE)
+                self.assertEqual((outside / 'extra.list').read_text(), UNTOUCHED)
+                self.assertEqual((outside / 'ubuntu.sources').read_text(), SOURCES_BEFORE)
+                self.assertFalse(self.apt_log.exists())
+
+    def test_read_or_write_error_cleans_up_and_stops_before_update(self):
+        for tool in ('cmp', 'tee'):
+            with self.subTest(tool=tool):
+                self.executable(self.bin / tool, 'exit 2\n')
+                result = self.run_helper()
+                (self.bin / tool).unlink()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual((self.sources / 'sources.list').read_text(), LIST_BEFORE)
+                self.assertFalse(list(self.root.glob('apt-mirror-fallback.*')))
+                self.assertFalse(self.apt_log.exists())
 
     def test_skips_symlink_sources_and_still_updates_when_nothing_changes(self):
         real = self.root / 'real-apt'
@@ -355,6 +417,8 @@ exit "${APT_EXIT:-0}"
                     env=self.environment(**extra),
                     capture_output=True,
                     text=True,
+                    timeout=15,
+                    check=False,
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
                 lines = self.text(self.order_log).splitlines()
@@ -385,6 +449,8 @@ exit "${APT_EXIT:-0}"
             env=self.environment(FAKE_UID='0', CURL_EXIT='1', INSTALL_EXIT='17'),
             capture_output=True,
             text=True,
+            timeout=15,
+            check=False,
         )
         self.assertEqual(failed.returncode, 17)
         failed_lines = self.text(self.order_log).splitlines()
@@ -401,6 +467,8 @@ exit "${APT_EXIT:-0}"
             env=self.environment(FAKE_UID='0', CURL_EXIT='1'),
             capture_output=True,
             text=True,
+            timeout=15,
+            check=False,
         )
         self.assertNotEqual(missing.returncode, 0)
         self.assertIn('apt-mirror-fallback.sh', missing.stderr)
@@ -412,6 +480,8 @@ exit "${APT_EXIT:-0}"
             env=self.environment(FAKE_UID='1001', SUDO_EXIT='1'),
             capture_output=True,
             text=True,
+            timeout=15,
+            check=False,
         )
         self.assertEqual(unprivileged.returncode, 0, unprivileged.stderr)
         plain = self.text(self.order_log).splitlines()
