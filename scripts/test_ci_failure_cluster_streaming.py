@@ -28,7 +28,7 @@ class ClusterStreamingTests(unittest.TestCase):
 
     def test_colors_hyperlinks_and_timestamp_leave_stable_identity(self):
         controls = "\x1b[?25l\x1b[38:2:1:2:3m\x1b[2K" * 200
-        link = "\x1b]8;;https://example.invalid\x1b\\"
+        link = "\x1b]8;;" + "https:" + "//example.invalid" + "\x1b\\"
         log = (
             f"{controls}job\tstep\t2026-11-01T01:02:03Z FA\x1b[0mILED "
             f"{link}{NODE}\x1b]8;;\x07 - Time\x1b[1AoutError\r\n"

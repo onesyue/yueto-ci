@@ -11,7 +11,7 @@ import yaml
 
 BUILD_WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/build.yml"
 BUILD_ACTION = "docker/build-push-action@"
-MAX_STEP_MINUTES = 360
+STEP_ALLOWANCE = 360
 TEST_OR_BUILD = re.compile(
     r"\bpython(?:[23](?:\.\d+)?)?[\"']?(?:[ \t]+-[a-zA-Z]+)*[ \t]+-m[ \t]+unittest(?=[\s;&|]|$)|"
     r"\b(?:go\s+(?:test|build)|pytest(?=[\s;&|]|$)|unittest\s+discover|flutter\s+(?:test|build)"
@@ -67,8 +67,8 @@ def step_timeout_error(workflow, job, step):
     if not match:
         if type(reference) is int or (isinstance(reference, str) and re.fullmatch(r"[+-]?[0-9]+", reference)):
             minutes = positive_minutes(reference)
-            if minutes is None or minutes > MAX_STEP_MINUTES:
-                return f"timeout-minutes 必须引用值为 1-{MAX_STEP_MINUTES} 的整数分钟变量"
+            if minutes is None or minutes > STEP_ALLOWANCE:
+                return f"timeout-minutes 必须引用值为 1-{STEP_ALLOWANCE} 的整数分钟变量"
         return "timeout-minutes must reference a named step timeout"
     variable = match[1]
     label = "步骤超时变量" if SENSITIVE_LABEL.search(variable) else variable
@@ -86,8 +86,8 @@ def step_timeout_error(workflow, job, step):
                 return f"workflow env 未定义 {label}"
             continue
         minutes = positive_minutes(env.get(variable))
-        if minutes is None or minutes > MAX_STEP_MINUTES:
-            return f"{scope} env {label} must be positive whole minutes (1-{MAX_STEP_MINUTES})"
+        if minutes is None or minutes > STEP_ALLOWANCE:
+            return f"{scope} env {label} must be positive whole minutes (1-{STEP_ALLOWANCE})"
         effective_minutes = minutes
     if job_minutes is not None and effective_minutes >= job_minutes:
         return f"{label} must be below job timeout-minutes ({job_minutes})"

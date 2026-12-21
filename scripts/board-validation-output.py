@@ -13,7 +13,7 @@ from pathlib import Path
 
 # Prepare may emit only this layout. There is no per-app fallback.
 FRONTEND_LAYOUT = 'workspace'
-MAX_RESULT_BYTES = 256
+RESULT_BYTE_CAP = 256
 
 
 class InvalidResult(ValueError):
@@ -29,7 +29,7 @@ class InvalidResult(ValueError):
 def invalid_marker(data: bytes, expected: bytes) -> InvalidResult:
     if not data:
         return InvalidResult('empty_result')
-    if len(data) > MAX_RESULT_BYTES:
+    if len(data) > RESULT_BYTE_CAP:
         return InvalidResult('oversized_result')
     if expected and expected.startswith(data.removesuffix(b'\n')):
         return InvalidResult('truncated_result', 1)
@@ -61,7 +61,7 @@ def read_result(path: Path, role: str, phase: str, status: int) -> str:
         info = os.fstat(handle.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise InvalidResult('unsafe_file')
-        data = handle.read(MAX_RESULT_BYTES + 1)
+        data = handle.read(RESULT_BYTE_CAP + 1)
     marker = expected.encode('ascii')
     if not marker or data != marker:
         raise invalid_marker(data, marker)

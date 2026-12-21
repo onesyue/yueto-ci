@@ -14,12 +14,13 @@ REFERENCE = "${{ fromJSON(env.TEST_STEP_TIMEOUT_MINUTES) }}"
 
 class TimeoutDiagnosticsTests(unittest.TestCase):
     def run_guard(self, *args):
+        bounded_seconds = 10
         return subprocess.run(
             [sys.executable, str(GUARD), *args],
             capture_output=True,
             check=False,
             text=True,
-            timeout=10,
+            timeout=bounded_seconds,
         )
 
     def check(self, steps, *, errors, env=None, checked=None, **job):

@@ -195,7 +195,10 @@ def _node_spec(contract: dict) -> _NodeSpec:
         raise RuntimeError("duplicate RPC method in node contract")
     if set(retired).intersection(required + [report]):
         raise RuntimeError("retired RPC method also required by node contract")
-    capabilities = _entries(presence, "release_a_rollout_capabilities")
+    capabilities = _entries(
+        {"release_a_rollout_capabilities": presence["release_a_rollout_capabilities"]},
+        "release_a_rollout_capabilities",
+    )
     return _NodeSpec(artifacts, required, retired, report, capabilities)
 
 
