@@ -11,14 +11,17 @@ from .timing import resolve_ordinary_weights
 
 
 def assign_ordinary(modules, count, weights):
-    """Stride when weights is None. Otherwise longest-processing-time.
+    """Stride over sorted paths, or schedule longest processing time first.
 
     The tie break is (load, index). A positive weight makes the first
     ``count`` heaviest modules fill distinct shards, because an empty shard
     has load 0 and index 0 is not preferred once it is no longer empty.
     """
+    require(type(count) is int and 1 <= count <= len(modules), "invalid shard capacity")
+    require(len(set(modules)) == len(modules), "duplicate ordinary module")
     if weights is None:
-        grouped = [list(modules[i::count]) for i in range(count)]
+        ordered = sorted(modules)
+        grouped = [ordered[i::count] for i in range(count)]
     else:
         ranked = sorted(modules, key=lambda module: (-weights[module], module))
         grouped = [[] for _ in range(count)]
@@ -86,7 +89,6 @@ def plan(source, context, count, serial, weights=None, timing=None):
     require(len(set(serial)) == len(serial) and set(serial) <= set(modules),
             "serial modules are duplicate or outside the inventory")
     ordinary = [p for p in modules if p not in serial]
-    require(type(count) is int and 1 <= count <= len(ordinary), "invalid shard capacity")
     used = resolve_ordinary_weights(ordinary, weights, timing)
     assignments = assign_ordinary(ordinary, count, used)
     if serial:
