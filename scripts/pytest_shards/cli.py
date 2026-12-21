@@ -561,7 +561,8 @@ def board_revision_command(args):
 
 class _Parser(argparse.ArgumentParser):
     def error(self, message):
-        if "--diagnostics-json" in sys.argv[1:]:
+        if "--diagnostics-json" in sys.argv[1:] or (
+                sys.argv[1:2] == ["balance"] and "--json" in sys.argv[2:]):
             print(json.dumps({"schema": 1, "status": "INVALID_ARGUMENTS",
                               "exit_code": 2, "release_acceptance": False}))
             self.exit(2)
@@ -576,6 +577,16 @@ def _parse_args():
     create.add_argument("--context", type=Path, required=True)
     create.add_argument("--shards", type=int, required=True)
     create.add_argument("--serial-module", action="append", default=[])
+    balance = sub.add_parser(
+        "balance", help="用历史耗时检查普通分片并建议分配方案。",
+        description="按模块预估普通分片负载，保留串行分片。缺测模块使用已知耗时的下中位数。")
+    balance.add_argument("--plan", type=Path, required=True, help="plan 输出的模块计划")
+    history = balance.add_mutually_exclusive_group(required=True)
+    history.add_argument("--weights", type=Path, help="模块到正整数毫秒数的 JSON 对象")
+    history.add_argument("--timing", type=Path, help="events.jsonl 或其所在目录")
+    balance.add_argument("--max-skew", type=float, default=1.25,
+                         help="最长耗时与平均耗时之比超过此值即为失衡（默认 1.25，最小 1）")
+    balance.add_argument("--json", action="store_true", help="输出包含模块分配的单行 JSON")
     check = sub.add_parser(
         "verify-plan", help="核对收集清单与每个分片的执行证据，输出覆盖统计。",
         description="每个分片传一次 --shard。失衡比为最大用例数除以平均用例数，含串行和空分片。")
@@ -730,6 +741,9 @@ def _shard_command(args, report):
 
 def main():
     args = _parse_args()
+    if args.command == "balance":
+        from .balance import balance_command
+        return balance_command(args)
     if args.command == "skip-blob-precheck":
         return skip_blob_precheck_command(args)
     if args.command == "previous-ordinary-weights":
