@@ -2,19 +2,36 @@
 
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 
 
+def _unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    fields = {}
+    for key, value in pairs:
+        if key in fields:
+            raise RuntimeError(f"native-node-contract.json has duplicate key {key!r}")
+        fields[key] = value
+    return fields
+
+
 def read(path: Path) -> str:
     try:
-        return path.read_text(encoding="utf-8")
+        text = path.read_text(encoding="utf-8")
     except UnicodeDecodeError as exc:
         raise RuntimeError(
             f"required contract file is not valid UTF-8: {path} (UnicodeDecodeError at byte {exc.start})"
         ) from exc
     except OSError as exc:
         raise RuntimeError(f"required contract file is unavailable: {path}") from exc
+    if path.name == "native-node-contract.json":
+        # The legacy CLI consumes text with json.loads. Reject duplicate fields
+        # before that decoder can silently overwrite them, including nested ones.
+        policy = json.loads(text, object_pairs_hook=_unique_fields)
+        if not isinstance(policy, dict) or type(policy.get("version")) is not int:
+            raise RuntimeError("native-node-contract.json requires an integer version")
+    return text
 
 
 def read_bytes(path: Path) -> bytes:
@@ -113,10 +130,17 @@ def _check_fragments(
 
     normalized = normalize(text)
     mismatches = []
+    seen: dict[str, int] = {}
     for index, fragment in enumerate(fragments):
         if not isinstance(fragment, str) or not fragment.strip():
             raise RuntimeError(f"{source} contract fragment [{index}] must be a non-blank string")
-        if (normalize(fragment) in normalized) != required:
+        key = normalize(fragment)
+        if key in seen:
+            raise RuntimeError(
+                f"{source} duplicate contract fragment [{index}] matches [{seen[key]}]"
+            )
+        seen[key] = index
+        if (key in normalized) != required:
             mismatches.append(fragment)
     if mismatches:
         raise FragmentMismatch(source, mismatches, required=required)

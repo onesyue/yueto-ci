@@ -93,9 +93,13 @@ def _split_key_text(text: str) -> tuple[bytes, bytes]:
     if not isinstance(text, str) or not text:
         raise RuntimeError("openssl x25519 parse failed")
     sections: list[bytearray] = []
+    header_seen = False
     for line in text.splitlines():
         stripped = line.strip().lower()
-        if not stripped or (not sections and stripped.startswith("x25519 private-key:")):
+        if not stripped:
+            continue
+        if not sections and not header_seen and stripped.startswith("x25519 private-key:"):
+            header_seen = True
             continue
         if (not sections and stripped == "priv:") or (len(sections) == 1 and stripped == "pub:"):
             sections.append(bytearray())

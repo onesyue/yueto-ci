@@ -8,7 +8,6 @@ from pathlib import Path
 
 from .fragments import read, read_bytes
 
-
 PROTO_RELATIVE_PATH = Path("proto/yuenode/v1/yuenode.proto")
 PROTO_DIGEST_PATH = Path("proto/CANONICAL.sha256")
 
@@ -54,6 +53,8 @@ def validate_canonical_proto_mirror(node_root: Path, yueboard_root: Path) -> Non
     canonical_path = yueboard_root / PROTO_RELATIVE_PATH
     mirror = read_bytes(mirror_path)
     canonical = read_bytes(canonical_path)
+    if not mirror.strip() or not canonical.strip():
+        raise RuntimeError(f"{PROTO_RELATIVE_PATH} mirror and canonical source must be non-empty")
     mirror_hash = hashlib.sha256(mirror).hexdigest()
     canonical_hash = hashlib.sha256(canonical).hexdigest()
     pinned_hash = canonical_digest(node_root)

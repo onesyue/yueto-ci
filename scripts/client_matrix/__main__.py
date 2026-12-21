@@ -1,6 +1,7 @@
 """Report-only interop matrix CLI.
 
-Use 'plan --json' for an offline plan. JSON summaries go to stdout and
+Use 'validate --json' for counts or 'plan --json' for every offline cell.
+JSON summaries go to stdout and
 command errors to stderr. The report files retain per-cell diagnostics.
 
 `run --report-only` writes the matrix and exits 0 when the report is written.
@@ -31,6 +32,7 @@ from client_matrix.runner import (
     build_plan,
     build_report,
     execute,
+    plan_summary,
     plans,
     strict_exit,
     write_report,
@@ -55,6 +57,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = parser_type(prog="client_matrix")
     commands = parser.add_subparsers(dest="command", required=True)
     catalog = commands.add_parser("catalog")
+    validate = commands.add_parser("validate", help="validate matrix pins and protocols offline")
     plan = commands.add_parser("plan", help="show the offline matrix without downloading or dialing")
     fetch = commands.add_parser("fetch")
     fetch.add_argument("--cache", required=True)
@@ -68,7 +71,7 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--source-client", action="append", default=[])
     run.add_argument("--cache", required=True)
     run.add_argument("--output", required=True)
-    for command in (parser, catalog, plan, fetch, run):
+    for command in (parser, catalog, validate, plan, fetch, run):
         command.add_argument(
             "--json",
             action="store_true",
@@ -80,6 +83,13 @@ def main(argv: list[str] | None = None) -> int:
         validate_catalog(CLIENTS)
     except ValueError as exc:
         return _error(args, str(exc))
+    if args.command == "validate":
+        summary = plan_summary(plans())
+        if args.json:
+            _summary(args, 0, summary=summary)
+        else:
+            print(f"matrix verified: {summary['supported']} of {summary['total']} cells supported")
+        return 0
     if args.command in ("catalog", "plan"):
         return _catalog(args)
     if not args.cache.strip() or any(c in args.cache for c in "\0\r\n"):
@@ -101,7 +111,9 @@ def main(argv: list[str] | None = None) -> int:
 
 def _error(args: argparse.Namespace, message: str) -> int:
     if args.json:
-        message = json.dumps({"command": args.command, "error": message, "exit_code": 2})
+        message = json.dumps(
+            {"command": args.command, "error": message, "exit_code": 2}, sort_keys=True
+        )
     print(message, file=sys.stderr)
     return 2
 
@@ -155,7 +167,7 @@ def _run(args: argparse.Namespace) -> int:
     work = cache / "work"
     cells = plans()
     try:
-        for group in {cell.group for cell in cells}:
+        for group in sorted({cell.group for cell in cells}):
             validate_config_dir((work / group / "state").as_posix())
     except ValueError as exc:
         return _error(args, str(exc))
