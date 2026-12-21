@@ -492,6 +492,8 @@ class OpsServiceScopeTest(unittest.TestCase):
                 self.assertEqual(ops_names, [])
                 ops = [row for row in plan["validation_matrix"] if row["validation"] == "yueops"]
                 self.assertEqual(ops, [])
+                self.assertIs(plan.get("ops_non_runtime_only"), True)
+                self.assertEqual(plan.get("ops_source_ref"), "master")
 
         mixed = self.planner("all", paths=["telegram-bot/README.md", "docs/README.md"])
         self.assertEqual(mixed.returncode, 0, mixed.stderr)
@@ -872,6 +874,7 @@ class OpsServiceScopeTest(unittest.TestCase):
         self.assertEqual(dropped["validation_matrix"], [])
         self.assertEqual(dropped["has_builds"], False)
         self.assertEqual(dropped_selection, [])
+        self.assertNotIn("ops_non_runtime_only", dropped)
 
     def assert_workflow_gate(self, workflow: str, python_source: str) -> None:
         self.assertIn("\n  ops-service-selection:\n", workflow)
@@ -892,6 +895,12 @@ class OpsServiceScopeTest(unittest.TestCase):
         self.assertIn("--keep-all", scope_step)
         self.assertIn("yue-local-release", scope_step)
         self.assertIn("python3 scripts/ops-service-scope.py", scope_step)
+        self.assertIn("OPS_NON_RUNTIME_ONLY: true", scope_step)
+        self.assertIn("ops_non_runtime_only=true", scope_step)
+        self.assertIn(
+            "if: needs.plan.outputs.evidence_run == '' && needs.plan.outputs.validation_matrix != '[]'",
+            workflow,
+        )
         job = workflow.split("\n  ops-service-selection:\n", 1)[1].split("\n  publish:\n", 1)[0]
         self.assertIn("fail-fast: false", job)
         self.assertRegex(job, r"(?m)^    timeout-minutes: 120$")
