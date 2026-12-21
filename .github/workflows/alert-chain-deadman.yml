@@ -2,9 +2,9 @@ name: Production alert-chain deadman
 
 # The private YueOps repository cannot provision GitHub-hosted runners while
 # its Actions billing is frozen. This receiver therefore lives in the public
-# control repository. YueOps remains the canonical emitter / verdict source;
-# the mirror and source hashes are checked before any production receipt is
-# trusted.
+# control repository. YueOps remains the heartbeat emitter. This workflow
+# decides with yueto-ci's own checker: heartbeat.json v1 fields and freshness
+# <= 2700s. A newer or older yueops checker or checker_sha256 is not a failure.
 
 on:
   schedule:
@@ -69,32 +69,58 @@ jobs:
           persist-credentials: false
           path: .ci-yueops
 
-      - name: Verify the mirrored contract and canonical checker
+      - name: Verify the mirrored contract and self-contained checker
         run: |
           set -euo pipefail
           python3 - <<'PY'
           import hashlib
+          import importlib.util
           import json
           from pathlib import Path
 
           receiver = Path('.ci-receiver/deadman/canonical')
-          canonical = Path('.ci-yueops')
-          contract_rel = Path('config/alert-chain-deadman-observer-contract.json')
-          receiver_contract = (receiver / contract_rel).read_bytes()
-          canonical_contract = (canonical / contract_rel).read_bytes()
-          if receiver_contract != canonical_contract:
-              raise SystemExit('deadman receiver contract drifted from canonical YueOps bytes')
-          contract = json.loads(receiver_contract)
+          contract = json.loads(
+              (receiver / 'config/alert-chain-deadman-observer-contract.json').read_text()
+          )
+          if contract['schema_version'] != 1:
+              raise SystemExit('deadman contract schema_version is not 1')
           if contract['canonical']['repository'] != 'onesyue/yueops':
               raise SystemExit('deadman canonical repository is not YueOps')
           if contract['receiver']['repository'] != 'onesyue/yueto-ci':
               raise SystemExit('deadman receiver repository is not yueto-ci')
-          checker_rel = Path(contract['canonical']['checker_path'])
+          if contract['receiver']['max_age_seconds'] != 2700:
+              raise SystemExit('deadman freshness bound is not 2700 seconds')
+          if contract['transport']['receipt_path'] != '/var/lib/yue-alert-heartbeat/heartbeat.json':
+              raise SystemExit('deadman receipt path is not heartbeat.json')
+          checker_path = receiver / contract['canonical']['checker_path']
           expected = contract['canonical']['checker_sha256']
-          for label, root in (('receiver mirror', receiver), ('YueOps canonical', canonical)):
-              actual = hashlib.sha256((root / checker_rel).read_bytes()).hexdigest()
-              if actual != expected:
-                  raise SystemExit(f'{label} checker hash mismatch: {actual}')
+          actual = hashlib.sha256(checker_path.read_bytes()).hexdigest()
+          if actual != expected:
+              raise SystemExit(f'receiver mirror checker hash mismatch: {actual}')
+          # onesyue/yueops may update alert-chain-deadman-check.py or checker_sha256
+          # ahead of or behind this repository. The receipt is judged here.
+          spec = importlib.util.spec_from_file_location('yueto_ci_deadman_check', checker_path)
+          module = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(module)
+          fresh = {
+              'ts': '2026-08-13T01:00:00Z',
+              'epoch': 1_000_000,
+              'seq': 1,
+              'status': 'ok',
+              'problems': [],
+          }
+          if module.evaluate(json.dumps(fresh), now=1_000_000, max_age_seconds=2700).state != 'ok':
+              raise SystemExit('heartbeat.json v1 fixture was not accepted')
+          if module.evaluate(
+              json.dumps(fresh), now=1_000_000 + 2701, max_age_seconds=2700
+          ).state != 'stale':
+              raise SystemExit('heartbeat freshness above 2700 seconds was accepted')
+          if module.evaluate(
+              json.dumps({'status': 'ok', 'seq': 1, 'ts': fresh['ts']}),
+              now=1_000_000,
+              max_age_seconds=2700,
+          ).state != 'corrupt':
+              raise SystemExit('heartbeat.json v1 requires epoch')
           print(f'deadman checker mirror: ok ({expected})')
           PY
           python3 .ci-receiver/deadman/canonical/scripts/deadman_producer.py --check

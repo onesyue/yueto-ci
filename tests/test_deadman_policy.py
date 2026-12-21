@@ -71,15 +71,21 @@ def test_public_deadman_mirror_matches_its_canonical_contract() -> None:
     assert contract["transport"]["user"] == "deadman-reader"
 
 
-def test_public_deadman_checks_both_mirror_and_private_canonical_bytes() -> None:
+def test_public_deadman_judges_heartbeat_v1_without_yueops_checker_lockstep() -> None:
     text = WORKFLOW.read_text(encoding="utf-8")
     verify = text.split("Verify the mirrored contract", 1)[1].split(
         "Prepare deliberate missing-receipt drill", 1
     )[0]
-    assert "receiver_contract != canonical_contract" in verify
-    assert "hashlib.sha256" in verify
-    assert "receiver mirror" in verify
-    assert "YueOps canonical" in verify
+    heredoc = verify.split("python3 - <<'PY'", 1)[1].split("\n          PY", 1)[0]
+    assert "receiver_contract != canonical_contract" not in heredoc
+    assert "YueOps canonical" not in heredoc
+    assert ".ci-yueops" not in heredoc
+    assert "hashlib.sha256" in heredoc
+    assert "receiver mirror" in heredoc
+    assert "checker_sha256" in heredoc
+    assert "max_age_seconds'] != 2700" in heredoc
+    assert "heartbeat.json v1" in heredoc
+    assert "epoch" in heredoc
     assert "repository: onesyue/yueops" in text
     assert "ref: ${{ steps.siblings.outputs.yueops }}" in text
     assert "update-siblings-lock.py --github-output --lock .ci-receiver/ci/siblings.lock" in text
@@ -94,6 +100,16 @@ def test_public_deadman_checks_both_mirror_and_private_canonical_bytes() -> None
     assert text.count(
         "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"
     ) == 2
+    checker = _checker()
+    fresh = _receipt()
+    assert checker.evaluate(fresh, now=1_000_000, max_age_seconds=2700).state == "ok"
+    assert checker.evaluate(fresh, now=1_002_700, max_age_seconds=2700).state == "ok"
+    assert checker.evaluate(fresh, now=1_002_701, max_age_seconds=2700).state == "stale"
+    missing_epoch = json.loads(fresh)
+    missing_epoch.pop("epoch")
+    assert checker.evaluate(
+        json.dumps(missing_epoch), now=1_000_000, max_age_seconds=2700
+    ).state == "corrupt"
 
 
 def test_public_deadman_trigger_permissions_and_missing_drill_are_fail_closed() -> None:
