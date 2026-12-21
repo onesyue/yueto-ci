@@ -250,10 +250,14 @@ def test_admission_json_matches_summary_and_exit_codes(
     args = ["--repo", "yueops", "--head", "a" * 40, "--base", "b" * 40]
     assert admission.main([*args, "--json"]) == code
     result, out, err = read_json(capsys)
-    assert result == {
-        "status": status,
-        "causes": [{"cause": cause, "count": 1}] if cause else [],
-    }
+    assert result["status"] == status
+    assert result["causes"] == ([{"cause": cause, "count": 1}] if cause else [])
+    assert result["risk"] == ("block" if code else "pass")
+    if cause:
+        assert result["diagnostics"][0]["code"] == cause
+        assert result["diagnostics"][0]["hint"]
+    else:
+        assert result["diagnostics"] == []
     assert admission.main([*args, "--summary", "json"]) == code
     assert capsys.readouterr() == (out, err)
 

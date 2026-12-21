@@ -13,10 +13,12 @@ _SENSITIVE = re.compile(
     r"[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}|[\x00-\x1f\x7f\ud800-\udfff]",
     re.IGNORECASE,
 )
+SOURCE_EVIDENCE_REJECTED = "来源证据校验失败"
 _CAUSES = {
     "skip_baseline": "跳过用例基线不符",
     "default_branch": "默认分支校验失败",
     "signature": "签名校验失败",
+    "source_evidence": SOURCE_EVIDENCE_REJECTED,
     "admission": "其他准入拒绝",
     "input": "输入或证据不可用",
     "assertion": "断言失败",
@@ -28,6 +30,15 @@ _CAUSES = {
     "log_error": "日志不可用",
     "unparsed": "未识别失败原因",
 }
+_HINTS = {
+    "input": "核对 --repo yueops、--base 和 --head 的完整提交哈希，确认本地历史和策略文件可读。",
+    "default_branch": "更新本地 master 或 origin/master，确认目标提交已包含在默认分支中。",
+    "source_evidence": "核对目标提交的源码清单、签名和跳过用例基线，确保它们绑定到同一份源码。",
+    "signature": "使用 git verify-commit 检查目标提交，确认签名密钥在 policy/yueops-owner-signers.json 中。",
+    "skip_baseline": "比对跳过用例基线，修复新增或变更的跳过项后重新运行分片检查。",
+    "runtime_required": "继续运行构建流程中的运行时准入检查，确认已绑定的源码输入通过验证。",
+    "admission": "核对目标提交的来源证据和准入策略，修复不一致后重新预检。",
+}
 
 
 def admission_cause(reason):
@@ -35,7 +46,7 @@ def admission_cause(reason):
     if not isinstance(reason, str) or not reason.strip():
         return "unparsed"
     reason = reason.strip()
-    for key in ("skip_baseline", "default_branch", "signature"):
+    for key in ("skip_baseline", "default_branch", "signature", "source_evidence"):
         if reason == _CAUSES[key]:
             return key
     if reason.startswith("skip baseline rejects"):
@@ -55,13 +66,19 @@ def admission_log_cause(line: str) -> str | None:
     return "input" if match[1] == "ERROR" else admission_cause(match[2])
 
 
-def render_summary(fmt, status, counts, stats=None):
+def render_summary(fmt, status, counts, stats=None, *, runtime_required=False):
     """Use the same ranked causes for both formats. Never include raw log fields."""
     causes = [{"cause": key, "count": count}
               for key, count in sorted(counts.items(), key=lambda pair: (-pair[1], pair[0]))]
     result = {"status": status, "causes": causes}
     if stats is not None:
         result["stats"] = stats
+    else:
+        # Admission uses fixed codes and hints only. Never interpolate evidence.
+        codes = ["runtime_required"] if runtime_required else [row["cause"] for row in causes]
+        result["risk"] = "block" if status != "accepted" else "warn" if runtime_required else "pass"
+        result["diagnostics"] = [{"code": code, "hint": _HINTS.get(code, _HINTS["admission"])}
+                                 for code in codes]
     if fmt == "json":
         return json.dumps(result, sort_keys=True, separators=(",", ":"))
     if stats is not None:
@@ -69,6 +86,8 @@ def render_summary(fmt, status, counts, stats=None):
                  f"重复 {stats['recurring_clusters']} 个，疑似偶发 {stats['flakes']} 个")
     else:
         title = {"accepted": "准入通过", "rejected": "准入拒绝", "error": "准入检查出错"}[status]
+        if runtime_required:
+            return title + "｜" + _HINTS["runtime_required"]
     details = "、".join(f"{_CAUSES[row['cause']]} {row['count']} 次" for row in causes)
     return title + ("｜" + details if details else "")
 

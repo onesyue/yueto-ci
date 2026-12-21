@@ -31,15 +31,35 @@ class AdmissionSummary(unittest.TestCase):
 
     def test_accepted_and_unavailable_evidence_keep_distinct_exit_codes(self):
         with patch.object(PRE, "precheck", return_value=(True, "private-marker")):
-            self.assertEqual(self.invoke("--summary", "json"),
-                             (0, '{"causes":[],"status":"accepted"}' + "\n", ""))
+            code, output, err = self.invoke("--summary", "json")
+            self.assertEqual((code, err), (0, ""))
+            self.assertEqual(json.loads(output), {
+                "status": "accepted", "causes": [], "risk": "pass", "diagnostics": [],
+            })
             self.assertEqual(self.invoke("--summary", "text"), (0, "准入通过\n", ""))
         with patch.object(PRE, "precheck", side_effect=PRE.support.EvidenceUnavailable("private-marker")):
             code, output, err = self.invoke("--summary", "json")
             self.assertEqual(code, 2)
-            self.assertEqual(json.loads(output), {"status": "error", "causes": [{"cause": "input", "count": 1}]})
+            report = json.loads(output)
+            self.assertEqual((report["status"], report["risk"]), ("error", "block"))
+            self.assertEqual(report["causes"], [{"cause": "input", "count": 1}])
+            self.assertEqual(report["diagnostics"][0]["code"], "input")
+            self.assertIn("--base", report["diagnostics"][0]["hint"])
             self.assertIn("ADMISSION_ERROR:", err)
-            self.assertNotIn("private-marker", err)
+            self.assertNotIn("private-marker", output + err)
+
+    def test_bound_inputs_warn_about_runtime_admission_without_rejecting(self):
+        with patch.object(PRE.support, "git"), patch.object(PRE.support, "tree_inputs", return_value={}), \
+                patch.object(PRE.support.source_evidence, "optional", return_value={"private-marker": True}), \
+                patch.object(PRE.support.source_evidence, "validate_baseline"), \
+                patch.object(policy_history, "skip_blob_precheck", return_value=[]):
+            code, out, err = self.invoke("--json")
+        self.assertEqual((code, err), (0, ""))
+        report = json.loads(out)
+        self.assertEqual((report["status"], report["risk"], report["causes"]), ("accepted", "warn", []))
+        self.assertEqual(report["diagnostics"][0]["code"], "runtime_required")
+        self.assertIn("运行时", report["diagnostics"][0]["hint"])
+        self.assertNotIn("private-marker", out)
 
     def test_concise_rejection_keeps_action_outputs_without_raw_evidence(self):
         for message, cause in (
@@ -55,9 +75,13 @@ class AdmissionSummary(unittest.TestCase):
                         PRE, "precheck", return_value=(False, message + "\nprivate-marker")):
                     code, out, err = self.invoke("--summary", "json")
                 self.assertEqual(code, 1)
-                self.assertEqual(json.loads(out), {"status": "rejected", "causes": [{"cause": cause, "count": 1}]})
+                report = json.loads(out)
+                self.assertEqual((report["status"], report["risk"]), ("rejected", "block"))
+                self.assertEqual(report["causes"], [{"cause": cause, "count": 1}])
+                self.assertEqual(report["diagnostics"][0]["code"], cause)
+                self.assertTrue(report["diagnostics"][0]["hint"])
                 self.assertTrue(err.startswith("::error::ADMISSION_REJECTED:"))
-                self.assertNotIn("private-marker", err + summary.read_text())
+                self.assertNotIn("private-marker", out + err + summary.read_text())
                 self.assertEqual(output.read_text(), "admission_rejected=true\n")
                 self.assertEqual(admission_diagnostics.admission_cause(summary.read_text().split(": ", 1)[1].strip()),
                                  cause)
@@ -92,6 +116,25 @@ class AdmissionSummary(unittest.TestCase):
             self.assertEqual(code, 2)
             self.assertEqual(json.loads(out)["causes"], [{"cause": "input", "count": 1}])
             self.assertNotIn("private-marker", err)
+
+    def test_invalid_bound_baseline_preserves_skip_priority_and_error_codes(self):
+        for skip, expected, cause in (
+            ([], 1, "source_evidence"),
+            (["private-marker"], 1, "skip_baseline"),
+            (PRE.support.source_evidence.Rejected("private-marker"), 2, "source_evidence"),
+        ):
+            with self.subTest(expected=expected, cause=cause), patch.dict(os.environ, {}, clear=True), \
+                    patch.object(PRE.support, "git"), patch.object(PRE.support, "tree_inputs", return_value={}), \
+                    patch.object(PRE.support.source_evidence, "optional", return_value={"private-marker": True}), \
+                    patch.object(policy_history, "skip_blob_precheck", side_effect=[skip]):
+                code, out, err = self.invoke("--json")
+                self.assertEqual(code, expected)
+                self.assertIn("ADMISSION_REJECTED:" if code == 1 else "ADMISSION_ERROR:", err)
+                report = json.loads(out)
+                self.assertEqual(report["risk"], "block")
+                self.assertEqual(report["diagnostics"][0]["code"], cause)
+                self.assertIn("基线", report["diagnostics"][0]["hint"])
+                self.assertNotIn("private-marker", out + err)
 
 
 class AdmissionPrecheck(unittest.TestCase):

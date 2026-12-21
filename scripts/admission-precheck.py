@@ -16,8 +16,15 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
-from admission_diagnostics import admission_cause, rejection, render_summary
+from admission_diagnostics import (
+    SOURCE_EVIDENCE_REJECTED,
+    admission_cause,
+    rejection,
+    render_summary,
+)
 from pytest_shards import policy_history, support
+
+RUNTIME_REQUIRED = "owner-signed source inputs bound; runtime admission still required"
 
 
 def skip_baseline_rejection(source, head):
@@ -39,26 +46,27 @@ def precheck(source, base, head):
     # Admit a signed commit on the default branch. A new helper or conftest
     # is not a separate seal. A skip rejection still wins, including when the
     # commit is unsigned, so this precheck sees the same cases join rejects.
-    signature_error = None
+    policy_rejection = None
+    accepted_reason = "signed default-branch commit admitted"
     try:
         bound = support.source_evidence.optional(source, head)
         if bound is not None:
             support.source_evidence.validate_baseline(bound, {p: blob for p, (_, blob) in after.items()})
-            rejected = skip_baseline_rejection(source, head)
-            if rejected is not None:
-                return rejected
-            return True, "owner-signed source inputs bound; runtime admission still required"
-        support.admit_signed_default_branch(source, head)
+            accepted_reason = RUNTIME_REQUIRED
+        else:
+            support.admit_signed_default_branch(source, head)
     except (support.EvidenceUnavailable, json.JSONDecodeError, UnicodeError):
         raise
+    except support.source_evidence.Rejected:
+        policy_rejection = SOURCE_EVIDENCE_REJECTED
     except ValueError as error:
-        signature_error = error
+        policy_rejection = "source SHA is not a signed commit on the default branch: " + str(error)
     rejected = skip_baseline_rejection(source, head)
     if rejected is not None:
         return rejected
-    if signature_error is not None:
-        return False, "source SHA is not a signed commit on the default branch: " + str(signature_error)
-    return True, "signed default-branch commit admitted"
+    if policy_rejection is not None:
+        return False, policy_rejection
+    return True, accepted_reason
 
 
 def main(argv=None):
@@ -73,7 +81,8 @@ def main(argv=None):
     parser.add_argument("--head", required=True)
     output = parser.add_mutually_exclusive_group()
     output.add_argument("--summary", choices=("json", "text"), help="输出不含原始证据的准入根因摘要")
-    output.add_argument("--json", dest="summary", action="store_const", const="json", help="等同于 --summary json")
+    output.add_argument("--json", dest="summary", action="store_const", const="json",
+                        help="输出准入结果、风险等级和修复建议，等同于 --summary json")
     try:
         args = parser.parse_args(argv)
     except argparse.ArgumentError:
@@ -81,10 +90,11 @@ def main(argv=None):
         return 2
     try:
         accepted, reason = precheck(args.source, args.base, args.head)
-    except (ValueError, OSError, subprocess.SubprocessError, LookupError, TypeError, RecursionError):
+    except (ValueError, OSError, subprocess.SubprocessError, LookupError, TypeError, RecursionError) as error:
         print("ADMISSION_ERROR: invalid commits, missing local history or unreadable policy", file=sys.stderr)
         if args.summary:
-            print(render_summary(args.summary, "error", {"input": 1}))
+            cause = "source_evidence" if isinstance(error, support.source_evidence.Rejected) else "input"
+            print(render_summary(args.summary, "error", {cause: 1}))
         return 2
     if not accepted:
         cause = admission_cause(reason)
@@ -95,7 +105,10 @@ def main(argv=None):
         if args.summary:
             print(render_summary(args.summary, "rejected", {cause: 1}))
         return 1
-    print(render_summary(args.summary, "accepted", {}) if args.summary else "ADMISSION_ACCEPTED: " + reason)
+    if args.summary:
+        print(render_summary(args.summary, "accepted", {}, runtime_required=reason == RUNTIME_REQUIRED))
+    else:
+        print("ADMISSION_ACCEPTED: " + reason)
     return 0
 
 
