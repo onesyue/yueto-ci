@@ -30,18 +30,13 @@
     "yueops/",
     "yueops_runtime/"
   ],
+  "non_runtime_prefixes": [
+    "docs/",
+    ".claude/",
+    "README.md",
+    "scripts/ONEOFF-ARCHIVE-INDEX.json"
+  ],
   "host_and_validation_files": [
-    ".claude/skills/yueops-agent-deploy/SKILL.md",
-    ".claude/skills/yueops-ai-support/SKILL.md",
-    ".claude/skills/yueops-business-features/SKILL.md",
-    ".claude/skills/yueops-business-gotchas/SKILL.md",
-    ".claude/skills/yueops-deploy-gotchas/SKILL.md",
-    ".claude/skills/yueops-emby/SKILL.md",
-    ".claude/skills/yueops-fastapi/SKILL.md",
-    ".claude/skills/yueops-host-hardening/SKILL.md",
-    ".claude/skills/yueops-panel-db-gotchas/SKILL.md",
-    ".claude/skills/yueops-telegram/SKILL.md",
-    "scripts/ONEOFF-ARCHIVE-INDEX.json",
     "scripts/alert-chain-heartbeat.sh",
     "scripts/automation-2026/yue-media-dedupe.py",
     "scripts/credential-provider-rotation-20260822.sh",

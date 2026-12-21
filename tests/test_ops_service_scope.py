@@ -344,11 +344,20 @@ class OpsServiceScopeTest(unittest.TestCase):
         self.assertEqual([row["service"] for row in plan["matrix"]], ["yueops-web"])
         self.assertEqual(plan["validation_matrix"][0]["ops_services"], ["yueops-web"])
         self.assertEqual(scope.owned_modules("yueops-web", modules=tests), tests)
-        for other in ("docs/runbook/future.md", "scripts/lib/cn_admission_future.py",
-                      "tests/test_cn_admission_future.py", "yueops/node_labels.py"):
+        self.assertEqual(
+            scope.affected_services(changed + ["docs/runbook/future.md"]),
+            ["yueops-web"],
+        )
+        for other in (
+            "scripts/lib/cn_admission_future.py",
+            "tests/test_cn_admission_future.py",
+            "yueops/node_labels.py",
+        ):
             with self.subTest(other=other):
-                self.assertEqual(set(scope.affected_services(changed + [other])),
-                                 {"yue-bot", "checkin-api", "yueops-web"})
+                self.assertEqual(
+                    set(scope.affected_services(changed + [other])),
+                    {"yue-bot", "checkin-api", "yueops-web"},
+                )
 
     def test_console_knowledge_gap_validation_only_builds_web(self) -> None:
         browser = "qa/tests/console-knowledge-gap.spec.ts"
@@ -409,9 +418,8 @@ class OpsServiceScopeTest(unittest.TestCase):
         cases = [
             ["yueops/runtime.py"],
             ["scripts/foo.sh"],
-            ["docs/README.md"],
             ["alembic_extra/versions/x.py"],
-            ["telegram-bot/README.md", "docs/README.md"],
+            ["telegram-bot/README.md", "scripts/foo.sh"],
             ["telegram-bot-extra/x.py"],
             ["services/yue-bot-extra/app.py"],
             ["tests/test_checkin_not_py.txt"],
@@ -428,6 +436,62 @@ class OpsServiceScopeTest(unittest.TestCase):
                 self.assertEqual(len(ops), 1)
                 self.assertEqual(ops[0]["ops_services"], ["checkin-api", "yue-bot", "yueops-web"])
                 self.assertNotIn("ops_service", ops[0])
+
+    def test_non_runtime_prefixes_skip_full_validation(self) -> None:
+        manifest = scope.load_manifest()
+        self.assertEqual(
+            manifest["non_runtime_prefixes"],
+            ["docs/", ".claude/", "README.md", "scripts/ONEOFF-ARCHIVE-INDEX.json"],
+        )
+        for removed in (
+            ".claude/skills/yueops-telegram/SKILL.md",
+            "scripts/ONEOFF-ARCHIVE-INDEX.json",
+        ):
+            self.assertNotIn(removed, manifest["host_and_validation_files"])
+        only = [
+            ["docs/README.md"],
+            ["docs/runbook/future.md"],
+            [".claude/skills/yueops-telegram/SKILL.md"],
+            ["README.md"],
+            ["scripts/ONEOFF-ARCHIVE-INDEX.json"],
+            [
+                "docs/a.md",
+                ".claude/skills/yueops-ai-support/SKILL.md",
+                "README.md",
+                "scripts/ONEOFF-ARCHIVE-INDEX.json",
+            ],
+        ]
+        for paths in only:
+            with self.subTest(paths=paths):
+                self.assertEqual(scope._path_scope(paths, manifest), ([], False))
+                self.assertEqual(scope.affected_services(paths), [])
+                result = self.planner("all", paths=paths)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                plan = json.loads(result.stdout)
+                ops_names = [row["service"] for row in plan["matrix"] if row["validation"] == "yueops"]
+                self.assertEqual(ops_names, [])
+                ops = [row for row in plan["validation_matrix"] if row["validation"] == "yueops"]
+                self.assertEqual(ops, [])
+
+        mixed = self.planner("all", paths=["telegram-bot/README.md", "docs/README.md"])
+        self.assertEqual(mixed.returncode, 0, mixed.stderr)
+        mixed_plan = json.loads(mixed.stdout)
+        ops_names = [row["service"] for row in mixed_plan["matrix"] if row["validation"] == "yueops"]
+        self.assertEqual(ops_names, ["yue-bot"])
+        ops = [row for row in mixed_plan["validation_matrix"] if row["validation"] == "yueops"]
+        self.assertEqual(ops[0]["ops_services"], ["yue-bot"])
+        self.assertEqual(
+            scope.affected_services(["docs/runbook/cn-admission.md", "README.md"]),
+            ["yueops-web"],
+        )
+
+        with tempfile.TemporaryDirectory() as temporary:
+            document = Path(temporary) / "ops-service-scope.json"
+            overlap = json.loads(MANIFEST.read_text(encoding="utf-8"))
+            overlap["non_runtime_prefixes"].append("scripts/relay-forwarding-witness.py")
+            document.write_text(json.dumps(overlap), encoding="utf-8")
+            with self.assertRaisesRegex(scope.ScopeError, "non-runtime"):
+                scope.load_manifest(document, SERVICES)
 
     def test_path_edges_and_explicit_dispatch_are_not_filtered(self) -> None:
         dotted = self.planner("all", paths=["./telegram-bot/README.md"])

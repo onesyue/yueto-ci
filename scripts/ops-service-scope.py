@@ -17,7 +17,15 @@ from pathlib import Path
 
 OPS_VALIDATION = "yueops"
 SCHEMA = 1
-MANIFEST_KEYS = {"schema", "services", "owned", "shared", "host_and_validation_files", "tests"}
+MANIFEST_KEYS = {
+    "schema",
+    "services",
+    "owned",
+    "shared",
+    "non_runtime_prefixes",
+    "host_and_validation_files",
+    "tests",
+}
 MODULE_RE = re.compile(r"tests/(?:[A-Za-z0-9_.-]+/)*test_[A-Za-z0-9_.-]+\.py")
 DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}")
 HEX = set("0123456789abcdef")
@@ -114,6 +122,7 @@ def load_manifest(path: Path | None = None, services_path: Path | None = None) -
             if _prefix_overlap(left, right):
                 raise ScopeError(f"test prefixes overlap: {left} and {right}")
     _check_shared_inputs(raw["host_and_validation_files"], shared, owned_prefixes)
+    _check_non_runtime(raw["non_runtime_prefixes"], raw["host_and_validation_files"])
     return raw
 
 
@@ -136,6 +145,23 @@ def _check_shared_inputs(
             raise ScopeError(f"host and validation file overlaps a service input: {path}")
     if host_files != sorted(set(host_files)):
         raise ScopeError("host and validation files must be sorted and unique")
+
+
+def _check_non_runtime(prefixes: object, host_files: list) -> None:
+    """Doc, skill, and archive-index paths are not image or validation inputs."""
+    if not isinstance(prefixes, list):
+        raise ScopeError("non_runtime_prefixes must be a list")
+    seen: set[str] = set()
+    for prefix in prefixes:
+        _check_prefix(prefix)
+        if prefix in seen:
+            raise ScopeError(f"duplicate non-runtime prefix: {prefix}")
+        seen.add(prefix)
+        for path in host_files:
+            if _matches_prefix(path, prefix):
+                raise ScopeError(
+                    f"host and validation file matches a non-runtime prefix: {path}"
+                )
 
 
 def normalize_path(raw: object) -> str | None:
@@ -190,22 +216,31 @@ def _service_hits(normalized: str, services: list[str], document: dict) -> list[
 
 
 def _path_scope(paths: list[str] | None, document: dict) -> tuple[list[str], bool]:
-    """Return logical image owners and whether a reviewed path requires full validation."""
+    """Return logical image owners and whether a reviewed path requires full validation.
+
+    Paths under non_runtime_prefixes do not select services and do not force full
+    validation. Owned and shared paths still win when a prefix also matches them.
+    """
     services = list(document["services"])
     host_files = set(document["host_and_validation_files"])
+    non_runtime = list(document.get("non_runtime_prefixes") or [])
     chosen: set[str] = set()
     full_validation = False
+    saw_runtime = False
     for raw in paths or []:
         normalized = normalize_path(raw) if isinstance(raw, str) else None
         if normalized is None:
             chosen.update(services)
+            saw_runtime = True
             continue
         # Only a literal reviewed path can defer image selection to fingerprints.
         if raw in host_files:
             full_validation = True
+            saw_runtime = True
             continue
         if normalized in host_files:
             chosen.update(services)
+            saw_runtime = True
             continue
         hits = _service_hits(normalized, services, document)
         shared_hit = any(_matches_prefix(normalized, prefix) for prefix in document["shared"])
@@ -213,11 +248,24 @@ def _path_scope(paths: list[str] | None, document: dict) -> tuple[list[str], boo
             raise ScopeError(f"path matches owned and shared: {normalized}")
         if len(hits) > 1:
             raise ScopeError(f"path matches multiple services: {normalized}")
-        if shared_hit or not hits:
-            chosen.update(services)
-        else:
+        if hits:
             chosen.add(hits[0])
-    # Empty and host-only changes have no narrower image ownership evidence.
+            saw_runtime = True
+            continue
+        if shared_hit:
+            chosen.update(services)
+            saw_runtime = True
+            continue
+        if any(_matches_prefix(normalized, prefix) for prefix in non_runtime):
+            continue
+        chosen.update(services)
+        saw_runtime = True
+    # A known empty diff has no narrower ownership evidence. A diff that only
+    # touches non-runtime paths does not fall back to every service.
+    if not paths:
+        return services, full_validation
+    if not saw_runtime:
+        return [], full_validation
     return [name for name in services if name in chosen] or services, full_validation
 
 
