@@ -52,7 +52,8 @@ class ChangedMigrationsTest(unittest.TestCase):
         self.assertEqual((empty.returncode, empty.stderr), (0, b""))
         self.assertEqual(json.loads(empty.stdout), {
             "ok": True, "checked": 0, "errors": [], "dry_run": True,
-            "base": base, "count": 0, "migrations": [], "risk": "pass", "diagnostics": [],
+            "base": base, "count": 0, "migrations": [], "risk": "pass",
+            "sql_risk": "safe", "diagnostics": [],
         })
         earlier = SQL.replace("223", "100")
         self.write(earlier, "SELECT 2;")
@@ -64,9 +65,12 @@ class ChangedMigrationsTest(unittest.TestCase):
         self.assertTrue(plan["dry_run"])
         self.assertEqual((plan["ok"], plan["checked"], plan["errors"]), (True, 2, []))
         self.assertEqual((plan["base"], plan["count"]), (base, 2))
-        self.assertEqual(plan["migrations"], [{"path": earlier, "reason": "added"},
-                                             {"path": SQL, "reason": "modified"}])
-        self.assertEqual(plan["risk"], "warn")
+        self.assertEqual(plan["migrations"], [
+            {"path": earlier, "reason": "added", "risk": "review",
+             "findings": [{"risk": "review", "code": "out_of_order"}]},
+            {"path": SQL, "reason": "modified", "risk": "safe", "findings": []},
+        ])
+        self.assertEqual((plan["risk"], plan["sql_risk"]), ("warn", "review"))
         self.assertEqual([(item["code"], item["path"]) for item in plan["diagnostics"]],
                          [("non_monotonic_version", earlier), ("modified_migration", SQL)])
         self.assertEqual(plan["diagnostics"][0]["base_max"], 223)
@@ -85,7 +89,8 @@ class ChangedMigrationsTest(unittest.TestCase):
             self.write(SQL.replace("223", version), f"SELECT {version};")
         self.commit()
         plan = json.loads(self.select(base, "--json").stdout)
-        self.assertEqual((plan["risk"], plan["diagnostics"], plan["count"]), ("pass", [], 2))
+        self.assertEqual((plan["risk"], plan["sql_risk"], plan["diagnostics"], plan["count"]),
+                         ("pass", "safe", [], 2))
         # The highest version is unchanged and is not in the next diff.
         base = self.git("rev-parse", "HEAD")
         self.write(SQL.replace("223", "007"), "SELECT 7;")
@@ -96,6 +101,7 @@ class ChangedMigrationsTest(unittest.TestCase):
         self.assertEqual(plan["risk"], "warn")
         self.assertEqual(plan["diagnostics"][0]["base_max"], 10)
         self.assertEqual(plan["diagnostics"][0]["version"], 7)
+        self.assertEqual(plan["migrations"][0]["findings"][0]["code"], "out_of_order")
 
     def test_duplicate_versions_in_range_or_baseline_block_before_emitting_paths(self):
         self.write(SQL, "SELECT 1;")
@@ -116,7 +122,7 @@ class ChangedMigrationsTest(unittest.TestCase):
 
     def test_invalid_filenames_block_without_disclosing_paths(self):
         for name in ("123.sql", "123_.sql", "123wrong.sql", "abc_test.sql", "１２３_test.sql",
-                     "123_bad\nname.sql", "123_new.SQL", "sub/123_test.sql"):
+                     "123_bad\nname.sql", "123_new.SQL", "sub/123_test.sql", "untimed.sql"):
             with self.subTest(name=name):
                 path = SQL.replace("223_fixture.sql", name)
                 self.write(path, "SELECT 1;")
@@ -135,7 +141,136 @@ class ChangedMigrationsTest(unittest.TestCase):
         result = self.select(self.base, "--json")
         self.assertEqual((result.returncode, result.stderr), (0, b""))
         plan = json.loads(result.stdout)
-        self.assertEqual((plan["risk"], plan["count"], plan["diagnostics"]), ("pass", 0, []))
+        self.assertEqual((plan["risk"], plan["sql_risk"], plan["count"], plan["diagnostics"]),
+                         ("pass", "safe", 0, []))
+
+    def test_safe_sql_ignores_opaque_text_and_non_destructive_clauses(self):
+        self.write(SQL, r"""
+            -- DROP TABLE sample;
+            /* outer /* nested */ TRUNCATE sample; */
+            CREATE TABLE "drop table" (id int PRIMARY KEY);
+            ALTER TABLE sample ADD COLUMN note text DEFAULT 'it''s ; DROP TABLE sample;';
+            ALTER TABLE sample ALTER COLUMN note DROP DEFAULT;
+            ALTER TABLE sample ALTER COLUMN note DROP NOT NULL;
+            SELECT E'escaped\'; TRUNCATE sample;', "a""; DELETE FROM sample;";
+            SELECT $body$; DROP TABLE sample; $body$, $$DELETE FROM sample;$$;
+            INSERT INTO sample VALUES (1) ON CONFLICT (id) DO UPDATE SET id = 1;
+            UPDATE sample SET id = 2 WHERE id = 1;
+            CREATE INDEX IF NOT EXISTS idx ON sample (id);
+        """)
+        self.commit()
+        result = self.select(None, "--json")
+        self.assertEqual((result.returncode, result.stderr), (0, b""))
+        plan = json.loads(result.stdout)
+        self.assertEqual((plan["risk"], plan["sql_risk"]), ("pass", "safe"))
+        self.assertEqual(plan["migrations"], [
+            {"path": SQL, "reason": "added", "risk": "safe", "findings": []},
+        ])
+
+    def test_destructive_sql_is_advisory_and_default_lint_stream_is_unchanged(self):
+        self.write(SQL, "\ufeff-- note\r\n"
+                   "dRoP/* note */TABLE IF EXISTS private_name CASCADE;\r\n"
+                   "ALTER TABLE t ADD COLUMN n text, DrOp\n COLUMN IF EXISTS old;\n"
+                   "TRUNCATE ONLY t; DELETE FROM t WHERE id = 1;\n"
+                   "UPDATE t SET v = (SELECT v FROM t WHERE id = 2);\n"
+                   "WITH gone AS (DELETE FROM t RETURNING *) SELECT * FROM gone;\n"
+                   "WITH x AS (SELECT id FROM t WHERE id = 1) DELETE FROM t;")
+        self.commit()
+        result = self.select(None, "--json")
+        self.assertEqual((result.returncode, result.stderr), (0, b""))
+        self.assertNotIn(b"private_name", result.stdout)
+        plan = json.loads(result.stdout)
+        self.assertTrue(plan["ok"])
+        migration, = plan["migrations"]
+        self.assertEqual((plan["risk"], plan["sql_risk"], migration["risk"]),
+                         ("pass", "destructive", "destructive"))
+        self.assertEqual(migration["findings"], [
+            {"risk": "destructive", "code": "drop_table", "line": 2},
+            {"risk": "destructive", "code": "drop_column", "line": 3},
+            {"risk": "destructive", "code": "truncate", "line": 5},
+            {"risk": "review", "code": "delete_with_where", "line": 5},
+            {"risk": "destructive", "code": "update_without_where", "line": 6},
+            {"risk": "destructive", "code": "delete_without_where", "line": 7},
+            {"risk": "destructive", "code": "delete_without_where", "line": 8},
+        ])
+        default = self.select()
+        self.assertEqual((default.returncode, default.stdout), (0, SQL.encode() + b"\0"))
+        self.assertEqual(default.stderr.decode(), (
+            f"SQL migration range {self.base}..HEAD: 1 changed file(s)\n  lint {SQL}\n"
+        ))
+
+    def test_statement_variants(self):
+        module = runpy.run_path(str(SELECTOR))
+        for sql, expected in (
+            ("DROP SCHEMA IF EXISTS app", ("destructive", "drop_schema")),
+            ("ALTER TABLE t DROP old", ("destructive", "drop_column")),
+            ("ALTER TABLE t DROP CONSTRAINT fk", ("destructive", "drop_constraint")),
+            ("ALTER TABLE t ALTER COLUMN n TYPE int", ("review", "alter_table")),
+            ("DO $$BEGIN EXECUTE 'DROP TABLE t'; END$$", ("review", "procedural_sql")),
+            ("DELETE FROM t WHERE EXISTS (SELECT 1)", ("review", "delete_with_where")),
+            ("DELETE FROM t /* WHERE x */", ("destructive", "delete_without_where")),
+            ("UPDATE t SET x = ' WHERE '", ("destructive", "update_without_where")),
+            ("UPDATE t SET x = 0 WHERE TRUE", ("destructive", "update_where_true")),
+            ("DELETE FROM t WHERE (1=1) RETURNING *", ("destructive", "delete_where_true")),
+            ("UPDATE t SET x = 0 WHERE TRUE AND id = 1", None),
+            ("MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN DELETE", ("review", "merge_write")),
+            ("SELECT 'TRUNCATE' FROM t FOR UPDATE", None),
+        ):
+            with self.subTest(sql=sql):
+                (_, statement), = module["statements"](sql)
+                self.assertEqual(module["statement_risk"](statement), expected)
+
+    def test_order_compares_numeric_versions_and_timestamps_against_base_and_batch(self):
+        def path(version):
+            return SQL.replace("223_fixture", version)
+
+        for name in ("9_old", "20240229120500_old"):
+            self.write(path(name), "SELECT 1;")
+        base = self.commit()
+        expected = {
+            "10_new": [],
+            "2_late": ["out_of_order"],
+            "20240229120459_late": ["out_of_order"],
+            "20240229120501_new": [],
+            "20250229000000_bad": ["invalid_version"],
+            "20251231240000_bad": ["invalid_version"],
+        }
+        for name in expected:
+            self.write(path(name), "SELECT 2;")
+        self.commit()
+        result = self.select(base, "--json")
+        self.assertEqual((result.returncode, result.stderr), (0, b""))
+        plan = json.loads(result.stdout)
+        self.assertEqual((plan["risk"], plan["sql_risk"]), ("warn", "review"))
+        self.assertEqual(
+            {m["path"]: [f["code"] for f in m["findings"]] for m in plan["migrations"]},
+            {path(name): codes for name, codes in expected.items()},
+        )
+        for name in ("009_again", "11_a", "011_b", "20240229_120500_again"):
+            self.write(path(name), "SELECT 3;")
+        self.commit()
+        blocked = self.select(base, "--json")
+        self.assertEqual((blocked.returncode, blocked.stdout), (1, b""))
+        error = json.loads(blocked.stderr)
+        self.assertEqual((error["ok"], error["risk"]), (False, "block"))
+        self.assertEqual(error["diagnostics"][0]["code"], "duplicate_version")
+        self.assertNotIn("migrations", error)
+
+    def test_unverified_or_unreadable_sql_never_gets_a_safe_report(self):
+        self.write(SQL, "DROP TABLE t;")
+        self.commit()
+        self.write(SQL, "SELECT 1;")
+        dirty = self.select(None, "--json")
+        self.assertEqual((dirty.returncode, dirty.stdout), (1, b""))
+        self.assertIn("bytes differ", json.loads(dirty.stderr)["errors"][0])
+        for content in (b"\xff", b"SELECT 'private", b"/* private", b"SELECT $tag$private"):
+            with self.subTest(content=content):
+                (self.repo / SQL).write_bytes(content)
+                self.commit()
+                result = self.select(None, "--json")
+                self.assertEqual((result.returncode, result.stdout), (1, b""))
+                self.assertNotIn(b"private", result.stderr)
+                self.assertFalse(json.loads(result.stderr)["ok"])
 
     def test_failed_git_and_missing_arguments_never_emit_a_plan(self):
         for args, code in ((["--base", "f" * 40], 1), (["--private-fixture"], 2), (["--help"], 2)):

@@ -4,6 +4,12 @@
 The caller supplies a trusted release/validation baseline, never HEAD's parent.
 Missing history, a deleted migration or a renamed migration is an error, not an
 empty successful lint. Squawk itself remains the workflow's pinned binary.
+
+--json adds advisory findings for the complete verified files. "ok" describes
+range verification. risk is pass or warn for ordering diagnostics, or block
+when history, filenames, or duplicate versions cannot be trusted. sql_risk is
+the highest of safe, review, and destructive. Statement lines are one-based.
+Dynamic SQL requires separate review.
 """
 from __future__ import annotations
 
@@ -13,12 +19,16 @@ import os
 import re
 import subprocess
 import sys
+from collections import Counter
+from collections.abc import Iterator
+from datetime import datetime
 from pathlib import Path
 
 SQL_PREFIX = "telegram-bot/yue/migrations/"
 # Include case variants in the diff so that .SQL cannot silently bypass validation.
 SQL_PATH = SQL_PREFIX + "*.[sS][qQ][lL]"
 SQL_NAME = re.compile(r"([0-9]+)_[^\W_][\w-]*\.sql")
+RISKS = ("safe", "review", "destructive")
 HINTS = {
     "arguments": "指定 --repo 和 --base，使用完整的 40 位基线提交哈希。",
     "range": "核对 --base，确认本地有完整历史且基线是 HEAD 的祖先。",
@@ -30,6 +40,22 @@ HINTS = {
     "non_monotonic_version": "确认迁移执行顺序，将未发布的迁移编号调整到基线最大版本之后。",
     "modified_migration": "核对已部署环境的迁移记录，优先保留原文件并新增修正迁移。",
 }
+_SQL_PARSE_ERRORS = {
+    "unterminated SQL comment",
+    "unterminated SQL dollar quote",
+    "unterminated SQL quote",
+    "unclosed SQL parentheses",
+    "invalid SQL encoding",
+}
+
+# PostgreSQL quoted strings/identifiers are opaque. Preserve token boundaries
+# across comments (DROP/**/TABLE) and keep semicolons in literals out of the
+# statement splitter. Block comments can nest, unlike dollar-quoted strings.
+TOKEN = re.compile(
+    r"""--[^\n]*|/\*|\s+|[eE]'(?:''|\\.|[^'\\])*'|'(?:''|[^'])*'|"(?:[^"]|"")*"|"""
+    r"""\$(?:[^\W\d]\w*)?\$|\w[\w$]*|.""", re.DOTALL,
+)
+COMMENT = re.compile(r"/\*|\*/")
 
 
 def git(repo: Path, *args: str, offline=False) -> bytes:
@@ -49,40 +75,220 @@ class MigrationError(ValueError):
         super().__init__(reason)
 
 
-def version(name: str) -> int:
+def canonical_version(name: str) -> int:
     match = SQL_NAME.fullmatch(name.removeprefix(SQL_PREFIX))
     if not match:
         raise MigrationError("invalid_filename", "unexpected migration path or filename")
     return int(match[1])
 
 
+def version(path: str) -> tuple[str, str, int] | None:
+    """Compare sequence numbers and calendar timestamps separately per directory."""
+    parent, _, name = path.rpartition("/")
+    match = re.match(r"([0-9]{8}_[0-9]{6}|[0-9]+)(?=[_.-])", name)
+    if not match:
+        return None
+    prefix = match[1].replace("_", "")
+    if len(prefix) in (8, 12, 14):
+        stamp = prefix.ljust(14, "0")
+        try:
+            datetime.fromisoformat(f"{stamp[:8]}T{stamp[8:]}")
+        except ValueError:
+            return None
+        return parent, "timestamp", int(stamp)
+    return parent, "sequence", int(prefix)
+
+
+def statements(sql: str) -> Iterator[tuple[int, str]]:
+    """Yield normalized top-level words, including writable CTE bodies."""
+    pos, line, start = 0, 1, 1
+    words: list[str] = []
+    parents: list[tuple[int, list[str]]] = []
+    while pos < len(sql):
+        match = TOKEN.match(sql, pos)
+        assert match is not None
+        token, end = match.group(), match.end()
+        if token == "/*":
+            depth = 1
+            for marker in COMMENT.finditer(sql, end):
+                depth += 1 if marker.group() == "/*" else -1
+                if not depth:
+                    end = marker.end()
+                    break
+            else:
+                raise ValueError("unterminated SQL comment")
+        elif not (token.isspace() or token.startswith("--")):
+            if not words:
+                start = line
+            if token.startswith("$") and len(token) > 1:
+                close = sql.find(token, end)
+                if close < 0:
+                    raise ValueError("unterminated SQL dollar quote")
+                end = close + len(token)
+                token = "?"
+            elif token in ("'", '"'):
+                raise ValueError("unterminated SQL quote")
+            elif token.endswith(("'", '"')):
+                token = "?"
+
+            if token == "(":
+                # A WHERE inside a subquery does not bound the outer write.
+                words.append("()")
+                parents.append((start, words))
+                words = []
+            elif token == ")" and parents:
+                if words and words[0] in ("WITH", "UPDATE", "DELETE"):
+                    yield start, " ".join(words)
+                elif words in (["TRUE"], ["1", "=", "1"]):
+                    # Preserve simple tautologies in WHERE (TRUE), etc.
+                    parents[-1][1][-1] = "TRUE"
+                start, words = parents.pop()
+            elif token == ";" and not parents:
+                if words:
+                    yield start, " ".join(words)
+                    words = []
+            else:
+                words.append(token.upper())
+        line += sql.count("\n", pos, end)
+        pos = end
+    if parents:
+        raise ValueError("unclosed SQL parentheses")
+    if words:
+        yield start, " ".join(words)
+
+
+def statement_risk(statement: str) -> tuple[str, str] | None:
+    if statement.startswith("DROP "):
+        kind = statement.split(" ", 2)[1]
+        if kind not in ("TABLE", "DATABASE", "SCHEMA", "INDEX", "VIEW", "TYPE", "FUNCTION"):
+            kind = "OBJECT"
+        return "destructive", f"drop_{kind.lower()}"
+    if statement.startswith("TRUNCATE "):
+        return "destructive", "truncate"
+    if statement.startswith("ALTER TABLE "):
+        # COLUMN is optional. ALTER COLUMN ... DROP DEFAULT / NOT NULL
+        # changes metadata and does not drop the column.
+        if re.search(r" DROP (?!DEFAULT\b|NOT NULL\b|IDENTITY\b|EXPRESSION\b|CONSTRAINT\b)", statement):
+            return "destructive", "drop_column"
+        if " DROP CONSTRAINT " in statement:
+            return "destructive", "drop_constraint"
+        if " RENAME " in statement or re.search(r" ALTER .*? TYPE ", statement):
+            return "review", "alter_table"
+    if statement.startswith(("DO ", "CALL ", "EXECUTE ")):
+        return "review", "procedural_sql"
+    # After collapsing parentheses a WITH clause ends in the last CTE body.
+    if statement.startswith("WITH "):
+        statement = re.sub(r"^WITH .*?\(\) (?=(?:DELETE|UPDATE|SELECT|INSERT|MERGE) )", "", statement)
+    if statement.startswith("MERGE INTO ") and re.search(r" THEN (DELETE|UPDATE)\b", statement):
+        return "review", "merge_write"
+    if statement.startswith("DELETE FROM ") or (statement.startswith("UPDATE ") and " SET " in statement):
+        action = statement.split(" ", 1)[0].lower()
+        _, where, condition = statement.partition(" WHERE ")
+        if not where:
+            return "destructive", f"{action}_without_where"
+        if condition.partition(" RETURNING ")[0] in ("TRUE", "1 = 1"):
+            return "destructive", f"{action}_where_true"
+        if action == "delete":
+            return "review", "delete_with_where"
+    return None
+
+
+def sql_findings(content: bytes) -> list[dict]:
+    try:
+        sql = content.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
+    except UnicodeError as error:
+        raise ValueError("invalid SQL encoding") from error
+    findings = []
+    for line, statement in statements(sql):
+        result = statement_risk(statement)
+        if result:
+            risk, code = result
+            findings.append({"risk": risk, "code": code, "line": line})
+    return findings
+
+
+def parsed_sql(content: bytes) -> list[dict]:
+    try:
+        return sql_findings(content)
+    except ValueError as exc:
+        message = str(exc)
+        if message not in _SQL_PARSE_ERRORS:
+            message = "invalid SQL migration"
+        raise MigrationError("diff", message) from exc
+
+
+def baseline_sql(repo: Path, base: str, *, offline=False) -> list[str]:
+    raw = git(repo, "ls-tree", "-r", "-z", "--name-only", base, "--", SQL_PREFIX, offline=offline)
+    if raw and not raw.endswith(b"\0"):
+        raise MigrationError("diff", "malformed migration baseline")
+    paths = raw.decode().split("\0") if raw else []
+    return [path for path in paths if path.lower().endswith(".sql")]
+
+
 def migration_risks(repo: Path, base: str, paths: dict[str, str], *, offline=False) -> list[dict]:
-    # Git sorts by path, not version. Compare additions to the entire committed
-    # baseline, never to a modified file or the preceding path in the diff.
+    # Git sorts by path, not version. Compare additions to the committed baseline
+    # of the same directory and kind, never to a modified file or another path
+    # in this diff. Timestamp migrations do not move the sequence floor.
     used = set()
-    if "added" in paths.values():
-        raw = git(repo, "ls-tree", "-r", "-z", "--name-only", base, "--", SQL_PREFIX, offline=offline)
-        if raw and not raw.endswith(b"\0"):
-            raise MigrationError("diff", "malformed migration baseline")
-        used = {version(path) for path in raw.decode().split("\0") if path.lower().endswith(".sql")}
-    base_max = max(used, default=-1)
+    ceilings: dict[tuple[str, str], int] = {}
+    if paths:
+        for path in baseline_sql(repo, base, offline=offline):
+            canonical_version(path)
+            key = version(path)
+            if not key:
+                continue
+            used.add(key)
+            ceilings[key[:2]] = max(ceilings.get(key[:2], -1), key[2])
     diagnostics = []
     for path, reason in paths.items():
-        number = version(path)
+        number = canonical_version(path)
         if reason == "modified":
             diagnostics.append({"code": "modified_migration", "path": path, "version": number,
                                 "hint": HINTS["modified_migration"]})
             continue
-        if number in used:
+        key = version(path)
+        if not key:
+            continue
+        if key in used:
             raise MigrationError("duplicate_version", "duplicate migration version", path)
-        used.add(number)
-        if number < base_max:
+        used.add(key)
+        base_max = ceilings.get(key[:2], -1)
+        if key[2] < base_max:
             diagnostics.append({"code": "non_monotonic_version", "path": path, "version": number,
                                 "base_max": base_max, "hint": HINTS["non_monotonic_version"]})
     return diagnostics
 
 
-def changed(repo: Path, base: str, *, offline=False) -> dict[str, str]:
+def classify(repo: Path, base: str, paths: dict[str, str], by_path: dict[str, list[dict]],
+             *, offline=False) -> list[dict]:
+    if not paths:
+        return []
+    previous = [version(path) for path in baseline_sql(repo, base, offline=offline)]
+    latest: dict[tuple[str, str], int] = {}
+    for key in previous:
+        if key:
+            latest[key[:2]] = max(latest.get(key[:2], -1), key[2])
+    versions = {path: version(path) for path in paths}
+    counts = Counter(key for key in previous if key)
+    counts.update(versions[path] for path, reason in paths.items() if reason == "added" and versions[path])
+    migrations = []
+    for path, reason in paths.items():
+        findings = []
+        key = versions[path]
+        if not key:
+            findings.append({"risk": "review", "code": "invalid_version"})
+        elif counts[key] > 1:
+            findings.append({"risk": "review", "code": "duplicate_version"})
+        elif reason == "added" and key[2] < latest.get(key[:2], -1):
+            findings.append({"risk": "review", "code": "out_of_order"})
+        findings.extend(by_path[path])
+        risk = max((item["risk"] for item in findings), key=RISKS.index, default="safe")
+        migrations.append({"path": path, "reason": reason, "risk": risk, "findings": findings})
+    return migrations
+
+
+def changed(repo: Path, base: str, *, offline=False,
+            by_path: dict[str, list[dict]] | None = None) -> dict[str, str]:
     def read(*args):
         return git(repo, *args, offline=offline)
 
@@ -106,14 +312,18 @@ def changed(repo: Path, base: str, *, offline=False) -> dict[str, str]:
     for status, name in zip(fields[::2], fields[1::2]):
         if status not in ("A", "M"):
             raise MigrationError("destructive_change", "migration deletion/type change requires review", name, status)
-        if not name.startswith(SQL_PREFIX) or name in result:
+        if (not name.startswith(SQL_PREFIX) or "\\" in name
+                or any(part in ("", ".", "..") for part in name.split("/")) or name in result):
             raise MigrationError("diff", "unexpected migration path")
-        version(name)
+        canonical_version(name)
         path = repo / name
         if path.resolve() != repo.resolve() / name or not path.is_file():
             raise MigrationError("checkout", "migration is missing or not a regular file", name)
-        if read("show", f"{head}:{name}") != path.read_bytes():
+        content = path.read_bytes()
+        if read("show", f"{head}:{name}") != content:
             raise MigrationError("checkout", "migration bytes differ from the checked-out commit", name)
+        if by_path is not None:
+            by_path[name] = parsed_sql(content)
         result[name] = "added" if status == "A" else "modified"
     return dict(sorted(result.items()))
 
@@ -142,8 +352,18 @@ def main() -> int:
         refuse(MigrationError("arguments", "invalid command arguments"), as_json=True)
         return 2
     try:
-        paths = changed(args.repo, args.base, offline=args.json)
+        by_path: dict[str, list[dict]] | None = {} if args.json else None
+        paths = changed(args.repo, args.base, offline=args.json, by_path=by_path)
         diagnostics = migration_risks(args.repo, args.base, paths, offline=args.json)
+        if args.json:
+            assert by_path is not None
+            migrations = classify(args.repo, args.base, paths, by_path, offline=True)
+            sql_risk = max((item["risk"] for item in migrations), key=RISKS.index, default="safe")
+            print(json.dumps({"ok": True, "checked": len(paths), "errors": [],
+                              "risk": "warn" if diagnostics else "pass", "sql_risk": sql_risk,
+                              "diagnostics": diagnostics, "dry_run": True, "base": args.base,
+                              "count": len(paths), "migrations": migrations}, sort_keys=True))
+            return 0
     except (OSError, RuntimeError):
         refuse(MigrationError("checkout", "cannot verify migration checkout"), as_json=args.json)
         return 1
@@ -156,13 +376,6 @@ def main() -> int:
     except MigrationError as exc:
         refuse(exc, as_json=args.json)
         return 1
-    if args.json:
-        print(json.dumps({"ok": True, "checked": len(paths), "errors": [],
-                          "risk": "warn" if diagnostics else "pass", "diagnostics": diagnostics,
-                          "dry_run": True, "base": args.base, "count": len(paths),
-                          "migrations": [{"path": path, "reason": reason} for path, reason in paths.items()]},
-                         sort_keys=True))
-        return 0
     print(f"SQL migration range {args.base}..HEAD: {len(paths)} changed file(s)", file=sys.stderr)
     for item in diagnostics:
         print(f"  {item['path']}｜{item['hint']}", file=sys.stderr)
