@@ -7,16 +7,16 @@ the floor from the highest irreversible migration. Its command-line reader
 is `cmd/schemafloor`. These facts belong to the selected Board commit.
 
 The build planner also resolves the previously promoted Board revision. That
-revision supplies the comparison baseline for Board promotion. The reviewed
-pin below records a separate release decision.
+revision supplies the comparison baseline for Board promotion. Central contract
+checks enforce a monotonic schema floor (`candidate_floor >= schema_floor`) so
+compatible Board migrations do not require a lockstep `yueto-ci` pin bump.
 
 ## Reviewed fields in native-node-contract.json
 
 | Field | Decision recorded |
 | --- | --- |
 | `version` | Identifies the central contract format and revision reported by the validator. |
-| `yueboard_contract_pin` | Records the reviewed Board commit consumed by the root ship script. The central image build admits candidates using its computed release checks. |
-| `deprecated_fields.yueboard_contract_pin` | Documents the root ship script dependency that governs retirement of the pin. |
+| `schema_floor` | Records the monotonic minimum Board schema floor (`schema_floor >= baseline`, validated as `candidate_floor >= schema_floor`). The retired `yueboard_contract_pin` field is removed. |
 | `layout.node-1`, `layout.node-2` | Define the two approved native node profiles. Each profile's `inventory_type`, `kernel` and `artifact` select the inventory classification, implementation and installed executable. |
 | `control.credential_file` | Sets the control credential's mount path. |
 | `control.deployment_probe_rpc`, `control.machine_status_rpc` | Select the RPCs used for the deployment probe and machine status reports, respectively. |

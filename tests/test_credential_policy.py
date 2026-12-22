@@ -44,8 +44,8 @@ class CredentialSwitchPolicyTest(unittest.TestCase):
 
     def test_private_source_reads_use_the_personal_access_token(self) -> None:
         workflows = _workflows()
+        self.assertNotIn("secrets.YUETO_CI_PAT", workflows["alert-chain-deadman.yml"])
         for name in (
-            "alert-chain-deadman.yml",
             "board-visual-capture.yml",
             "build.yml",
             "client-core-matrix.yml",

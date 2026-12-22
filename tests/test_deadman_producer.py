@@ -189,13 +189,14 @@ def test_pin_must_name_yueops() -> None:
 def test_workflow_checks_the_producer_without_bumping_action_pins() -> None:
     text = WORKFLOW.read_text(encoding="utf-8")
     assert "deadman/canonical/scripts/deadman_producer.py --check" in text
-    assert "deadman_producer.py --check --repo .ci-yueops" in text
-    assert text.count(CHECKOUT_PIN) == 2
+    assert "deadman_producer.py --check --repo .ci-yueops" not in text
+    assert ".ci-yueops" not in text
+    assert "repository: onesyue/yueops" not in text
+    assert text.count(CHECKOUT_PIN) == 1
     assert "create-github-app-token" not in text
     assert "YUETO_CI_APP_" not in text
-    assert "token: ${{ secrets.YUETO_CI_PAT }}" in text
-    assert "ref: ${{ steps.siblings.outputs.yueops }}" in text
-    assert "update-siblings-lock.py --github-output --lock .ci-receiver/ci/siblings.lock" in text
+    assert "YUETO_CI_PAT" not in text
+    assert "update-siblings-lock.py" not in text
     assert "ref: master" not in text
 
 

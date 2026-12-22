@@ -424,12 +424,19 @@ def _validate_yueops_account(root: Path, sources: dict[str, object]) -> None:
         ['add_parser("gates")', "CHANGE_NODE_AUTH_GATES", "WAIVE-NODE-LEGACY"],
         "YueOps credential hard cut",
     )
-    # P2 §4 A3 (2026-09-24): the three-stage deployer is retired and frozen at its
-    # last reviewed pin; panel-deploy.sh reads the signed release.yaml desired
-    # state instead.  Require the retirement marker so the frozen floor can never
-    # be mistaken for (or silently re-promoted to) the live schema contract.
-    floor = read(root / "scripts/deploy-yueboard-panel.sh")
-    require(floor, ["RETIRED (P2 §4 A3"], "YueOps retired YueBoard deployer")
+    # P2 §4 A3 (2026-09-24): the three-stage deployer is retired; once deleted,
+    # panel-deploy.sh remains the sole native one-phase deployer reading signed
+    # release.yaml desired state.
+    retired_deployer = root / "scripts/deploy-yueboard-panel.sh"
+    if retired_deployer.exists():
+        floor = read(retired_deployer)
+        require(floor, ["RETIRED (P2 §4 A3"], "YueOps retired YueBoard deployer")
+    else:
+        require(
+            read(root / "scripts/panel-deploy.sh"),
+            ["release.yaml"],
+            "YueOps native one-phase YueBoard deployer",
+        )
     if (root / "scripts/yueboard-schema-release.env").exists():
         raise RuntimeError(
             "YueOps scripts/yueboard-schema-release.env is retired (P2 §4 A3)"

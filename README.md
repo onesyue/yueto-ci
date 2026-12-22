@@ -78,9 +78,9 @@ being built: schema floor does not regress against the previous promoted floor,
 and the OpenAPI snapshot is fresh. `YUEBOARD_BASELINE_REV`, or a yueto release
 ledger passed as `YUEBOARD_RELEASE_LEDGER`, supplies the previous revision.
 When neither is set, baseline-relative checks log a warning and today's checks
-still run. `yueboard_contract_pin` in
-[native-node-contract.json](native-node-contract.json) is informational and
-does not accept or reject a commit.
+still run. The retired `yueboard_contract_pin` has been removed from
+[native-node-contract.json](native-node-contract.json), which records only the
+monotonic `schema_floor` minimum (`candidate >= schema_floor`).
 [promote-source-gate.py](scripts/promote-source-gate.py) repeats the ancestry
 checks immediately before changing tags. `promote=false` and validation-only
 runs stay non-promotable: no registry write is authorized.

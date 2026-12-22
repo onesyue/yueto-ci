@@ -86,20 +86,18 @@ def test_public_deadman_judges_heartbeat_v1_without_yueops_checker_lockstep() ->
     assert "max_age_seconds'] != 2700" in heredoc
     assert "heartbeat.json v1" in heredoc
     assert "epoch" in heredoc
-    assert "repository: onesyue/yueops" in text
-    assert "ref: ${{ steps.siblings.outputs.yueops }}" in text
-    assert "update-siblings-lock.py --github-output --lock .ci-receiver/ci/siblings.lock" in text
+    assert "repository: onesyue/yueops" not in text
+    assert ".ci-yueops" not in text
+    assert "steps.siblings.outputs" not in text
+    assert "update-siblings-lock.py" not in text
     assert "ref: master" not in text
-    assert (
-        "token: ${{ secrets.YUETO_CI_PAT }}"
-        in text
-    )
+    assert "YUETO_CI_PAT" not in text
     assert "create-github-app-token" not in text
     assert "YUETO_CI_APP_" not in text
-    assert text.count("persist-credentials: false") == 2
+    assert text.count("persist-credentials: false") == 1
     assert text.count(
         "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"
-    ) == 2
+    ) == 1
     checker = _checker()
     fresh = _receipt()
     assert checker.evaluate(fresh, now=1_000_000, max_age_seconds=2700).state == "ok"
@@ -291,8 +289,8 @@ def test_ops_host_public_resolves_from_the_native_role() -> None:
     workflow = WORKFLOW.read_text(encoding="utf-8")
     assert "bastion" not in workflow.lower()
     assert "ops_host_public.py" in workflow
-    assert "--check" in workflow
-    assert "--inventory .ci-yueops/config/hosts.json" in workflow
+    assert ".ci-yueops" not in workflow
+    assert "--inventory" not in workflow
     assert "YUEOPS_HOST_PANEL_HOST_PUBLIC" in workflow
     assert "YUEOPS_HOST_OPS_HOST_PUBLIC" not in workflow
     assert "YUEOPS_HOST_BASTION" not in workflow
@@ -515,7 +513,7 @@ def test_deployed_yueops_resolver_prefers_release_ledger_and_falls_back_to_lock(
         desired_reader=lambda _t: (_ for _ in ()).throw(RuntimeError("api down")),
     ) == locked
     assert resolver.resolve_deployed_or_locked(lock, "tok", desired_reader=lambda _t: "bad") == locked
-    assert "resolve-deployed-yueops-revision.py" in WORKFLOW.read_text(encoding="utf-8")
+    assert "resolve-deployed-yueops-revision.py" not in WORKFLOW.read_text(encoding="utf-8")
 
 
 def load_tests(

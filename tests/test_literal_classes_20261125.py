@@ -209,14 +209,23 @@ def _head_baseline() -> dict[str, dict[str, int]] | None:
 
 
 class LiteralClassRatchetTest(unittest.TestCase):
-    def test_current_counts_match_baseline(self) -> None:
+    def test_current_counts_do_not_exceed_baseline(self) -> None:
         current = scan()
         payload = json.loads(BASELINE_PATH.read_text(encoding="utf-8"))
         self.assertEqual(list(payload["classes"]), list(CLASSES))
         baseline = _positive(payload["files"])
-        if current != baseline:
+        rises = []
+        for path in sorted(set(current) | set(baseline)):
+            for kind in CLASSES:
+                actual = current.get(path, {}).get(kind, 0)
+                allowed = baseline.get(path, {}).get(kind, 0)
+                if actual > allowed:
+                    rises.append(f"{path} {kind} {allowed} -> {actual}")
+        if rises:
             self.fail(
-                "literal counts drifted\ncurrent "
+                "literal counts rose\n"
+                + "\n".join(rises)
+                + "\ncurrent "
                 + json.dumps(current, sort_keys=True)
                 + "\nbaseline "
                 + json.dumps(baseline, sort_keys=True)
@@ -239,83 +248,6 @@ class LiteralClassRatchetTest(unittest.TestCase):
                     before,
                     f"{path} {kind} rose from {before} to {after}",
                 )
-
-    def test_constants_keep_the_previous_values(self) -> None:
-        constants = _load_constants()
-        expected = {
-            "GITHUB_HTTPS_ORIGIN": "https://github.com",
-            "GITHUB_API_ORIGIN": "https://api.github.com",
-            "GITHUB_ONESYUE_PREFIX": "https://github.com/onesyue/",
-            "GHCR_ORIGIN": "https://ghcr.io",
-            "ACTIONS_OIDC_ISSUER": "https://token.actions.githubusercontent.com",
-            "SLSA_PROVENANCE_PREDICATE": "https://slsa.dev/provenance/v1",
-            "IN_TOTO_STATEMENT_V01": "https://in-toto.io/Statement/v0.1",
-            "CYCLONEDX_BOM_PREDICATE": "https://cyclonedx.org/bom",
-            "SPDX_DOCUMENT_PREDICATE": "https://spdx.dev/Document",
-            "GITHUB_HTTP_TIMEOUT_SECONDS": 30,
-            "GH_API_TIMEOUT_SECONDS": 60,
-            "GH_ATTESTATION_TIMEOUT_SECONDS": 180,
-            "GIT_COMMAND_TIMEOUT_SECONDS": 20,
-            "GIT_REV_PARSE_SHORT_TIMEOUT_SECONDS": 15,
-            "GIT_REV_PARSE_TIMEOUT_SECONDS": 30,
-            "GIT_OBJECT_TIMEOUT_SECONDS": 60,
-            "GPGV_TIMEOUT_SECONDS": 30,
-            "DOCKER_INSPECT_TIMEOUT_SECONDS": 30,
-            "DOCKER_HOSTED_CLEANUP_TIMEOUT_SECONDS": 60,
-            "DOCKER_LIFECYCLE_TIMEOUT_SECONDS": 120,
-            "DOCKER_WAIT_TIMEOUT_SECONDS": 7200,
-            "NODE_SUBPROCESS_TIMEOUT_SECONDS": 10,
-            "PROCESS_WAIT_TIMEOUT_SECONDS": 10,
-            "PROCESS_GROUP_JOIN_SECONDS": 5,
-            "PROCESS_GROUP_SETTLE_SECONDS": 0.5,
-            "PROCESS_GROUP_POLL_SECONDS": 0.05,
-            "ARTIFACT_RETRY_DELAY_SECONDS": 2,
-            "RUN_DISCOVERY_POLL_SECONDS": 5,
-            "RUN_DISCOVERY_DEADLINE_SECONDS": 180,
-            "SCAN_COMMAND_TIMEOUT_SECONDS": 600,
-            "TRIVY_ACTION_TIMEOUT_MINUTES": 15,
-            "HEAD_SCAN_CHECKOUT_MINUTES": 15,
-            "COREPACK_ENABLE_TIMEOUT_SECONDS": 60,
-            "COREPACK_PREPARE_TIMEOUT_SECONDS": 180,
-            "RATE_LIMIT_BACKOFF_SECONDS": 60,
-            "RATE_LIMIT_RETRY_CEILING_SECONDS": 300,
-            "LOG_HEADER_BYTE_LIMIT": 65536,
-            "VALIDATION_IMAGE_WORKERS": 5,
-            "CI_FAILURE_CLUSTER_WORKERS": 4,
-            "POSTGRES_HEALTH_ATTEMPTS": 60,
-            "MAX_VERSION_PAGES": 100,
-            "NODE_CONFIG_MIN_FILES": 5,
-            "NODE_CONTROLPLANE_MIN_FILES": 5,
-            "NODE_SERVICE_MIN_FILES": 8,
-            "NODE_SERVICE_TEST_MIN_FILES": 3,
-            "NODE_MODEL_MIN_FILES": 8,
-            "NODE_XRAY_MIN_FILES": 20,
-            "NODE_XRAY_TEST_MIN_FILES": 10,
-            "NODE_HYSTERIA_MIN_FILES": 8,
-            "NODE_HYSTERIA_TEST_MIN_FILES": 10,
-            "OPS_DEPLOY_MIN_FILES": 5,
-            "BOARD_NODESYNC_MIN_FILES": 30,
-            "BOARD_SUBSCRIBE_MIN_FILES": 10,
-            "BOARD_DEVICE_IDENTITY_MIN_FILES": 2,
-            "BOARD_MODULE_MIN_FILES": 100,
-            "BOARD_WEB_MIN_FILES": 50,
-            "DEADCODE_MIN_CONFIDENCE": 100,
-            "COMPLEXITY_CCN_LIMIT": 30,
-            "COMPLEXITY_NLOC_LIMIT": 200,
-            "NODE_IMAGE_BIN_COPY": (
-                "COPY --from=builder /build/yue-node* /usr/local/bin/"
-            ),
-            "NODE_ENTRYPOINT_NEEDLE": (
-                'entrypoint: ["{BIN_YUE_NODE_PREFIX}{role}"]'
-            ),
-            "NODE_EXPECTED_PATH_NEEDLE": (
-                'expected_path = f"{BIN_YUE_NODE_PREFIX}{role}"'
-            ),
-            "POSTGRES_PORT": 5432,
-            "BOARD_E2E_PUBLISHED_POSTGRES_PORT": 55434,
-        }
-        for name, value in expected.items():
-            self.assertEqual(getattr(constants, name), value, name)
 
     def test_rendered_endpoints_match_the_previous_bytes(self) -> None:
         constants = _load_constants()

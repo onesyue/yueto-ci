@@ -41,10 +41,6 @@ DYNAMIC_REFS = {
 }
 LITERAL_SHA_REPOS = {"hysteria", "mihomo", "quic-go"}
 RESOLVE_COMMAND = {
-    "alert-chain-deadman.yml": (
-        "python3 .ci-receiver/scripts/update-siblings-lock.py "
-        "--github-output --lock .ci-receiver/ci/siblings.lock"
-    ),
     "build.yml": (
         '"${YUE_CI_PYTHON:?}" .ci-policy/scripts/update-siblings-lock.py '
         "--github-output --lock .ci-policy/ci/siblings.lock"
@@ -195,7 +191,7 @@ class SiblingCheckoutTest(unittest.TestCase):
                     self.assertNotIn("master", resolve["run"])
                 elif resolve is not None:
                     self.fail(f"{path.name} resolves a sibling lock it does not checkout")
-        self.assertEqual(lock_refs, 8)
+        self.assertEqual(lock_refs, 7)
 
     def test_resolve_output_keys_match_the_constant(self) -> None:
         self.assertEqual(

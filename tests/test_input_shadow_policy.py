@@ -700,7 +700,6 @@ class EvidenceProbeTest(unittest.TestCase):
             (".quality/complexity-baseline.json", "scripts/complexity-ratchet.py"),
             ("scripts/actions-retention.py", "scripts/ghcr-retention.py"),
             (
-                "scripts/audit-workflow-hygiene.py",
                 "scripts/check_step_timeouts.py",
                 "scripts/ci-failure-clusters.py",
                 "scripts/merge-hygiene-audit.py",

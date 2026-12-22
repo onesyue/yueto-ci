@@ -70,7 +70,6 @@ POST_VALIDATION_PATHS = frozenset({
     ".quality/complexity-baseline.json",
     "policy/weekly-vuln-scan-targets.json",
     "scripts/actions-retention.py",
-    "scripts/audit-workflow-hygiene.py",
     "scripts/check_step_timeouts.py",
     "scripts/ci_check_ops_base.py",
     "scripts/ci-failure-clusters.py",

@@ -21,7 +21,7 @@
     {
       "name": "vars.YUEOPS_HOST_PANEL_HOST_PUBLIC", "kind": "value", "default": "",
       "workflows": ["alert-chain-deadman.yml"],
-      "description": "When the repository variable is unset, the workflow passes an empty string and the resolver reads the panel_host_public role from the host inventory."
+      "description": "Repository variable supplying the panel_host_public IPv4 for the decoupled public deadman observer; when unset, ops_host_public.py fails closed without checking out private onesyue/yueops."
     }
   ]
 }
