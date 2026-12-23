@@ -13,15 +13,22 @@ import tempfile
 import textwrap
 import unittest
 from pathlib import Path
+from datetime import datetime, timedelta, timezone
 
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 from pytest_shards.sharding import assign_ordinary
+from pytest_shards.config import (
+    ORDINARY_WEIGHT_MAX_AGE_SECONDS,
+    ORDINARY_WEIGHT_NEAR_RUNS,
+    ORDINARY_WEIGHT_SEARCH_LIMIT,
+)
 from pytest_shards.timing import (
     align_weights,
     artifact_names_from_listing,
     choose_weight_artifact,
+    classify_duration_age,
     fetch_previous_ordinary_weights,
     load_weight_document,
     merge_weight_documents,
@@ -34,6 +41,12 @@ from pytest_shards.timing import (
 )
 
 WORKFLOW = (ROOT / ".github/workflows/build.yml").read_text()
+
+FROZEN_NOW = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
+
+
+def _created(delta=timedelta(0)):
+    return (FROZEN_NOW + delta).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def step(name):
@@ -221,7 +234,10 @@ class OrdinaryShardWeightTest(unittest.TestCase):
 
             def runner(argv):
                 if argv[1:3] == ["run", "list"]:
-                    return 0, json.dumps([{"databaseId": 11}, {"databaseId": "10"}]), ""
+                    return 0, json.dumps([
+                        {"databaseId": 11, "createdAt": _created()},
+                        {"databaseId": "10"},
+                    ]), ""
                 if argv[1] == "api" and "/runs/11/" in argv[3]:
                     return 0, "ops-ordinary-weights-11-1\ttrue\nyueops-pytest-timing-11-1\tfalse\n", ""
                 if argv[1:3] == ["run", "download"]:
@@ -232,14 +248,18 @@ class OrdinaryShardWeightTest(unittest.TestCase):
                     return 0, "", ""
                 return 1, "", ""
 
-            status, _reason = fetch_previous_ordinary_weights(output, timing, runner=runner)
+            status, _reason = fetch_previous_ordinary_weights(
+                output, timing, runner=runner, now=FROZEN_NOW)
             self.assertEqual(status, "timed-events")
             self.assertTrue((timing / "events.jsonl").is_file())
             self.assertFalse(output.exists())
 
             def weights_runner(argv):
                 if argv[1:3] == ["run", "list"]:
-                    return 0, json.dumps([{"databaseId": 11}, {"databaseId": 10}]), ""
+                    return 0, json.dumps([
+                        {"databaseId": 11, "createdAt": _created()},
+                        {"databaseId": 10, "createdAt": _created()},
+                    ]), ""
                 if argv[1] == "api" and "/runs/11/" in argv[3]:
                     return 0, "yueops-pytest-timing-11-1\tfalse\n", ""
                 if argv[1] == "api" and "/runs/10/" in argv[3]:
@@ -252,9 +272,12 @@ class OrdinaryShardWeightTest(unittest.TestCase):
                     return 0, "", ""
                 return 1, "", ""
 
-            status, reason = fetch_previous_ordinary_weights(output, timing, runner=weights_runner)
+            status, reason = fetch_previous_ordinary_weights(
+                output, timing, runner=weights_runner, now=FROZEN_NOW)
             self.assertEqual(status, "stride")
-            self.assertEqual(reason, "ordinary weights file unusable")
+            self.assertEqual(
+                reason,
+                "ordinary weights file unusable; source_run=10 age=0s runs_behind=1")
 
     def test_merged_history_keeps_the_slower_sample_and_separates_it(self):
         modules = [f"tests/test_{index:02d}.py" for index in range(6)]
@@ -291,7 +314,10 @@ class OrdinaryShardWeightTest(unittest.TestCase):
 
             def runner(argv):
                 if argv[1:3] == ["run", "list"]:
-                    return 0, json.dumps([{"databaseId": 12}, {"databaseId": 11}]), ""
+                    return 0, json.dumps([
+                        {"databaseId": 12, "createdAt": _created()},
+                        {"databaseId": 11, "createdAt": _created()},
+                    ]), ""
                 if argv[1] == "api" and "/runs/12/" in argv[3]:
                     return 0, "ops-ordinary-weights-12-1\tfalse\n", ""
                 if argv[1] == "api" and "/runs/11/" in argv[3]:
@@ -307,8 +333,10 @@ class OrdinaryShardWeightTest(unittest.TestCase):
                     return 0, "", ""
                 return 1, "", ""
 
-            status, reason = fetch_previous_ordinary_weights(output, timing, runner=runner)
-            self.assertEqual((status, reason), ("timed", ""))
+            status, reason = fetch_previous_ordinary_weights(
+                output, timing, runner=runner, now=FROZEN_NOW)
+            self.assertEqual(
+                (status, reason), ("timed", "source_run=12 age=0s runs_behind=0"))
             self.assertEqual(json.loads(output.read_text()), {
                 "tests/test_a.py": 2500, "tests/test_b.py": 4000,
             })
@@ -357,6 +385,142 @@ class OrdinaryShardWeightTest(unittest.TestCase):
                         WORKFLOW.index("- name: Plan complete Ops jobs before collection"))
         self.assertLess(WORKFLOW.index("- name: Publish ordinary shard weights"),
                         WORKFLOW.index("- name: Retain complete validation verdict"))
+
+    def _duration_runner(self, runs, listings, files=None, forbidden=()):
+        files = files or {}
+        forbidden = set(forbidden)
+
+        def runner(argv):
+            if argv[1:3] == ["run", "list"]:
+                self.assertEqual(
+                    argv[argv.index("-L") + 1], str(ORDINARY_WEIGHT_SEARCH_LIMIT))
+                self.assertIn("createdAt", argv[argv.index("--json") + 1])
+                return 0, json.dumps(runs), ""
+            if argv[1] == "api":
+                path = argv[3]
+                run_id = int(path.split("/runs/", 1)[1].split("/", 1)[0])
+                return 0, listings.get(run_id, ""), ""
+            if argv[1:3] == ["run", "download"]:
+                run_id = int(argv[argv.index("download") + 1])
+                self.assertNotIn(run_id, forbidden)
+                dest = Path(argv[argv.index("-D") + 1])
+                dest.mkdir(parents=True, exist_ok=True)
+                filename, body = files[run_id]
+                (dest / filename).write_text(body)
+                return 0, "", ""
+            return 1, "", ""
+
+        return runner
+
+    def _fetch_duration(self, runner):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        output = root / "weights.json"
+        timing = root / "timing"
+        status, reason = fetch_previous_ordinary_weights(
+            output, timing, runner=runner, now=FROZEN_NOW)
+        captured = io.StringIO()
+        args = type("Args", (), {"output": output, "timing_output": timing})()
+        with contextlib.redirect_stderr(captured):
+            code = previous_ordinary_weights_command(
+                args, runner=runner, now=FROZEN_NOW)
+        self.assertEqual(code, 0)
+        self.assertIn(f"ORDINARY_WEIGHTS: {status} ({reason})", captured.getvalue())
+        return output, timing, status, reason
+
+    def test_frozen_clock_marks_fresh_refreshed_and_unusable_ages(self):
+        now = FROZEN_NOW
+
+        def age(when):
+            return int((now - when).total_seconds())
+
+        self.assertEqual(classify_duration_age(0, age(now - timedelta(hours=1))), "fresh")
+        self.assertEqual(
+            classify_duration_age(0, ORDINARY_WEIGHT_MAX_AGE_SECONDS), "fresh")
+        self.assertEqual(classify_duration_age(
+            ORDINARY_WEIGHT_NEAR_RUNS, age(now - timedelta(hours=3))), "refreshed")
+        self.assertEqual(
+            classify_duration_age(0, ORDINARY_WEIGHT_MAX_AGE_SECONDS + 1), "unusable")
+        self.assertEqual(classify_duration_age(0, -1), "unusable")
+        self.assertEqual(classify_duration_age(-1, 0), "unusable")
+        self.assertEqual(classify_duration_age(True, 0), "unusable")
+
+    def test_fresh_duration_names_the_source_run_and_keeps_a_recent_slow_sample(self):
+        runs = [
+            {"databaseId": 70, "createdAt": _created(-timedelta(minutes=30))},
+            {"databaseId": 69, "createdAt": _created(-timedelta(hours=2))},
+        ]
+        listings = {
+            70: "ops-ordinary-weights-70-1\tfalse\n",
+            69: "ops-ordinary-weights-69-1\tfalse\n",
+        }
+        files = {
+            70: ("ordinary-weights.json", json.dumps({
+                "tests/test_a.py": 100, "tests/test_b.py": 100,
+            })),
+            69: ("ordinary-weights.json", json.dumps({
+                "tests/test_a.py": 9000, "tests/test_b.py": 100,
+            })),
+        }
+        output, timing, status, reason = self._fetch_duration(
+            self._duration_runner(runs, listings, files))
+        self.assertEqual(status, "timed")
+        self.assertEqual(reason, "source_run=70 age=1800s runs_behind=0")
+        written = json.loads(output.read_text())
+        self.assertEqual(written, {"tests/test_a.py": 9000, "tests/test_b.py": 100})
+        self.assertTrue(all(type(value) is int for value in written.values()))
+        self.assertNotIn("source_run", output.read_text())
+        self.assertFalse(timing.exists())
+
+        bound = ORDINARY_WEIGHT_MAX_AGE_SECONDS
+        output, _timing, status, reason = self._fetch_duration(self._duration_runner(
+            [{"databaseId": 71, "createdAt": _created(-timedelta(seconds=bound))}],
+            {71: "ops-ordinary-weights-71-1\tfalse\n"},
+            {71: ("ordinary-weights.json", json.dumps({"tests/test_a.py": 5}))},
+        ))
+        self.assertEqual(status, "timed")
+        self.assertEqual(reason, f"source_run=71 age={bound}s runs_behind=0")
+        self.assertEqual(json.loads(output.read_text()), {"tests/test_a.py": 5})
+
+    def test_stale_duration_refreshes_from_the_newest_validation_artifact(self):
+        near = ORDINARY_WEIGHT_NEAR_RUNS
+        runs = [
+            {"databaseId": 1000 - index, "createdAt": _created(-timedelta(hours=1))}
+            for index in range(near)
+        ]
+        runs.append({"databaseId": 50, "createdAt": _created(-timedelta(hours=3))})
+        runs.append({
+            "databaseId": 49,
+            "createdAt": _created(-timedelta(seconds=ORDINARY_WEIGHT_MAX_AGE_SECONDS + 1)),
+        })
+        listings = {run["databaseId"]: "" for run in runs}
+        listings[50] = "ops-ordinary-weights-50-1\tfalse\n"
+        listings[49] = "ops-ordinary-weights-49-1\tfalse\n"
+        files = {
+            50: ("ordinary-weights.json", json.dumps({"tests/test_a.py": 100})),
+            49: ("ordinary-weights.json", json.dumps({"tests/test_a.py": 999999})),
+        }
+        output, timing, status, reason = self._fetch_duration(self._duration_runner(
+            runs, listings, files, forbidden={49}))
+        self.assertEqual(status, "refreshed")
+        self.assertEqual(reason, f"source_run=50 age=10800s runs_behind={near}")
+        self.assertEqual(json.loads(output.read_text()), {"tests/test_a.py": 100})
+        self.assertNotIn("999999", output.read_text())
+        self.assertNotIn("source_run", output.read_text())
+        self.assertFalse(timing.exists())
+
+    def test_unusable_duration_keeps_the_stride_and_names_the_source(self):
+        age = ORDINARY_WEIGHT_MAX_AGE_SECONDS + 1
+        output, timing, status, reason = self._fetch_duration(self._duration_runner(
+            [{"databaseId": 50, "createdAt": _created(-timedelta(seconds=age))}],
+            {50: "ops-ordinary-weights-50-1\tfalse\n"},
+            forbidden={50},
+        ))
+        self.assertEqual(status, "stride")
+        self.assertEqual(reason, f"stale source_run=50 age={age}s runs_behind=0")
+        self.assertFalse(output.exists())
+        self.assertFalse(timing.exists())
 
     def _events(self, rows):
         directory = tempfile.TemporaryDirectory()
