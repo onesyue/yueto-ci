@@ -16,14 +16,19 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+import sys
 import tomllib
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
+_CI_LIB = str(Path(__file__).resolve().parent / "lib")
+if _CI_LIB not in sys.path:
+    sys.path.insert(0, _CI_LIB)
+from ci_constants import _MAX_LISTED
+
 COOLDOWN_DAYS = 7
 COOLDOWN_CODE = "dependency_cooldown"
 UNKNOWN_CODE = "dependency_release_unknown"
-_MAX_LISTED = 20
 _NONREGISTRY = "nr:"
 _UNPINNED = "unpin:"
 

@@ -24,19 +24,20 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 
+_CI_LIB = str(Path(__file__).resolve().parent / "lib")
+if _CI_LIB not in sys.path:
+    sys.path.insert(0, _CI_LIB)
+from ci_constants import MAX_JSON, MAX_NODEID, _NS_MAX, _NS_MIN
+
 SCHEMA = 1
-MAX_JSON = 1_000_000
 MAX_JUNIT = 32 * 1024 * 1024
 MAX_EVENTS = 32 * 1024 * 1024
-MAX_NODEID = 2048
 _SHA = re.compile(r"^[0-9a-f]{40}$")
 _NUM = re.compile(r"^[1-9][0-9]{0,18}$")
 _JOB_PART = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
 _ARTIFACT = re.compile(
     r"^(?:ops-shard|yueops-pytest-timing)-([1-9][0-9]{0,18})-([1-9][0-9]{0,18})(?:-(.+))?$"
 )
-_NS_MIN = 946_684_800_000_000_000
-_NS_MAX = 4_102_444_800_000_000_000
 _RESULT_NAMES = {"events.jsonl", "pytest.xml", "junit.xml"}
 
 
