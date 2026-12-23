@@ -24,9 +24,11 @@ from pytest_shards.timing import (
     choose_weight_artifact,
     fetch_previous_ordinary_weights,
     load_weight_document,
+    merge_weight_documents,
     previous_ordinary_weights_command,
     publish_ordinary_weights,
     resolve_ordinary_weights,
+    select_ordinary_weight_artifacts,
     select_weight_artifact,
     weights_from_events,
 )
@@ -186,6 +188,18 @@ class OrdinaryShardWeightTest(unittest.TestCase):
             (11, ["yueops-pytest-timing-11-1"]),
             (10, ["ops-ordinary-weights-10-1"]),
         ]), (10, "ops-ordinary-weights-10-1"))
+        self.assertEqual(select_weight_artifact([
+            (12, ["ops-ordinary-weights-12-1"]),
+            (11, ["ops-ordinary-weights-11-1"]),
+        ]), (12, "ops-ordinary-weights-12-1"))
+        self.assertEqual(select_ordinary_weight_artifacts([
+            (12, ["ops-ordinary-weights-12-1"]),
+            (11, ["yueops-pytest-timing-11-1", "ops-ordinary-weights-11-1"]),
+            (10, "not-a-list"),
+        ]), [
+            (12, "ops-ordinary-weights-12-1"),
+            (11, "ops-ordinary-weights-11-1"),
+        ])
         self.assertEqual(artifact_names_from_listing(
             "ops-ordinary-weights-11-1\ttrue\nyueops-pytest-timing-11-1\tfalse\n"),
             ["yueops-pytest-timing-11-1"])
@@ -241,6 +255,64 @@ class OrdinaryShardWeightTest(unittest.TestCase):
             status, reason = fetch_previous_ordinary_weights(output, timing, runner=weights_runner)
             self.assertEqual(status, "stride")
             self.assertEqual(reason, "ordinary weights file unusable")
+
+    def test_merged_history_keeps_the_slower_sample_and_separates_it(self):
+        modules = [f"tests/test_{index:02d}.py" for index in range(6)]
+        latest = dict.fromkeys(modules, 1000)
+        latest[modules[0]] = 100
+        earlier = dict.fromkeys(modules, 1000)
+        earlier[modules[0]] = 9000
+        merged = merge_weight_documents([
+            latest, earlier, {}, {"tests/test_00.py": 0, "tests/test_01.py": True},
+        ])
+        self.assertEqual(merged[modules[0]], 9000)
+        self.assertEqual(merged[modules[1]], 1000)
+        self.assertNotIn(True, merged.values())
+        self.assertIsNone(merge_weight_documents([{}, {"tests/test_00.py": 0}, []]))
+        outcome = dict.fromkeys(modules, 1000)
+        outcome[modules[0]] = 9000
+
+        def peak(plan):
+            return max(sum(outcome[module] for module in item["modules"]) for item in plan)
+
+        hidden = assign_ordinary(modules, 3, latest)
+        revealed = assign_ordinary(modules, 3, merged)
+        self.assertLess(peak(revealed), peak(hidden))
+        heavy = next(item for item in revealed if modules[0] in item["modules"])
+        self.assertEqual(heavy["modules"], [modules[0]])
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            output = root / "weights.json"
+            timing = root / "timing"
+            files = {
+                12: {"tests/test_a.py": 100, "tests/test_b.py": 4000},
+                11: {"tests/test_a.py": 2500, "tests/test_b.py": 100, "tests/test_c.py": 0},
+            }
+
+            def runner(argv):
+                if argv[1:3] == ["run", "list"]:
+                    return 0, json.dumps([{"databaseId": 12}, {"databaseId": 11}]), ""
+                if argv[1] == "api" and "/runs/12/" in argv[3]:
+                    return 0, "ops-ordinary-weights-12-1\tfalse\n", ""
+                if argv[1] == "api" and "/runs/11/" in argv[3]:
+                    return 0, (
+                        "ops-ordinary-weights-11-1\tfalse\n"
+                        "yueops-pytest-timing-11-1\tfalse\n"
+                    ), ""
+                if argv[1:3] == ["run", "download"]:
+                    run_id = int(argv[argv.index("download") + 1])
+                    dest = Path(argv[argv.index("-D") + 1])
+                    dest.mkdir(parents=True, exist_ok=True)
+                    (dest / "ordinary-weights.json").write_text(json.dumps(files[run_id]))
+                    return 0, "", ""
+                return 1, "", ""
+
+            status, reason = fetch_previous_ordinary_weights(output, timing, runner=runner)
+            self.assertEqual((status, reason), ("timed", ""))
+            self.assertEqual(json.loads(output.read_text()), {
+                "tests/test_a.py": 2500, "tests/test_b.py": 4000,
+            })
+            self.assertFalse(timing.exists())
 
     def test_missing_gh_and_missing_admission_do_not_fail_the_command(self):
         with tempfile.TemporaryDirectory() as directory:

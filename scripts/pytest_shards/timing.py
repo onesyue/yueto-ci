@@ -56,6 +56,26 @@ def align_weights(modules, raw):
     return {module: aligned.get(module, fill) for module in modules}
 
 
+def merge_weight_documents(documents):
+    """Element-wise maximum of positive integer milliseconds.
+
+    A later fast sample must not hide an earlier slow sample of the same
+    module. Non-positive and non-integer values are ignored. No usable
+    sample leaves the caller on the stride.
+    """
+    merged = {}
+    for document in documents:
+        if not isinstance(document, dict):
+            continue
+        for key, value in document.items():
+            if type(key) is not str or not _positive_millis(value):
+                continue
+            previous = merged.get(key)
+            if previous is None or value > previous:
+                merged[key] = value
+    return merged or None
+
+
 def weights_from_events(path, ordinary):
     """Sum measured case phases into integer milliseconds, minimum 1."""
     try:
@@ -154,6 +174,23 @@ def select_weight_artifact(catalog):
     return weights or timing
 
 
+def select_ordinary_weight_artifacts(catalog):
+    """Every ordinary-weights artifact in a newest-first catalog.
+
+    ``select_weight_artifact`` still returns one name so a weights artifact
+    beats passive timing. Planning merges every weights artifact instead, so
+    an older slow sample is not dropped when a newer file exists.
+    """
+    chosen = []
+    for run_id, names in catalog:
+        if not isinstance(names, list):
+            continue
+        for name in names:
+            if isinstance(name, str) and name.startswith(ORDINARY_WEIGHTS_PREFIX):
+                chosen.append((run_id, name))
+    return chosen
+
+
 def artifact_names_from_listing(text):
     """Parse ``name<TAB>expired`` lines. Expired and unrelated names are omitted."""
     names = []
@@ -175,8 +212,30 @@ def _default_gh(argv):
     return completed.returncode, completed.stdout, ""
 
 
+def _download_ordinary_weights(run, run_id, name):
+    """Return ``(document, reason)``. A missing file keeps the caller's stride."""
+    destination = Path(tempfile.mkdtemp(prefix="ordinary-weights-"))
+    try:
+        code, _stdout, _stderr = run([
+            "gh", "run", "download", str(run_id), "-R", "onesyue/yueto-ci",
+            "-n", name, "-D", str(destination),
+        ])
+        if code != 0:
+            return None, "artifact download failed"
+        found = [path for path in destination.rglob("ordinary-weights.json")
+                 if path.is_file() and not path.is_symlink()]
+        if len(found) != 1:
+            return None, "ordinary weights file missing"
+        document = load_weight_document(found[0])
+        if not document:
+            return None, "ordinary weights file unusable"
+        return document, ""
+    finally:
+        shutil.rmtree(destination, ignore_errors=True)
+
+
 def fetch_previous_ordinary_weights(output, timing_output, runner=None):
-    """Download the previous run's weights. Failure returns the stride status."""
+    """Merge recent ordinary-weight artifacts. Failure returns the stride status."""
     run = runner or _default_gh
     code, stdout, _stderr = run([
         "gh", "run", "list", "-R", "onesyue/yueto-ci", "-w", "build.yml",
@@ -205,8 +264,24 @@ def fetch_previous_ordinary_weights(output, timing_output, runner=None):
         if code != 0:
             continue
         catalog.append((run_id, artifact_names_from_listing(stdout)))
+    weight_artifacts = select_ordinary_weight_artifacts(catalog)
+    if weight_artifacts:
+        documents = []
+        failure = None
+        for run_id, name in weight_artifacts:
+            document, reason = _download_ordinary_weights(run, run_id, name)
+            if document is None:
+                failure = failure or reason
+                continue
+            documents.append(document)
+        merged = merge_weight_documents(documents)
+        if merged is None:
+            return "stride", failure or "ordinary weights file unusable"
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(json.dumps(merged, sort_keys=True) + "\n")
+        return "timed", ""
     chosen = select_weight_artifact(catalog)
-    if chosen is None:
+    if chosen is None or str(chosen[1]).startswith(ORDINARY_WEIGHTS_PREFIX):
         return "stride", "no usable artifact"
     run_id, name = chosen
     destination = Path(tempfile.mkdtemp(prefix="ordinary-weights-"))
@@ -217,17 +292,6 @@ def fetch_previous_ordinary_weights(output, timing_output, runner=None):
         ])
         if code != 0:
             return "stride", "artifact download failed"
-        if name.startswith(ORDINARY_WEIGHTS_PREFIX):
-            found = [path for path in destination.rglob("ordinary-weights.json")
-                     if path.is_file() and not path.is_symlink()]
-            if len(found) != 1:
-                return "stride", "ordinary weights file missing"
-            document = load_weight_document(found[0])
-            if not document:
-                return "stride", "ordinary weights file unusable"
-            output.parent.mkdir(parents=True, exist_ok=True)
-            output.write_text(json.dumps(document, sort_keys=True) + "\n")
-            return "timed", ""
         found = [path for path in destination.rglob("events.jsonl")
                  if path.is_file() and not path.is_symlink()]
         if len(found) != 1:
