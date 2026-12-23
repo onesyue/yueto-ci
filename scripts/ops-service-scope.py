@@ -58,19 +58,7 @@ def _check_prefix(prefix: str) -> None:
         raise ScopeError(f"bad prefix {prefix!r}")
 
 
-def load_manifest(path: Path | None = None, services_path: Path | None = None) -> dict:
-    document = Path(path) if path is not None else manifest_path()
-    catalog_path = Path(services_path) if services_path is not None else services_catalog_path()
-    try:
-        raw = json.loads(document.read_text(encoding="utf-8"))
-        catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise ScopeError(f"scope manifest is unreadable: {exc}") from exc
-    if not isinstance(raw, dict) or set(raw) != MANIFEST_KEYS:
-        raise ScopeError("unexpected scope manifest keys")
-    if type(raw["schema"]) is not int or raw["schema"] != SCHEMA:
-        raise ScopeError("schema must be 1")
-    services = raw["services"]
+def _check_service_catalog(services: object, catalog: object) -> None:
     if (
         not isinstance(services, list)
         or not services
@@ -89,6 +77,22 @@ def load_manifest(path: Path | None = None, services_path: Path | None = None) -
     )
     if services != ops:
         raise ScopeError("manifest services must equal the sorted ops services")
+
+
+def load_manifest(path: Path | None = None, services_path: Path | None = None) -> dict:
+    document = Path(path) if path is not None else manifest_path()
+    catalog_path = Path(services_path) if services_path is not None else services_catalog_path()
+    try:
+        raw = json.loads(document.read_text(encoding="utf-8"))
+        catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ScopeError(f"scope manifest is unreadable: {exc}") from exc
+    if not isinstance(raw, dict) or set(raw) != MANIFEST_KEYS:
+        raise ScopeError("unexpected scope manifest keys")
+    if type(raw["schema"]) is not int or raw["schema"] != SCHEMA:
+        raise ScopeError("schema must be 1")
+    services = raw["services"]
+    _check_service_catalog(services, catalog)
     owned = raw["owned"]
     tests = raw["tests"]
     shared = raw["shared"]
