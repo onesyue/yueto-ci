@@ -93,3 +93,18 @@ NODE_EXPECTED_PATH_NEEDLE = 'expected_path = f"{BIN_YUE_NODE_PREFIX}{role}"'
 
 POSTGRES_PORT = 5432
 BOARD_E2E_PUBLISHED_POSTGRES_PORT = 55434
+
+# --- Flake ledger input bounds. ---
+
+# One JSON document or one pytest events.jsonl line, in bytes.
+MAX_JSON = 1_000_000
+# Pytest node id character cap.
+MAX_NODEID = 2048
+# Nanoseconds from 2000-01-01T00:00:00Z through 2100-01-01T00:00:00Z.
+_NS_MIN = 946_684_800_000_000_000
+_NS_MAX = 4_102_444_800_000_000_000
+
+# --- Dependency cooldown. ---
+
+# Admission text lists this many findings, then a count of the rest.
+_MAX_LISTED = 20

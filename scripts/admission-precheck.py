@@ -4,7 +4,10 @@
 Run from the trusted yueto-ci checkout; --source is the local yueops checkout.
 A head commit is admitted when it is on the default branch and signed by
 policy/yueops-owner-signers.json. No checkout, source execution or network.
-pytest-shards.skip_blob_precheck also has to pass.
+pytest-shards.skip_blob_precheck also has to pass. A non-security dependency
+upgrade must be at least 7 days old. An unknown release date fails closed
+as UNKNOWN. CVE, GHSA, and PYSEC citations are exempt. The release-date
+lookup is injected, and the default lookup does not use the network.
 This is not a substitute for full build validation.
 """
 import argparse
@@ -23,6 +26,7 @@ from admission_diagnostics import (
     render_summary,
 )
 from pytest_shards import policy_history, support
+from dependency_cooldown import check_range, load_release_registry
 
 RUNTIME_REQUIRED = "owner-signed source inputs bound; runtime admission still required"
 
@@ -37,7 +41,7 @@ def skip_baseline_rejection(source, head):
     return False, "skip baseline rejects the head: " + " ".join(lines)
 
 
-def precheck(source, base, head):
+def precheck(source, base, head, *, release_lookup=None, now=None):
     for revision in (base, head):
         if not re.fullmatch(r"[0-9a-f]{40}", revision):
             raise ValueError("--base and --head must be full commit SHAs")
@@ -66,6 +70,11 @@ def precheck(source, base, head):
         return rejected
     if policy_rejection is not None:
         return False, policy_rejection
+    admitted, why = check_range(
+        source, base, head, git=support.git, now=now, release_lookup=release_lookup,
+    )
+    if not admitted:
+        return False, why
     return True, accepted_reason
 
 
@@ -79,6 +88,8 @@ def main(argv=None):
     parser.add_argument("--source", type=Path, default=ROOT.parent / "yueops")
     parser.add_argument("--base", required=True)
     parser.add_argument("--head", required=True)
+    parser.add_argument("--release-registry", type=Path,
+                        help="injected release-date registry; unknown dates still fail closed")
     output = parser.add_mutually_exclusive_group()
     output.add_argument("--summary", choices=("json", "text"), help="输出不含原始证据的准入根因摘要")
     output.add_argument("--json", dest="summary", action="store_const", const="json",
@@ -89,7 +100,9 @@ def main(argv=None):
         print(render_summary("json", "error", {"input": 1}))
         return 2
     try:
-        accepted, reason = precheck(args.source, args.base, args.head)
+        lookup = load_release_registry(args.release_registry) if args.release_registry else None
+        kwargs = {} if lookup is None else {"release_lookup": lookup}
+        accepted, reason = precheck(args.source, args.base, args.head, **kwargs)
     except (ValueError, OSError, subprocess.SubprocessError, LookupError, TypeError, RecursionError) as error:
         print("ADMISSION_ERROR: invalid commits, missing local history or unreadable policy", file=sys.stderr)
         if args.summary:

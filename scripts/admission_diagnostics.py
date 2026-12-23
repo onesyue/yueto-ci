@@ -19,6 +19,8 @@ _CAUSES = {
     "default_branch": "默认分支校验失败",
     "signature": "签名校验失败",
     "source_evidence": SOURCE_EVIDENCE_REJECTED,
+    "dependency_cooldown": "依赖冷却期未到",
+    "dependency_release_unknown": "依赖发布日期未知",
     "admission": "其他准入拒绝",
     "input": "输入或证据不可用",
     "assertion": "断言失败",
@@ -36,6 +38,8 @@ _HINTS = {
     "source_evidence": "核对目标提交的源码清单、签名和跳过用例基线，确保它们绑定到同一份源码。",
     "signature": "使用 git verify-commit 检查目标提交，确认签名密钥在 policy/yueops-owner-signers.json 中。",
     "skip_baseline": "比对跳过用例基线，修复新增或变更的跳过项后重新运行分片检查。",
+    "dependency_cooldown": "非安全依赖升级需满 7 天。等待该发布满 7 天，或在提交说明中同时写明 CVE、GHSA 或 PYSEC 编号和包名。",
+    "dependency_release_unknown": "无法确定依赖的发布日期，准入失败。提供注入的发布日期登记；日期未知时不得放行。",
     "runtime_required": "继续运行构建流程中的运行时准入检查，确认已绑定的源码输入通过验证。",
     "admission": "核对目标提交的来源证据和准入策略，修复不一致后重新预检。",
 }
@@ -46,11 +50,16 @@ def admission_cause(reason):
     if not isinstance(reason, str) or not reason.strip():
         return "unparsed"
     reason = reason.strip()
-    for key in ("skip_baseline", "default_branch", "signature", "source_evidence"):
+    for key in ("skip_baseline", "default_branch", "signature", "source_evidence",
+                "dependency_cooldown", "dependency_release_unknown"):
         if reason == _CAUSES[key]:
             return key
     if reason.startswith("skip baseline rejects"):
         return "skip_baseline"
+    if "dependency_release_unknown" in reason:
+        return "dependency_release_unknown"
+    if "dependency_cooldown" in reason:
+        return "dependency_cooldown"
     if "default branch ref is missing" in reason or "not on the default branch" in reason:
         return "default_branch"
     if "signature" in reason or "not a signed commit" in reason:
