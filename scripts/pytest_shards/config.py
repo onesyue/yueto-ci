@@ -133,6 +133,16 @@ ORDINARY_WEIGHTS_PREFIX = "ops-ordinary-weights-"
 PASSIVE_TIMING_PREFIX = "yueops-pytest-timing-"
 
 
+# Duration history used to balance ordinary shards. An artifact older than
+# this is not a planning input. A source this many newer successes behind
+# the list head is stale, and planning refreshes it from the newest artifact
+# that is still inside the age bound. The search limit is one run-list page;
+# past it, planning keeps the stride.
+ORDINARY_WEIGHT_MAX_AGE_SECONDS = 7 * 24 * 60 * 60
+ORDINARY_WEIGHT_NEAR_RUNS = 8
+ORDINARY_WEIGHT_SEARCH_LIMIT = 40
+
+
 ESTATE_INPUT_PATHS = {
     "qa/package.json", "qa/package-lock.json", "telegram-bot/yue/pyproject.toml",
     "tests/node_resource_fixture.py", "tests/native/subscribe_template_baseline_cas_pg.py",

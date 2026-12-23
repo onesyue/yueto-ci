@@ -12,6 +12,7 @@ from .support import (
     encoded,
     read_json,
     require,
+    reference_role_for,
     role_order,
     runner_summary,
     sha,
@@ -40,7 +41,7 @@ def _inspect_reference(value, reference, attempts):
             "missing or unexpected reference parts")
     parts = [
         inspect_session(root / a["id"], value, a | {"collect_only": True}, expected_empty=True,
-                        execution_attempt=attempts.get("reference-" + a["id"], attempts.get("reference")))
+                        execution_attempt=attempts.get(reference_role_for(value, a["id"]), attempts.get("reference")))
         for a in assignments
     ]
     joined = require_reference_join(parts, payload.get("nodeids"), payload.get("collection_skips"))

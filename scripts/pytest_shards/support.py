@@ -257,9 +257,42 @@ def seal(value, key):
     return value
 
 
+# Ordinary reference collects share a job. Eight assignments stay on one runner
+# without returning to a single full-plan collect: each assignment keeps its own
+# interpreter, part directory, node ids and collection skips. Serial collection
+# stays reference-serial. Role names match the admission fingerprint.
+REFERENCE_ORDINARY_BATCH = 8
+
+
+def reference_batches(value):
+    """Return ``(role, assignment ids)`` for each reference collect job.
+
+    The batch index is the group's place, not an assignment id.
+    ``reference-ordinary-000`` owns the first ordinary group, including
+    ``ordinary-000`` and its neighbors. Attempt lookup uses this role.
+    """
+    ordinary = [item["id"] for item in value["assignments"] if item["id"] != "serial"]
+    serial = [item["id"] for item in value["assignments"] if item["id"] == "serial"]
+    batches = []
+    width = REFERENCE_ORDINARY_BATCH
+    for start in range(0, len(ordinary), width):
+        group = ordinary[start:start + width]
+        batches.append((f"reference-ordinary-{start // width:03d}", group))
+    if serial:
+        batches.append(("reference-serial", serial))
+    return batches
+
+
+def reference_role_for(value, assignment_id):
+    for role, group in reference_batches(value):
+        if assignment_id in group:
+            return role
+    require(False, "unknown reference part")
+
+
 def role_order(value):
     assignments = [a["id"] for a in value["assignments"]]
-    parts = [f"reference-{assignment}" for assignment in assignments]
+    parts = [role for role, _group in reference_batches(value)]
     return ["native", *parts, *[a for a in assignments if a == "serial"],
             *[a for a in assignments if a != "serial"]]
 

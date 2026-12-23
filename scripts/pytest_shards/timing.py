@@ -1,4 +1,11 @@
-"""Ordinary-shard timing model and weight artifact selection."""
+"""Ordinary-shard timing model and weight artifact selection.
+
+Weights are module milliseconds from successful validation artifacts. They
+stay out of the sealed plan. A source inside the age bound and the near
+success window is fresh. A source past that window but still inside the age
+bound is refreshed from the newest usable artifact. Missing, corrupt, or
+older data keeps the stride.
+"""
 from __future__ import annotations
 
 import importlib.util
@@ -8,9 +15,16 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
 
-from .config import ORDINARY_WEIGHTS_PREFIX, PASSIVE_TIMING_PREFIX
+from .config import (
+    ORDINARY_WEIGHT_MAX_AGE_SECONDS,
+    ORDINARY_WEIGHT_NEAR_RUNS,
+    ORDINARY_WEIGHT_SEARCH_LIMIT,
+    ORDINARY_WEIGHTS_PREFIX,
+    PASSIVE_TIMING_PREFIX,
+)
 from .support import ROOT, read_json, source_evidence
 
 
@@ -54,6 +68,26 @@ def align_weights(modules, raw):
         return None
     fill = _lower_median(known)
     return {module: aligned.get(module, fill) for module in modules}
+
+
+def merge_weight_documents(documents):
+    """Element-wise maximum of positive integer milliseconds.
+
+    A later fast sample must not hide an earlier slow sample of the same
+    module. Non-positive and non-integer values are ignored. No usable
+    sample leaves the caller on the stride.
+    """
+    merged = {}
+    for document in documents:
+        if not isinstance(document, dict):
+            continue
+        for key, value in document.items():
+            if type(key) is not str or not _positive_millis(value):
+                continue
+            previous = merged.get(key)
+            if previous is None or value > previous:
+                merged[key] = value
+    return merged or None
 
 
 def weights_from_events(path, ordinary):
@@ -154,6 +188,23 @@ def select_weight_artifact(catalog):
     return weights or timing
 
 
+def select_ordinary_weight_artifacts(catalog):
+    """Every ordinary-weights artifact in a newest-first catalog.
+
+    ``select_weight_artifact`` still returns one name so a weights artifact
+    beats passive timing. Planning merges every weights artifact instead, so
+    an older slow sample is not dropped when a newer file exists.
+    """
+    chosen = []
+    for run_id, names in catalog:
+        if not isinstance(names, list):
+            continue
+        for name in names:
+            if isinstance(name, str) and name.startswith(ORDINARY_WEIGHTS_PREFIX):
+                chosen.append((run_id, name))
+    return chosen
+
+
 def artifact_names_from_listing(text):
     """Parse ``name<TAB>expired`` lines. Expired and unrelated names are omitted."""
     names = []
@@ -175,40 +226,8 @@ def _default_gh(argv):
     return completed.returncode, completed.stdout, ""
 
 
-def fetch_previous_ordinary_weights(output, timing_output, runner=None):
-    """Download the previous run's weights. Failure returns the stride status."""
-    run = runner or _default_gh
-    code, stdout, _stderr = run([
-        "gh", "run", "list", "-R", "onesyue/yueto-ci", "-w", "build.yml",
-        "-s", "success", "-L", "8", "--json", "databaseId",
-    ])
-    if code != 0:
-        return "stride", "run list failed"
-    try:
-        listed = json.loads(stdout)
-    except json.JSONDecodeError:
-        return "stride", "run list was not JSON"
-    if not isinstance(listed, list):
-        return "stride", "run list was not a list"
-    catalog = []
-    for item in listed:
-        if not isinstance(item, dict) or type(item.get("databaseId")) is not int:
-            continue
-        run_id = item["databaseId"]
-        if run_id < 1:
-            continue
-        code, stdout, _stderr = run([
-            "gh", "api", "--paginate",
-            f"/repos/onesyue/yueto-ci/actions/runs/{run_id}/artifacts",
-            "--jq", ".artifacts[] | [.name, .expired] | @tsv",
-        ])
-        if code != 0:
-            continue
-        catalog.append((run_id, artifact_names_from_listing(stdout)))
-    chosen = select_weight_artifact(catalog)
-    if chosen is None:
-        return "stride", "no usable artifact"
-    run_id, name = chosen
+def _download_ordinary_weights(run, run_id, name):
+    """Return ``(document, reason)``. A missing file keeps the caller's stride."""
     destination = Path(tempfile.mkdtemp(prefix="ordinary-weights-"))
     try:
         code, _stdout, _stderr = run([
@@ -216,25 +235,223 @@ def fetch_previous_ordinary_weights(output, timing_output, runner=None):
             "-n", name, "-D", str(destination),
         ])
         if code != 0:
-            return "stride", "artifact download failed"
-        if name.startswith(ORDINARY_WEIGHTS_PREFIX):
-            found = [path for path in destination.rglob("ordinary-weights.json")
-                     if path.is_file() and not path.is_symlink()]
-            if len(found) != 1:
-                return "stride", "ordinary weights file missing"
-            document = load_weight_document(found[0])
-            if not document:
-                return "stride", "ordinary weights file unusable"
-            output.parent.mkdir(parents=True, exist_ok=True)
-            output.write_text(json.dumps(document, sort_keys=True) + "\n")
-            return "timed", ""
+            return None, "artifact download failed"
+        found = [path for path in destination.rglob("ordinary-weights.json")
+                 if path.is_file() and not path.is_symlink()]
+        if len(found) != 1:
+            return None, "ordinary weights file missing"
+        document = load_weight_document(found[0])
+        if not document:
+            return None, "ordinary weights file unusable"
+        return document, ""
+    finally:
+        shutil.rmtree(destination, ignore_errors=True)
+
+
+def _parse_created_at(value):
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        return None
+    return parsed.astimezone(timezone.utc)
+
+
+def _parse_successes(listed):
+    """Newest-first successes. A non-list is rejected; bad rows are skipped."""
+    if not isinstance(listed, list):
+        return None
+    rows = []
+    for item in listed:
+        if not isinstance(item, dict) or type(item.get("databaseId")) is not int:
+            continue
+        run_id = item["databaseId"]
+        if run_id < 1:
+            continue
+        rows.append({
+            "run_id": run_id,
+            "created": _parse_created_at(item.get("createdAt")),
+            "runs_behind": len(rows),
+        })
+    return rows
+
+
+def _source_detail(row, now):
+    age = int((now - row["created"]).total_seconds())
+    return f"source_run={row['run_id']} age={age}s runs_behind={row['runs_behind']}"
+
+
+def classify_duration_age(runs_behind, age_seconds):
+    """Return fresh, refreshed, or unusable for one duration source.
+
+    ``runs_behind`` counts newer successful runs. A source past the near
+    window is refreshed when its age is still inside the bound.
+    """
+    if (type(runs_behind) is not int or runs_behind < 0
+            or type(age_seconds) is not int or age_seconds < 0
+            or age_seconds > ORDINARY_WEIGHT_MAX_AGE_SECONDS):
+        return "unusable"
+    if runs_behind >= ORDINARY_WEIGHT_NEAR_RUNS:
+        return "refreshed"
+    return "fresh"
+
+
+def _aware_now(now):
+    if now is None:
+        return datetime.now(timezone.utc)
+    if now.tzinfo is None or now.utcoffset() is None:
+        raise ValueError("now lacks a timezone")
+    return now.astimezone(timezone.utc)
+
+
+def _artifact_names(run, run_id):
+    code, stdout, _stderr = run([
+        "gh", "api", "--paginate",
+        f"/repos/onesyue/yueto-ci/actions/runs/{run_id}/artifacts",
+        "--jq", ".artifacts[] | [.name, .expired] | @tsv",
+    ])
+    if code != 0:
+        return None
+    return artifact_names_from_listing(stdout)
+
+
+def _has_weights(names):
+    return any(name.startswith(ORDINARY_WEIGHTS_PREFIX) for name in names)
+
+
+def _collect_duration_catalog(run, successes, now):
+    """Artifact names still inside the age bound, newest first.
+
+    The first over-age duration artifact is remembered so a refusal can name
+    it. It is not downloaded and it is not merged into the weights.
+    """
+    catalog = []
+    meta = {}
+    stale = None
+    newest_weight_behind = None
+    weight_count = 0
+    max_age = timedelta(seconds=ORDINARY_WEIGHT_MAX_AGE_SECONDS)
+    for row in successes:
+        behind = row["runs_behind"]
+        if behind >= ORDINARY_WEIGHT_SEARCH_LIMIT:
+            break
+        if (newest_weight_behind is not None
+                and behind - newest_weight_behind >= ORDINARY_WEIGHT_NEAR_RUNS):
+            break
+        created = row["created"]
+        if created is None or created > now:
+            continue
+        if now - created > max_age:
+            if newest_weight_behind is None and stale is None:
+                names = _artifact_names(run, row["run_id"])
+                if names:
+                    stale = row
+            break
+        names = _artifact_names(run, row["run_id"])
+        if names is None:
+            continue
+        meta[row["run_id"]] = row
+        catalog.append((row["run_id"], names))
+        if not _has_weights(names):
+            continue
+        weight_count += 1
+        if newest_weight_behind is None:
+            newest_weight_behind = behind
+        if weight_count >= ORDINARY_WEIGHT_NEAR_RUNS:
+            break
+    return catalog, meta, stale
+
+
+def _with_source(reason, row, now):
+    if row is None or row.get("created") is None:
+        return reason
+    return f"{reason}; {_source_detail(row, now)}"
+
+
+def fetch_previous_ordinary_weights(output, timing_output, runner=None, now=None):
+    """Merge fresh ordinary-weight artifacts. Unusable history keeps the stride.
+
+    The written file is only module milliseconds. Source run and age are
+    returned for the diagnostic and are not stored in the weight document.
+    """
+    run = runner or _default_gh
+    now = _aware_now(now)
+    code, stdout, _stderr = run([
+        "gh", "run", "list", "-R", "onesyue/yueto-ci", "-w", "build.yml",
+        "-s", "success", "-L", str(ORDINARY_WEIGHT_SEARCH_LIMIT),
+        "--json", "databaseId,createdAt",
+    ])
+    if code != 0:
+        return "stride", "run list failed"
+    try:
+        listed = json.loads(stdout)
+    except json.JSONDecodeError:
+        return "stride", "run list was not JSON"
+    successes = _parse_successes(listed)
+    if successes is None:
+        return "stride", "run list was not a list"
+    catalog, meta, stale = _collect_duration_catalog(run, successes, now)
+    weight_artifacts = select_ordinary_weight_artifacts(catalog)
+    if weight_artifacts:
+        documents = []
+        failure = None
+        failure_row = None
+        used = None
+        for run_id, name in weight_artifacts:
+            document, reason = _download_ordinary_weights(run, run_id, name)
+            if document is None:
+                if failure is None:
+                    failure = reason
+                    failure_row = meta.get(run_id)
+                continue
+            if used is None:
+                used = run_id
+            documents.append(document)
+        merged = merge_weight_documents(documents)
+        if merged is None:
+            return "stride", _with_source(
+                failure or "ordinary weights file unusable", failure_row, now)
+        row = meta[used]
+        age = int((now - row["created"]).total_seconds())
+        kind = classify_duration_age(row["runs_behind"], age)
+        detail = _source_detail(row, now)
+        if kind == "unusable":
+            return "stride", f"stale {detail}"
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(json.dumps(merged, sort_keys=True) + "\n")
+        status = "timed" if kind == "fresh" else "refreshed"
+        return status, detail
+    chosen = select_weight_artifact(catalog)
+    if chosen is None or str(chosen[1]).startswith(ORDINARY_WEIGHTS_PREFIX):
+        if stale is not None:
+            return "stride", f"stale {_source_detail(stale, now)}"
+        return "stride", "no usable artifact"
+    run_id, name = chosen
+    row = meta[run_id]
+    detail = _source_detail(row, now)
+    age = int((now - row["created"]).total_seconds())
+    kind = classify_duration_age(row["runs_behind"], age)
+    if kind == "unusable":
+        return "stride", f"stale {detail}"
+    destination = Path(tempfile.mkdtemp(prefix="ordinary-weights-"))
+    try:
+        code, _stdout, _stderr = run([
+            "gh", "run", "download", str(run_id), "-R", "onesyue/yueto-ci",
+            "-n", name, "-D", str(destination),
+        ])
+        if code != 0:
+            return "stride", f"artifact download failed; {detail}"
         found = [path for path in destination.rglob("events.jsonl")
                  if path.is_file() and not path.is_symlink()]
         if len(found) != 1:
-            return "stride", "timing events missing"
+            return "stride", f"timing events missing; {detail}"
         timing_output.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(found[0], timing_output / "events.jsonl")
-        return "timed-events", ""
+        status = "timed-events" if kind == "fresh" else "refreshed-events"
+        return status, detail
     finally:
         shutil.rmtree(destination, ignore_errors=True)
 
@@ -279,18 +496,16 @@ def publish_ordinary_weights(admission, evidence, output):
     return True
 
 
-def previous_ordinary_weights_command(args, runner=None):
+def previous_ordinary_weights_command(args, runner=None, now=None):
     try:
         status, reason = fetch_previous_ordinary_weights(
-            args.output, args.timing_output, runner=runner)
+            args.output, args.timing_output, runner=runner, now=now)
     except (OSError, ValueError, TypeError):
         status, reason = "stride", "previous weights unavailable"
-    if status == "timed":
-        print("ORDINARY_WEIGHTS: timed", file=sys.stderr)
-    elif status == "timed-events":
-        print("ORDINARY_WEIGHTS: timed-events", file=sys.stderr)
-    else:
+    if status == "stride":
         print(f"ORDINARY_WEIGHTS: stride ({reason})", file=sys.stderr)
+    else:
+        print(f"ORDINARY_WEIGHTS: {status} ({reason})", file=sys.stderr)
     return 0
 
 

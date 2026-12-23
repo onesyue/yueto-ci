@@ -598,9 +598,11 @@ jobs:
           VALIDATION_ONLY: ${{ inputs.validation_only && 'true' || 'false' }}
           OPS_BOARD: ${{ steps.plan.outputs.yueboard_contract_ref }}
           # Public yueto-ci can run the whole validation matrix at once.
-          # Sixteen ordinary groups plus native, reference and serial stay
-          # under the hosted concurrency ceiling. A repo variable can still
-          # lower either number.
+          # Sixteen ordinary executions, native, serial, reference-serial and two
+          # ordinary reference batches (eight assignments each) are one job over
+          # the default concurrency ceiling, so one ordinary job waits. The old
+          # per-assignment reference jobs were the fan-out that filled the queue.
+          # A repo variable can still lower either number.
           OPS_SHARDS: ${{ vars.YUEOPS_PYTEST_SHARDS || '16' }}
           OPS_CAPACITY: ${{ vars.YUEOPS_VALIDATION_PARALLELISM || '20' }}
         run: |
