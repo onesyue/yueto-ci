@@ -153,6 +153,8 @@ def test_public_deadman_transport_is_dedicated_pinned_and_bounded() -> None:
     for marker in (
         "DEADMAN_SSH_KEY_B64",
         "if [ -z \"@@{SSH_KEY_B64}\" ]",
+        "if [ -z \"@@{YUEOPS_HOST_PANEL_HOST_PUBLIC}\" ]",
+        "::error::YUEOPS_HOST_PANEL_HOST_PUBLIC is empty;",
         "exit 1",
         "DEADMAN_USER: 'deadman-reader'",
         "StrictHostKeyChecking=yes",
@@ -291,7 +293,8 @@ def test_ops_host_public_resolves_from_the_native_role() -> None:
     assert "ops_host_public.py" in workflow
     assert ".ci-yueops" not in workflow
     assert "--inventory" not in workflow
-    assert "YUEOPS_HOST_PANEL_HOST_PUBLIC" in workflow
+    assert "secrets.YUEOPS_HOST_PANEL_HOST_PUBLIC" in workflow
+    assert "vars.YUEOPS_HOST_PANEL_HOST_PUBLIC" not in workflow
     assert "YUEOPS_HOST_OPS_HOST_PUBLIC" not in workflow
     assert "YUEOPS_HOST_BASTION" not in workflow
     fetch = workflow.split("Fetch heartbeat receipt", 1)[1]
@@ -489,6 +492,81 @@ def test_ops_host_address_is_not_baked_outside_the_inventory() -> None:
         check=True,
     )
     assert tracked.stdout.strip() == ""
+
+
+def _assert_panel_host_secret(workflow: str, flags_text: str) -> None:
+    """The public observer reads a masked secret and fails closed when it is empty."""
+    fetch = workflow.split("Fetch heartbeat receipt", 1)[1].split(
+        "Decide using the canonical", 1
+    )[0]
+    active = "\n".join(
+        line for line in fetch.splitlines() if not line.lstrip().startswith("#")
+    )
+    binding = (
+        "YUEOPS_HOST_PANEL_HOST_PUBLIC: "
+        "${{ secrets.YUEOPS_HOST_PANEL_HOST_PUBLIC }}"
+    )
+    assert binding in active
+    assert "vars.YUEOPS_HOST_PANEL_HOST_PUBLIC" not in workflow
+    assert "vars.YUEOPS_HOST_PANEL_HOST_PUBLIC" not in flags_text
+    assert 'if [ -z "${YUEOPS_HOST_PANEL_HOST_PUBLIC}" ]' in active
+    host_check = active.split('if [ -z "${YUEOPS_HOST_PANEL_HOST_PUBLIC}" ]', 1)[1]
+    host_check = host_check.split("PANEL_HOST=", 1)[0]
+    assert "::error::YUEOPS_HOST_PANEL_HOST_PUBLIC is empty;" in host_check
+    assert "exit 1" in host_check
+    payload = json.loads(flags_text)
+    rows = [
+        row for row in payload["flags"]
+        if "YUEOPS_HOST_PANEL_HOST_PUBLIC" in row["name"]
+        or "YUEOPS_HOST_PANEL_HOST_PUBLIC" in str(row.get("default", ""))
+    ]
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["name"] == "YUEOPS_HOST_PANEL_HOST_PUBLIC"
+    assert row["kind"] == "value"
+    assert row["default"] == "${{ secrets.YUEOPS_HOST_PANEL_HOST_PUBLIC }}"
+    assert row["workflows"] == ["alert-chain-deadman.yml"]
+    assert "secret" in row["description"].lower()
+
+
+def _expect_panel_host_policy_failure(workflow: str, flags_text: str) -> None:
+    try:
+        _assert_panel_host_secret(workflow, flags_text)
+    except AssertionError:
+        return
+    raise AssertionError("panel host policy accepted broken secret wiring")
+
+
+def test_panel_host_public_comes_from_a_masked_secret() -> None:
+    _assert_panel_host_secret(
+        WORKFLOW.read_text(encoding="utf-8"),
+        (ROOT / "policy" / "flags.json").read_text(encoding="utf-8"),
+    )
+
+
+def test_removing_panel_host_secret_or_restoring_vars_fails_policy() -> None:
+    workflow = WORKFLOW.read_text(encoding="utf-8")
+    flags_text = (ROOT / "policy" / "flags.json").read_text(encoding="utf-8")
+    _assert_panel_host_secret(workflow, flags_text)
+    removed = workflow.replace(
+        "YUEOPS_HOST_PANEL_HOST_PUBLIC: ${{ secrets.YUEOPS_HOST_PANEL_HOST_PUBLIC }}",
+        "YUEOPS_HOST_PANEL_HOST_PUBLIC: ''",
+    )
+    assert removed != workflow
+    _expect_panel_host_policy_failure(removed, flags_text)
+    switched = workflow.replace(
+        "secrets.YUEOPS_HOST_PANEL_HOST_PUBLIC",
+        "vars.YUEOPS_HOST_PANEL_HOST_PUBLIC",
+    )
+    assert switched != workflow
+    _expect_panel_host_policy_failure(switched, flags_text)
+    flags_switched = flags_text.replace(
+        "secrets.YUEOPS_HOST_PANEL_HOST_PUBLIC",
+        "vars.YUEOPS_HOST_PANEL_HOST_PUBLIC",
+    )
+    assert flags_switched != flags_text
+    _expect_panel_host_policy_failure(workflow, flags_switched)
+
 
 def test_deployed_yueops_resolver_prefers_release_ledger_and_falls_back_to_lock() -> None:
     resolver_path = ROOT / "scripts" / "resolve-deployed-yueops-revision.py"
