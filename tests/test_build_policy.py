@@ -782,16 +782,17 @@ class BuildPolicyTest(unittest.TestCase):
         cls.target_planner = TARGET_PLANNER.read_text(encoding="utf-8")
 
     def test_all_actions_are_pinned_to_full_commit_sha(self) -> None:
-        action_sources = "\n".join(
-            path.read_text(encoding="utf-8")
-            for path in sorted(WORKFLOW_DIR.glob("*.y*ml"))
+        result = subprocess.run(
+            [sys.executable, str(ROOT / "scripts/check_workflow_pins.py")],
+            capture_output=True, text=True, check=False,
         )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # Keep checking examples outside the workflow YAML.
         uses = re.findall(
             r"^\s*(?:-\s*)?uses:\s*([^\s#]+)",
-            action_sources + "\n" + self.readme,
+            self.readme,
             re.MULTILINE,
         )
-        self.assertTrue(uses)
         for action in uses:
             with self.subTest(action=action):
                 self.assertRegex(action, r"^[^@]+@[0-9a-f]{40}$")
