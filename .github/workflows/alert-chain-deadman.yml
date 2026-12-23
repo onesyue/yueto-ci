@@ -115,7 +115,7 @@ jobs:
           # receipt read; this public repository never receives a deployment,
           # fleet, root, or rotation key.
           SSH_KEY_B64: ${{ secrets.DEADMAN_SSH_KEY_B64 }}
-          YUEOPS_HOST_PANEL_HOST_PUBLIC: ${{ vars.YUEOPS_HOST_PANEL_HOST_PUBLIC }}
+          YUEOPS_HOST_PANEL_HOST_PUBLIC: ${{ secrets.YUEOPS_HOST_PANEL_HOST_PUBLIC }}
           DEADMAN_USER: 'deadman-reader'
         run: |
           set -Eeuo pipefail
@@ -124,7 +124,12 @@ jobs:
             echo '::error::DEADMAN_SSH_KEY_B64 is absent; a skipped observer is not healthy.'
             exit 1
           fi
-          # Native role panel_host_public resolved from vars.YUEOPS_HOST_PANEL_HOST_PUBLIC.
+          if [ -z "${YUEOPS_HOST_PANEL_HOST_PUBLIC}" ]; then
+            echo '::error::YUEOPS_HOST_PANEL_HOST_PUBLIC is empty; the observer fails closed.'
+            exit 1
+          fi
+          # panel_host_public comes from the masked secret above. Do not fall
+          # back to a repository variable or a private YueOps checkout.
           PANEL_HOST="$(python3 .ci-receiver/deadman/canonical/scripts/ops_host_public.py)"
           mkdir -p ~/.ssh
           printf '%s' "${SSH_KEY_B64}" | base64 --decode > ~/.ssh/id_deadman

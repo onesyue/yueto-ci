@@ -19,9 +19,10 @@
     {"name": "vars.YUEOPS_PYTEST_SHARDS", "kind": "value", "default": "16", "workflows": ["build.yml"]},
     {"name": "vars.YUEOPS_VALIDATION_PARALLELISM", "kind": "value", "default": "20", "workflows": ["build.yml"]},
     {
-      "name": "vars.YUEOPS_HOST_PANEL_HOST_PUBLIC", "kind": "value", "default": "",
+      "name": "YUEOPS_HOST_PANEL_HOST_PUBLIC", "kind": "value",
+      "default": "${{ secrets.YUEOPS_HOST_PANEL_HOST_PUBLIC }}",
       "workflows": ["alert-chain-deadman.yml"],
-      "description": "Repository variable supplying the panel_host_public IPv4 for the decoupled public deadman observer; when unset, ops_host_public.py fails closed without checking out private onesyue/yueops."
+      "description": "Masked secret supplying panel_host_public for the public deadman observer. The Fetch step fails closed when this secret is empty and does not check out private onesyue/yueops."
     }
   ]
 }
