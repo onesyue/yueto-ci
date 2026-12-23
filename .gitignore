@@ -1,2 +1,5 @@
 __pycache__/
 tests/__pycache__/
+
+# Local agent session storage, not source.
+.session/

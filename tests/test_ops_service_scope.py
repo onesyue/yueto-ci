@@ -215,7 +215,7 @@ class OpsServiceScopeTest(unittest.TestCase):
             web_recipe.write_text("FROM scratch\nCOPY web/ /web/\n")
             host = "scripts/relay-forwarding-witness.py"
             test = "tests/test_relay_agent_single_target.py"
-            skill = ".claude/skills/yueops-telegram/SKILL.md"
+            skill = ".agents/skills/yueops-telegram/SKILL.md"
             for name in (host, test, skill):
                 path = self.repo / name
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -443,18 +443,16 @@ class OpsServiceScopeTest(unittest.TestCase):
             manifest["non_runtime_prefixes"],
             [
                 "docs/",
-                ".claude/",
                 ".agents/",
                 ".grok/",
                 "README.md",
                 "AGENTS.md",
-                "CLAUDE.md",
                 "scripts/ONEOFF-ARCHIVE-INDEX.json",
             ],
         )
         self.assertNotIn("docs/runbook/cn-admission.md", manifest["owned"]["yueops-web"])
         for removed in (
-            ".claude/skills/yueops-telegram/SKILL.md",
+            ".agents/skills/yueops-telegram/SKILL.md",
             "scripts/ONEOFF-ARCHIVE-INDEX.json",
         ):
             self.assertNotIn(removed, manifest["host_and_validation_files"])
@@ -462,22 +460,18 @@ class OpsServiceScopeTest(unittest.TestCase):
             ["docs/README.md"],
             ["docs/runbook/future.md"],
             ["docs/runbook/cn-admission.md"],
-            [".claude/skills/yueops-telegram/SKILL.md"],
             [".agents/skills/yueops-telegram/SKILL.md"],
             [".grok/rules/ops.md"],
             ["README.md"],
             ["AGENTS.md"],
-            ["CLAUDE.md"],
             ["scripts/ONEOFF-ARCHIVE-INDEX.json"],
             [
                 "docs/a.md",
                 "docs/runbook/cn-admission.md",
-                ".claude/skills/yueops-ai-support/SKILL.md",
                 ".agents/skills/yueops-ai-support/SKILL.md",
                 ".grok/settings.json",
                 "README.md",
                 "AGENTS.md",
-                "CLAUDE.md",
                 "scripts/ONEOFF-ARCHIVE-INDEX.json",
             ],
         ]
