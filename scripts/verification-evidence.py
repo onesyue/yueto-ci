@@ -71,6 +71,8 @@ POST_VALIDATION_PATHS = frozenset({
     "policy/weekly-vuln-scan-targets.json",
     "scripts/actions-retention.py",
     "scripts/check_step_timeouts.py",
+    "scripts/check_workflow_pins.py",
+    "scripts/lib/policy_cli.py",
     "scripts/ci_check_ops_base.py",
     "scripts/ci-failure-clusters.py",
     "scripts/complexity-ratchet.py",
