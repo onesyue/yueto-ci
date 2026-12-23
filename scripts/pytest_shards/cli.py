@@ -39,6 +39,7 @@ from .support import (
     read_json,
     require,
     retain_rejection,
+    reference_batches,
     role_order,
     runner_context,
     runner_summary,
@@ -210,8 +211,8 @@ def execute(value, source, board, role, output, site, *, diagnostics=None):
     expected = validate_plan(value["ops_plan"])
     require_shard_indices(expected["assignments"])
     assignments = {a["id"]: a for a in expected["assignments"]}
-    part_id = role[len("reference-"):] if role.startswith("reference-") else None
-    require(role == "reference" or role in assignments or part_id in assignments,
+    batches = dict(reference_batches(expected))
+    require(role == "reference" or role in assignments or role in batches,
             "unknown execution role")
     current = plan(source, expected["context"],
                    sum(a["id"].startswith("ordinary-") for a in expected["assignments"]),
@@ -227,9 +228,10 @@ def execute(value, source, board, role, output, site, *, diagnostics=None):
     if diagnostics is not None:
         diagnostics["artifacts"]["save"] = "incomplete"
     timing.install(output, site)
-    if role == "reference" or part_id is not None:
+    if role == "reference" or role in batches:
         code = collect_reference_parts(
-            expected, source, output, site, actual_runner, timing, only_id=part_id,
+            expected, source, output, site, actual_runner, timing,
+            only_ids=None if role == "reference" else batches[role],
             diagnostics=diagnostics)
         if diagnostics is not None:
             diagnostics["artifacts"]["save"] = "saved"
@@ -437,50 +439,66 @@ def export_source_baseline(source, revision):
 
 
 def materialize_split_reference(directories, assignments, dest, *, bindings=None):
-    """Union per-assignment reference parts into the single tree aggregate reads."""
+    """Union reference batch parts into the single tree aggregate reads."""
     from .artifacts import load_artifact
 
     dest.mkdir()
     (dest / "parts").mkdir()
     payloads = []
-    for assignment in assignments:
-        src = directories["reference-" + assignment["id"]]
+    records_by_id = {}
+    invocation_by_id = {}
+    for role, group in reference_batches({"assignments": assignments}):
+        src = directories[role]
         require_evidence_root(src)
-        part = src / "parts" / assignment["id"]
-        require(not part.parent.is_symlink() and not part.is_symlink(), "symlink reference part")
+        for assignment_id in group:
+            part = src / "parts" / assignment_id
+            require(not part.parent.is_symlink() and not part.is_symlink(),
+                    "symlink reference part")
         payload = load_artifact(src / "joined.json")
-        if bindings is not None:
-            metadata = read_json(src / "parts" / assignment["id"] / "metadata.json")
-            role = "reference-" + assignment["id"]
-            require(metadata["identity"]["GITHUB_RUN_ATTEMPT"] == bindings[role]["attempt"]
-                    and metadata["identity"]["GITHUB_RUN_ID"] == os.environ["GITHUB_RUN_ID"]
-                    and metadata["identity"]["GITHUB_SHA"] == os.environ["GITHUB_SHA"]
-                    and metadata["invocation_id"] == payload["invocation_id"],
-                    "reference execution identity differs")
-        require(payload.get("parts") == [assignment["id"]],
+        records = payload.get("part_records")
+        require(payload.get("parts") == list(group)
+                and isinstance(records, list)
+                and all(isinstance(item, dict) for item in records)
+                and [item.get("assignment_id") for item in records] == list(group),
                 "reference part does not match its assignment")
-        shutil.copytree(part, dest / "parts" / assignment["id"], symlinks=True)
+        for assignment_id, record in zip(group, records):
+            part = src / "parts" / assignment_id
+            metadata = read_json(part / "metadata.json")
+            invocation_by_id[assignment_id] = metadata["invocation_id"]
+            if assignment_id == group[0]:
+                require(metadata["invocation_id"] == payload["invocation_id"],
+                        "reused reference invocation")
+            if bindings is not None:
+                require(metadata["identity"]["GITHUB_RUN_ATTEMPT"] == bindings[role]["attempt"]
+                        and metadata["identity"]["GITHUB_RUN_ID"] == os.environ["GITHUB_RUN_ID"]
+                        and metadata["identity"]["GITHUB_SHA"] == os.environ["GITHUB_SHA"],
+                        "reference execution identity differs")
+            require(assignment_id not in records_by_id,
+                    "reference part does not match its assignment")
+            records_by_id[assignment_id] = {
+                "assignment_id": assignment_id,
+                "nodeids": record.get("nodeids"),
+                "collection_skips": record.get("collection_skips"),
+            }
+            shutil.copytree(part, dest / "parts" / assignment_id, symlinks=True)
         payloads.append(payload)
-    require(len({item["invocation_id"] for item in payloads}) == len(payloads),
+    require(payloads and len(invocation_by_id) == len(set(invocation_by_id.values())),
             "reused reference invocation")
     require(all(item.get("execution_context") == payloads[0]["execution_context"]
+                and item.get("runner_context") == payloads[0]["runner_context"]
                 for item in payloads),
             "reference part execution context differs")
-    joined = join_reference_collections([
-        {"assignment_id": item["parts"][0], "nodeids": item["nodeids"],
-         "collection_skips": item["collection_skips"]}
-        for item in payloads
-    ])
-    first = payloads[0]
+    ordered = [records_by_id[item["id"]] for item in assignments]
+    joined = join_reference_collections(ordered)
     body = {
         "schema": 1, "assignment_id": "reference",
-        "invocation_id": first["invocation_id"],
+        "invocation_id": invocation_by_id[assignments[0]["id"]],
         "nodeids": joined["nodeids"],
         "collection_skips": joined["collection_skips"],
-        "runner_context": first["runner_context"],
-        "execution_context": first["execution_context"],
+        "runner_context": payloads[0]["runner_context"],
+        "execution_context": payloads[0]["execution_context"],
         "junit_sha256": sha(json.dumps(joined, sort_keys=True).encode()),
-        "parts": [item["parts"][0] for item in payloads],
+        "parts": [item["id"] for item in assignments],
     }
     (dest / "joined.json").write_text(json.dumps(body) + "\n")
     return dest
@@ -538,7 +556,7 @@ def join(value, evidence, validation_result, expected_sha, source=None, role_art
             directories[role] = evidence / name
         require(names == {d.name for d in directories.values()}, "missing or unexpected evidence roles")
     legacy = {"reference", *assignment_ids, "native"}
-    split = {*(f"reference-{role}" for role in assignment_ids), *assignment_ids, "native"}
+    split = {*(role for role, _group in reference_batches(expected)), *assignment_ids, "native"}
     require(set(directories) in (legacy, split), "missing or unexpected evidence roles")
     native_directory = directories["native"]
     native = read_json(native_directory / "native.json")

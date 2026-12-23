@@ -315,21 +315,30 @@ def _collect_reference_part(expected, source, output, site, actual_runner, timin
 
 
 def collect_reference_parts(expected, source, output, site, actual_runner, timing, only_id=None,
-                            *, diagnostics=None):
+                            *, only_ids=None, diagnostics=None):
     """Collect-only once per module assignment.
 
     Each part is its own interpreter. That is not xdist: workers there reuse
-    one process and the Ops import path then leaks across files. The workflow
-    schedules `reference-<assignment>` as its own job. Collecting every
-    assignment in one runner stalled for about half an hour after each pytest
-    had already finished in under a minute. `only_id=None` still collects the
-    whole plan so a test can compare that oracle with the split union.
+    one process and the Ops import path then leaks across files. A scheduled
+    reference-ordinary job collects one batch of assignments, and
+    reference-serial stays its own job. Collecting every assignment in one
+    runner used to stall after pytest had finished, because the hosted log
+    mask scanned one huge node id. Listings stay in the part evidence.
+    `only_id=None` and `only_ids=None` still collect the whole plan so a test
+    can compare that oracle with the batch union.
     """
     assignments = expected["assignments"]
     require_shard_indices(assignments)
     if only_id is not None:
+        require(only_ids is None, "unknown reference part")
         assignments = [item for item in assignments if item["id"] == only_id]
         require(len(assignments) == 1, "unknown reference part")
+    elif only_ids is not None:
+        by_id = {item["id"]: item for item in assignments}
+        require(bool(only_ids) and len(only_ids) == len(set(only_ids))
+                and all(item in by_id for item in only_ids),
+                "unknown reference part")
+        assignments = [by_id[item] for item in only_ids]
     limit = 1 if only_id is not None else min(len(assignments), os.cpu_count() or 2)
     collected = map_bounded([
         (lambda item=item: _collect_reference_part(
@@ -338,6 +347,11 @@ def collect_reference_parts(expected, source, output, site, actual_runner, timin
     ], limit)
     require(all(part["runner"] == actual_runner for part in collected),
             "runner identity changed during preparation")
+    require(all(part["execution_context"] == collected[0]["execution_context"]
+                for part in collected),
+            "reference part execution context differs")
+    invocation_ids = [part["invocation_id"] for part in collected]
+    require(len(invocation_ids) == len(set(invocation_ids)), "reused reference invocation")
     invocation = collected[0]["invocation_id"]
     # The summary names the first part; every part retains its own prepared identity.
     parts = [{"assignment_id": part["assignment_id"], "nodeids": part["nodeids"],
@@ -352,6 +366,7 @@ def collect_reference_parts(expected, source, output, site, actual_runner, timin
         "runner_context": actual_runner, "execution_context": collected[0]["execution_context"],
         "junit_sha256": sha(json.dumps(joined, sort_keys=True).encode()),
         "parts": [part["assignment_id"] for part in parts],
+        "part_records": parts,
     }
     (output / "joined.json").write_text(json.dumps(payload) + "\n")
     require(runner_context(expected["context"], os.environ) == actual_runner,

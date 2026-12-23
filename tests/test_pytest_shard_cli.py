@@ -200,6 +200,30 @@ class ShardDiagnostics(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "empty reference collection"):
             require_reference_join([{"nodeids": [], "collection_skips": {}}], [], {})
 
+    def test_reference_batches_cover_sixteen_ordinary_shards_once(self):
+        import re
+        from scripts.pytest_shards.support import (
+            REFERENCE_ORDINARY_BATCH, reference_batches, role_order)
+        assignments = [
+            {"id": f"ordinary-{index:03d}", "modules": [f"tests/test_{index}.py"]}
+            for index in range(16)]
+        assignments.append({"id": "serial", "modules": ["tests/test_serial.py"]})
+        plan = {"assignments": assignments}
+        batches = reference_batches(plan)
+        self.assertEqual(REFERENCE_ORDINARY_BATCH, 8)
+        self.assertEqual([role for role, _group in batches], [
+            "reference-ordinary-000", "reference-ordinary-001", "reference-serial"])
+        self.assertEqual([len(group) for _role, group in batches], [8, 8, 1])
+        self.assertEqual(
+            [item for _role, group in batches for item in group],
+            [item["id"] for item in assignments])
+        roles = role_order(plan)
+        pattern = re.compile(
+            r"reference(?:-(?:serial|ordinary-[0-9]{3}))?|native|serial|ordinary-[0-9]{3}")
+        self.assertTrue(all(pattern.fullmatch(role) for role in roles))
+        self.assertNotIn("reference", roles)
+        self.assertEqual(len(roles), 21)
+
     def test_run_and_expand_keep_raw_evidence_out_of_diagnostics(self):
         fixture = workflow.OpsShardWorkflow()
         self.addCleanup(fixture.doCleanups)
@@ -280,13 +304,19 @@ class ShardDiagnostics(unittest.TestCase):
             for assignment in fixture.admission["ops_plan"]["assignments"]
             if assignment["modules"] == ["tests/test_skip_module.py"]
         )
-        for role in (empty, "reference-" + empty):
-            report = self.invoke(fixture, *args, "--role", role, "--output", fixture.base / role)
-            self.assertEqual(report["shard_counts"], {empty: 0})
-            self.assertEqual(report["collected_count"], 0)
-            self.assertIsNone(report["imbalance_ratio"])
-            if role == empty:
-                self.assertEqual(report["pytest_exit_code"], 5)
+        report = self.invoke(fixture, *args, "--role", empty, "--output", fixture.base / empty)
+        self.assertEqual(report["shard_counts"], {empty: 0})
+        self.assertEqual(report["collected_count"], 0)
+        self.assertIsNone(report["imbalance_ratio"])
+        self.assertEqual(report["pytest_exit_code"], 5)
+        from scripts.pytest_shards.support import reference_batches
+        batches = dict(reference_batches(fixture.admission["ops_plan"]))
+        batch_role = next(role for role, group in batches.items() if empty in group)
+        report = self.invoke(
+            fixture, *args, "--role", batch_role, "--output", fixture.base / "reference-batch")
+        self.assertEqual(report["shard_counts"][empty], 0)
+        self.assertEqual(set(report["shard_counts"]), set(batches[batch_role]))
+        self.assertGreater(report["collected_count"], 0)
 
         # A signal is a negative subprocess result but must be a positive CLI exit.
         shell = fixture.base / "bash"
