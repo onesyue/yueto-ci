@@ -1886,8 +1886,8 @@ jobs:
         run: |
           set -euo pipefail
           SOURCE_SHA=$(git rev-parse HEAD)
-          SHA_SHORT=$(git rev-parse --short=7 HEAD)
-          BUILD_TIME=$(git show -s --format=%cI HEAD)
+          SHA_SHORT="${SOURCE_SHA:0:7}"
+          BUILD_TIME=$(git log -1 --format=%cI HEAD)
           IMG="ghcr.io/onesyue/${{ matrix.service }}"
           {
             echo "image=${IMG}"
