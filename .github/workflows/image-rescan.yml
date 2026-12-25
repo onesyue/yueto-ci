@@ -135,6 +135,19 @@ jobs:
           trivyignores: .trivyignore
           skip-setup-trivy: true
 
+      - name: Audit signed release.yaml desired.production digest
+        if: matrix.role == 'latest'
+        env:
+          GH_API_TOKEN: ${{ secrets.YUETO_CI_PAT }}
+          TARGET_SERVICE: ${{ matrix.service }}
+          TARGET_PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          python3 scripts/audit_live_sbom_digests.py \
+            --fetch-github \
+            --service "$TARGET_SERVICE" \
+            --platform "$TARGET_PLATFORM"
+
   # Preserve a failing workflow and durable report without creating tickets.
   incident:
     needs: [plan, scan]

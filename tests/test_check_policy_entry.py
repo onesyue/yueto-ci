@@ -20,6 +20,7 @@ WORKFLOW = Path(".github/workflows/policy-ci.yml")
 BASE_BODY = """
 set -euo pipefail
 python3 scripts/check_flag_manifest.py
+python3 scripts/check_workflow_security.py
 python3 scripts/run-policy-tests.py
 python3 -m compileall -q scripts tests
 for script in scripts/*.sh; do

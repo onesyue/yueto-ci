@@ -38,6 +38,8 @@ python3 scripts/run-policy-tests.py --check-tools >&"$log_fd"
 if [[ "$mode" == ci ]]; then
   policy_step flag-manifest
   python3 scripts/check_flag_manifest.py >&"$log_fd"
+  policy_step workflow-security
+  python3 scripts/check_workflow_security.py >&"$log_fd"
   policy_step policy-tests
   python3 scripts/run-policy-tests.py ${timings:+--timings "$timings"} >&"$log_fd"
   policy_step python-syntax
