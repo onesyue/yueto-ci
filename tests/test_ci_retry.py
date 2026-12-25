@@ -300,11 +300,20 @@ exit 0
         for name in ("install-verified-buildx.sh", "install-verified-trivy.sh", "install-cosign.sh"):
             self.assertIn("ci_release_asset_api", (ROOT / "scripts" / name).read_text())
 
-    def cosign_installer_environment(self, github_path):
+    def _gnu_sha256sum(self) -> str:
         import shutil
 
-        checksum = shutil.which("gsha256sum") or shutil.which("sha256sum")
-        self.assertIsNotNone(checksum, "GNU sha256sum is required by the Cosign installer fixture")
+        if os.uname().sysname == "Darwin":
+            checksum = shutil.which("gsha256sum")
+            if checksum is None:
+                self.skipTest("gsha256sum required on Darwin for the Linux installer fixture")
+            return checksum
+        checksum = shutil.which("sha256sum")
+        self.assertIsNotNone(checksum, "GNU sha256sum is required for Linux installer fixtures")
+        return str(checksum)
+
+    def cosign_installer_environment(self, github_path):
+        checksum = self._gnu_sha256sum()
         (self.base / "sha256sum").symlink_to(checksum)
         return {**self.env, "RUNNER_TEMP": str(self.base), "GITHUB_PATH": str(github_path)}
 
@@ -405,7 +414,7 @@ exit 97
             for command, gnu_command in (("stat", "gstat"), ("sha256sum", "gsha256sum")):
                 tool = shutil.which(gnu_command)
                 if tool is None:
-                    self.fail(f"{gnu_command} required for the Linux installer fixture")
+                    self.skipTest(f"{gnu_command} required on Darwin for the Linux installer fixture")
                 (self.base / command).symlink_to(tool)
         for corrupt in (False, True):
             with self.subTest(corrupt=corrupt):
@@ -450,14 +459,27 @@ exit 97
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("FAILED", result.stdout)
         self.assertEqual(self.lines("calls"), [])
+
+    def test_darwin_sanitized_path_skips_instead_of_falling_back_to_bsd_sha256sum(self):
+        from unittest import mock
+
+        bsd_dir = self.base / "bsd-only"
+        bsd_dir.mkdir()
+        bsd_sha = bsd_dir / "sha256sum"
+        bsd_sha.write_text("#!/bin/sh\nexit 99\n")
+        bsd_sha.chmod(0o755)
+        fake_uname = os.uname_result(("Darwin", "host", "25.0.0", "Darwin", "arm64"))
+        with mock.patch("os.uname", return_value=fake_uname), mock.patch.dict(
+            os.environ, {"PATH": str(bsd_dir)}, clear=False
+        ):
+            with self.assertRaisesRegex(unittest.SkipTest, "gsha256sum required on Darwin"):
+                self._gnu_sha256sum()
         self.assertFalse(github_path.exists())
         self.assertEqual(list(self.base.glob("yueto-cosign.*")), [])
 
     def test_actionlint_bad_digest_stops_before_extraction(self):
-        import shutil
-        checksum = shutil.which("gsha256sum") or shutil.which("sha256sum")
-        self.assertIsNotNone(checksum, "GNU checksum tool is required for installer fixture")
-        (self.base / "sha256sum").symlink_to(str(checksum))
+        checksum = self._gnu_sha256sum()
+        (self.base / "sha256sum").symlink_to(checksum)
         policy = (ROOT / ".github/workflows/policy-ci.yml").read_text()
         body = policy.split("      - name: Install pinned actionlint\n", 1)[1]
         body = body.split("        run: |\n", 1)[1].split("\n      - name:", 1)[0]
@@ -478,3 +500,18 @@ exit 97
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("FAILED", result.stdout)
         self.assertEqual(self.lines("calls"), [])
+
+    def test_darwin_sanitized_path_skips_instead_of_falling_back_to_bsd_sha256sum(self):
+        from unittest import mock
+
+        bsd_dir = self.base / "bsd-only"
+        bsd_dir.mkdir()
+        bsd_sha = bsd_dir / "sha256sum"
+        bsd_sha.write_text("#!/bin/sh\nexit 99\n")
+        bsd_sha.chmod(0o755)
+        fake_uname = os.uname_result(("Darwin", "host", "25.0.0", "Darwin", "arm64"))
+        with mock.patch("os.uname", return_value=fake_uname), mock.patch.dict(
+            os.environ, {"PATH": str(bsd_dir)}, clear=False
+        ):
+            with self.assertRaisesRegex(unittest.SkipTest, "gsha256sum required on Darwin"):
+                self._gnu_sha256sum()

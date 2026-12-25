@@ -3,7 +3,11 @@
   "services": ["checkin-api", "yue-bot", "yueops-web"],
   "owned": {
     "checkin-api": ["checkin-api/", "services/checkin-api/"],
-    "yue-bot": ["services/yue-bot/", "telegram-bot/"],
+    "yue-bot": [
+      "scripts/kb-embed-batch.py",
+      "services/yue-bot/",
+      "telegram-bot/"
+    ],
     "yueops-web": [
       "alembic/",
       "alembic.ini",
@@ -22,12 +26,79 @@
   },
   "shared": [
     "internal_service_auth.py",
-    "packages/",
     "pyproject.toml",
     "services/python-security-floor.txt",
+    "telegram-bot/yue/pyproject.toml",
+    "telegram-bot/yue/runtime_config/",
     "uv.lock",
     "yueops/",
     "yueops_runtime/"
+  ],
+  "shared_groups": [
+    {
+      "services": ["checkin-api", "yue-bot"],
+      "prefixes": [
+        "scripts/ai-eval-regression.py",
+        "telegram-bot/yue/adapters/__init__.py",
+        "telegram-bot/yue/adapters/ticketing.py",
+        "telegram-bot/yue/ai_gateway/",
+        "telegram-bot/yue/config/",
+        "telegram-bot/yue/dao/",
+        "telegram-bot/yue/economy_contract.py",
+        "telegram-bot/yue/gambling/__init__.py",
+        "telegram-bot/yue/gambling/battle_pass.py",
+        "telegram-bot/yue/gambling/chicken_box_shared.py",
+        "telegram-bot/yue/gambling/config.py",
+        "telegram-bot/yue/help_links/",
+        "telegram-bot/yue/help_links.g.json",
+        "telegram-bot/yue/i18n/",
+        "telegram-bot/yue/inbox_context.py",
+        "telegram-bot/yue/knowledge/",
+        "telegram-bot/yue/panel_ledger.py",
+        "telegram-bot/yue/risk/",
+        "telegram-bot/yue/runtime_domains.py",
+        "telegram-bot/yue/runtime_paths.py",
+        "telegram-bot/yue/service/__init__.py",
+        "telegram-bot/yue/service/appeal_contact.py",
+        "telegram-bot/yue/service/checkin_claim.py",
+        "telegram-bot/yue/service/checkin_membership.py",
+        "telegram-bot/yue/service/checkin_weekly.py",
+        "telegram-bot/yue/service/daily_volume_notice.py",
+        "telegram-bot/yue/service/internal_transport.py",
+        "telegram-bot/yue/service/message_outbox.py",
+        "telegram-bot/yue/service/node_doctor.py",
+        "telegram-bot/yue/service/notify.py",
+        "telegram-bot/yue/service/refund_connect.py",
+        "telegram-bot/yue/service/reminder_rules_g.py",
+        "telegram-bot/yue/service/support_review.py",
+        "telegram-bot/yue/service/user_trust.py",
+        "telegram-bot/yue/service/yue_inbox.py",
+        "telegram-bot/yue/service/yuelink_tracker.py",
+        "telegram-bot/yue/support_core/",
+        "telegram-bot/yue/ticketing/",
+        "telegram-bot/yue/tools/",
+        "telegram-bot/yue/update_failure_notice.py",
+        "telegram-bot/yue/utils/",
+        "telegram-bot/yue/yue_ai_runtime.py",
+        "telegram-bot/yue/yue_alert.py",
+        "telegram-bot/yue/yue_identity.py",
+        "telegram-bot/yue/yue_ledger.py",
+        "telegram-bot/yue/yue_pg.py",
+        "telegram-bot/yue/yue_schedule_health.py",
+        "telegram-bot/yue/yue_trace.py",
+        "telegram-bot/yue/yueboard_internal.py",
+        "telegram-bot/yue/yueboard_internal_constants.py",
+        "telegram-bot/yue/yueboard_internal_quota.py",
+        "telegram-bot/yue/yueboard_internal_readonly.py",
+        "telegram-bot/yue/yueboard_internal_transport.py"
+      ]
+    },
+    {
+      "services": ["yue-bot", "yueops-web"],
+      "prefixes": [
+        "packages/yue-web-kit/"
+      ]
+    }
   ],
   "non_runtime_prefixes": [
     "docs/",

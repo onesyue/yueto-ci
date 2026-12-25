@@ -694,7 +694,7 @@ class EvidenceProbeTest(unittest.TestCase):
         self.current["head_sha"] = "d" * 40
         for paths in (
             ("scripts/release_pr.py", "tests/test_release_pr.py"),
-            ("README.md", "docs/contract-facts.md"),
+            ("README.md", "AGENTS.md", "docs/contract-facts.md"),
             (".github/workflows/weekly-vuln-sbom.yml", "scripts/install-verified-govulncheck.sh"),
             (".github/workflows/alert-chain-deadman.yml", "deadman/canonical/yueops-producer.json"),
             (".quality/complexity-baseline.json", "scripts/complexity-ratchet.py"),
@@ -703,6 +703,19 @@ class EvidenceProbeTest(unittest.TestCase):
                 "scripts/check_step_timeouts.py",
                 "scripts/ci-failure-clusters.py",
                 "scripts/merge-hygiene-audit.py",
+            ),
+            (
+                "scripts/check-policy.sh",
+                "scripts/run-policy-tests.py",
+                "scripts/gate_timing.py",
+                "scripts/check_flag_manifest.py",
+            ),
+            (
+                "scripts/plan-rescan-targets.py",
+                "scripts/scan-yueto-ci-gitleaks.sh",
+                "requirements-policy.txt",
+                "requirements-quality.txt",
+                "scripts/client_matrix/runner.py",
             ),
         ):
             with self.subTest(paths=paths):
@@ -784,9 +797,40 @@ class EvidenceProbeTest(unittest.TestCase):
             self.assertTrue(matched, f"post-validation prefix matched nothing: {prefix}")
             for job in reused:
                 self.assertNotIn(f".ci-policy/{prefix}", json.dumps(jobs[job]))
+            if prefix.startswith("scripts/"):
+                for target in matched:
+                    if target.suffix not in {".py", ".sh", ""}:
+                        continue
+                    reach, frontier = {target}, [target]
+                    while frontier:
+                        current = frontier.pop()
+                        for script, text in scripts.items():
+                            if script not in reach and re.search(pattern(current), text):
+                                reach.add(script)
+                                frontier.append(script)
+                    for job in reused:
+                        body = json.dumps(jobs[job])
+                        for path in reach:
+                            self.assertNotRegex(body, pattern(path), f"reused job {job} reaches {prefix} via {path.name}")
         # yueto-ci's own tests are never run by a reused job.
         for job in reused:
             self.assertNotRegex(json.dumps(jobs[job]), r"\.ci-policy/tests|pytest[^\n]*\btests/test_release_pr")
+
+    def test_post_validation_exact_paths_exist_and_are_deduplicated(self):
+        root = Path(__file__).resolve().parents[1]
+        for entry in sorted(EV.POST_VALIDATION_PATHS):
+            target = root / entry
+            self.assertTrue(target.is_file(), f"POST_VALIDATION_PATHS entry missing from repository: {entry}")
+            self.assertFalse(
+                any(entry.startswith(prefix) for prefix in EV.POST_VALIDATION_PREFIXES),
+                f"POST_VALIDATION_PATHS entry is redundantly covered by POST_VALIDATION_PREFIXES: {entry}",
+            )
+        for index, left in enumerate(EV.POST_VALIDATION_PREFIXES):
+            for right in EV.POST_VALIDATION_PREFIXES[index + 1 :]:
+                self.assertFalse(
+                    left.startswith(right) or right.startswith(left),
+                    f"overlapping POST_VALIDATION_PREFIXES: {left} vs {right}",
+                )
 
     def test_host_image_binds_major_family_on_hosted_vm_jobs(self):
         # Minor VM patches (e.g. 20260901.100.1 vs 20260907.300.1 on ubuntu-24.04)

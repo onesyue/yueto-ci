@@ -57,7 +57,12 @@ class OpsServiceScopeTest(unittest.TestCase):
             recipe = repo / "services" / service / "Dockerfile"
             recipe.parent.mkdir(parents=True)
             recipe.write_text("FROM scratch\n" + "".join(f"COPY {src} /{src}\n" for src in sources))
-        for name in ("telegram-bot/yue/runtime_config/publish.py", "checkin-api/main.py", "web/app.py"):
+        for name in (
+            "telegram-bot/yue/runtime_config/publish.py",
+            "telegram-bot/yue/handlers/start.py",
+            "checkin-api/main.py",
+            "web/app.py",
+        ):
             path = repo / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text("original\n")
@@ -221,7 +226,7 @@ class OpsServiceScopeTest(unittest.TestCase):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text("old\n")
             self.base = self._commit(self.repo, "separate web inputs")
-            for name in (host, test, skill, "telegram-bot/yue/runtime_config/publish.py"):
+            for name in (host, test, skill, "telegram-bot/yue/handlers/start.py"):
                 (self.repo / name).write_text("new\n")
             self._commit(self.repo, "change shared bot code with host checks")
             paths = scope.changed_paths(self.repo, self.base)
@@ -247,7 +252,7 @@ class OpsServiceScopeTest(unittest.TestCase):
                 recipe.write(f"COPY {host} /witness.py\n")
             self.base = self._commit(self.repo, "web now consumes the host script")
             (self.repo / host).write_text("changed again\n")
-            (self.repo / "telegram-bot/yue/runtime_config/publish.py").write_text("changed again\n")
+            (self.repo / "telegram-bot/yue/handlers/start.py").write_text("changed again\n")
             self._commit(self.repo, "update web input and bot code")
             result = self.planner("yueops", scope.changed_paths(self.repo, self.base))
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -537,6 +542,154 @@ class OpsServiceScopeTest(unittest.TestCase):
         self.assertFalse(stamped)
         self.assertEqual(kept, full)
         self.assertEqual([row["service"] for row in selection], ["checkin-api", "yue-bot", "yueops-web"])
+
+    def test_shared_telegram_bot_closures_and_single_service_refusal(self) -> None:
+        manifest_cases = (
+            (["telegram-bot/yue/miniapp/src/App.tsx"], ["yue-bot"]),
+            (["telegram-bot/yue/handlers/start.py"], ["yue-bot"]),
+            (["telegram-bot/yue/lottery/draw.py"], ["yue-bot"]),
+            (["telegram-bot/yue/gambling/roulette.py"], ["yue-bot"]),
+            (["telegram-bot/yue/service/yue_quiz.py"], ["yue-bot"]),
+            (["scripts/kb-embed-batch.py"], ["yue-bot"]),
+            (["web/api/main.py"], ["yueops-web"]),
+            (["checkin-api/main.py"], ["checkin-api"]),
+            (["telegram-bot/yue/support_core/engine.py"], ["checkin-api", "yue-bot"]),
+            (["telegram-bot/yue/ticketing/router.py"], ["checkin-api", "yue-bot"]),
+            (["telegram-bot/yue/ai_gateway/client.py"], ["checkin-api", "yue-bot"]),
+            (["telegram-bot/yue/service/checkin_claim.py"], ["checkin-api", "yue-bot"]),
+            (["telegram-bot/yue/adapters/ticketing.py"], ["checkin-api", "yue-bot"]),
+            (["telegram-bot/yue/gambling/battle_pass.py"], ["checkin-api", "yue-bot"]),
+            (["telegram-bot/yue/yue_ledger.py"], ["checkin-api", "yue-bot"]),
+            (["scripts/ai-eval-regression.py"], ["checkin-api", "yue-bot"]),
+            (["packages/yue-web-kit/src/index.ts"], ["yue-bot", "yueops-web"]),
+            (["telegram-bot/yue/runtime_config/publish.py"], ["checkin-api", "yue-bot", "yueops-web"]),
+            (["telegram-bot/yue/pyproject.toml"], ["checkin-api", "yue-bot", "yueops-web"]),
+        )
+        for paths, expected in manifest_cases:
+            with self.subTest(paths=paths):
+                self.assertEqual(scope.affected_services(paths), expected)
+
+        with tempfile.TemporaryDirectory() as temp:
+            repo = Path(temp)
+            subprocess.run(["git", "init", "-q", str(repo)], check=True)
+            recipes = {
+                "yue-bot": [
+                    "packages/yue-web-kit/",
+                    "telegram-bot/yue/",
+                    "scripts/kb-embed-batch.py",
+                    "scripts/ai-eval-regression.py",
+                ],
+                "checkin-api": [
+                    "telegram-bot/yue/pyproject.toml",
+                    "telegram-bot/yue/runtime_config/",
+                    "telegram-bot/yue/support_core/",
+                    "telegram-bot/yue/ticketing/",
+                    "telegram-bot/yue/service/checkin_claim.py",
+                    "checkin-api/",
+                    "scripts/ai-eval-regression.py",
+                ],
+                "yueops-web": [
+                    "packages/yue-web-kit/",
+                    "telegram-bot/yue/pyproject.toml",
+                    "telegram-bot/yue/runtime_config/",
+                    "web/",
+                ],
+            }
+            for service, sources in recipes.items():
+                recipe = repo / "services" / service / "Dockerfile"
+                recipe.parent.mkdir(parents=True, exist_ok=True)
+                recipe.write_text("FROM scratch\n" + "".join(f"COPY {src} /app/{src}\n" for src in sources))
+            seeded = (
+                "packages/yue-web-kit/index.ts",
+                "telegram-bot/yue/pyproject.toml",
+                "telegram-bot/yue/runtime_config/publish.py",
+                "telegram-bot/yue/support_core/engine.py",
+                "telegram-bot/yue/ticketing/router.py",
+                "telegram-bot/yue/service/checkin_claim.py",
+                "telegram-bot/yue/miniapp/App.tsx",
+                "checkin-api/main.py",
+                "web/app.py",
+                "scripts/kb-embed-batch.py",
+                "scripts/ai-eval-regression.py",
+            )
+            for rel in seeded:
+                target = repo / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text("v1\n", encoding="utf-8")
+            base = self._commit(repo, "seed realistic ops docker closures")
+
+            # 1) Pure yue-bot edit permits single-service yue-bot dispatch, refuses checkin-api/yueops-web.
+            (repo / "telegram-bot/yue/miniapp/App.tsx").write_text("v2\n", encoding="utf-8")
+            head_bot = self._commit(repo, "pure miniapp edit")
+            self.repo, self.base = repo, base
+            bot_paths = scope.changed_paths(repo, base)
+            allowed_bot = self.planner("yue-bot", paths=bot_paths)
+            self.assertEqual(allowed_bot.returncode, 0, allowed_bot.stderr)
+            self.assertEqual([row["service"] for row in json.loads(allowed_bot.stdout)["matrix"]], ["yue-bot"])
+            refused_checkin = self.planner("checkin-api", paths=bot_paths)
+            self.assertNotEqual(refused_checkin.returncode, 0)
+            self.assertIn("yue-bot", refused_checkin.stderr)
+            self.assertIn("yueops", refused_checkin.stderr)
+
+            # 2) Pure yueops-web edit permits single-service yueops-web dispatch, refuses yue-bot.
+            base = head_bot
+            (repo / "web/app.py").write_text("v2\n", encoding="utf-8")
+            head_web = self._commit(repo, "pure web edit")
+            self.base = base
+            web_paths = scope.changed_paths(repo, base)
+            allowed_web = self.planner("yueops-web", paths=web_paths)
+            self.assertEqual(allowed_web.returncode, 0, allowed_web.stderr)
+            self.assertEqual([row["service"] for row in json.loads(allowed_web.stdout)["matrix"]], ["yueops-web"])
+            refused_bot_on_web = self.planner("yue-bot", paths=web_paths)
+            self.assertNotEqual(refused_bot_on_web.returncode, 0)
+            self.assertIn("yueops-web", refused_bot_on_web.stderr)
+
+            # 3) Shared support_core/ or ticketing/ edit refuses single-service yue-bot AND checkin-api,
+            #    while group yueops selects exactly checkin-api + yue-bot (omitting yueops-web).
+            for shared_rel in ("telegram-bot/yue/support_core/engine.py", "telegram-bot/yue/ticketing/router.py"):
+                with self.subTest(shared_rel=shared_rel):
+                    base = head_web
+                    (repo / shared_rel).write_text(f"updated {shared_rel}\n", encoding="utf-8")
+                    head_web = self._commit(repo, f"edit {shared_rel}")
+                    self.base = base
+                    changed = scope.changed_paths(repo, base)
+                    for single, sibling in (("yue-bot", "checkin-api"), ("checkin-api", "yue-bot")):
+                        refused = self.planner(single, paths=changed)
+                        self.assertNotEqual(refused.returncode, 0)
+                        self.assertIn(sibling, refused.stderr)
+                        self.assertIn("dispatch 'yueops' instead", refused.stderr)
+                    group = self.planner("yueops", paths=changed)
+                    self.assertEqual(group.returncode, 0, group.stderr)
+                    self.assertEqual(
+                        sorted(row["service"] for row in json.loads(group.stdout)["matrix"]),
+                        ["checkin-api", "yue-bot"],
+                    )
+
+            # 4) 3-way shared runtime_config/ edit refuses single-service yue-bot naming both siblings.
+            base = head_web
+            (repo / "telegram-bot/yue/runtime_config/publish.py").write_text("v2\n", encoding="utf-8")
+            self._commit(repo, "edit 3-way runtime_config")
+            self.base = base
+            changed_all = scope.changed_paths(repo, base)
+            refused_all = self.planner("yue-bot", paths=changed_all)
+            self.assertNotEqual(refused_all.returncode, 0)
+            self.assertIn("checkin-api, yueops-web", refused_all.stderr)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            document = Path(temporary) / "ops-service-scope.json"
+            disjoint = json.loads(MANIFEST.read_text(encoding="utf-8"))
+            disjoint["shared_groups"].append({
+                "services": ["checkin-api", "yue-bot"],
+                "prefixes": ["web/shared/"],
+            })
+            document.write_text(json.dumps(disjoint), encoding="utf-8")
+            with self.assertRaisesRegex(scope.ScopeError, "shared overlaps owned"):
+                scope.load_manifest(document, SERVICES)
+            dup_shared = json.loads(MANIFEST.read_text(encoding="utf-8"))
+            dup_shared["shared"].append("telegram-bot/yue/support_core/")
+            document.write_text(json.dumps(dup_shared), encoding="utf-8")
+            with self.assertRaisesRegex(scope.ScopeError, "overlap"):
+                scope.load_manifest(document, SERVICES)
 
     def test_red_yue_bot_verdict_blocks_only_yue_bot(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

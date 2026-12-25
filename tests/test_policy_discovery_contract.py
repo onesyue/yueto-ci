@@ -195,6 +195,84 @@ class PolicyDiscoveryContractTest(unittest.TestCase):
             self.assertEqual(runner.run_policy_tests(directory, cwd=directory, workers=2), 1)
             self.assertEqual(runner.discovered_modules(directory), [])
 
+    def test_all_tracked_script_tests_are_discovered_with_zero_escapes(self) -> None:
+        runner = _runner()
+        targets = runner.discovered_targets(ROOT / "tests", ROOT)
+        script_targets = [target for target in targets if target.startswith("scripts/")]
+        self.assertGreaterEqual(len(script_targets), 10)
+        self.assertIn("scripts/input_fingerprint/test_dockerfile_boundaries.py", script_targets)
+        self.assertIn("scripts/native_node_contract/test_contract_boundaries.py", script_targets)
+        self.assertEqual(runner.escaped_tracked_tests(ROOT, set(targets)), [])
+
+        # Verify independently against raw git ls-files '*test*.py' across the entire repo.
+        listed = subprocess.run(
+            ["git", "-C", str(ROOT), "ls-files", "-z"],
+            capture_output=True,
+            check=True,
+        )
+        tracked_py = [
+            os.fsdecode(raw)
+            for raw in listed.stdout.split(b"\0")
+            if raw and os.fsdecode(raw).endswith(".py")
+        ]
+        target_set = set(targets)
+        for rel in tracked_py:
+            path = ROOT / rel
+            if "test" not in path.stem.lower():
+                continue
+            is_test_file = runner._is_script_test_name(path.name) or runner._defines_python_tests(path)
+            if not is_test_file:
+                continue
+            in_runner = (
+                path.stem in target_set
+                if Path(rel).parent == Path("tests") and path.name.startswith("test_")
+                else rel in target_set
+            )
+            self.assertTrue(in_runner, f"tracked Python test file escaped run-policy-tests.py: {rel}")
+
+    def test_anti_escape_guard_catches_untracked_directory_or_suffix_escapes(self) -> None:
+        runner = _runner()
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            subprocess.run(["git", "init", "-q", str(repo)], check=True)
+            (repo / "tests").mkdir()
+            (repo / "scripts" / "pkg").mkdir(parents=True)
+            (repo / "tools").mkdir()
+            (repo / "tests" / "test_unit.py").write_text(
+                "import unittest\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_ok(self):\n"
+                "        self.assertTrue(True)\n",
+                encoding="utf-8",
+            )
+            (repo / "scripts" / "pkg" / "helper.py").write_text("VALUE = 42\n", encoding="utf-8")
+            (repo / "scripts" / "pkg" / "test_helper.py").write_text(
+                "from pkg.helper import VALUE\n"
+                "def test_value():\n"
+                "    assert VALUE == 42\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "-C", str(repo), "add", "tests/test_unit.py", "scripts/pkg/helper.py", "scripts/pkg/test_helper.py"], check=True)
+            self.assertEqual(runner.escaped_tracked_tests(repo), [])
+            self.assertEqual(runner.run_policy_tests(repo / "tests", cwd=repo, workers=2), 0)
+
+            # Negative control 1: tracked *test*.py files outside tests/test_*.py and scripts/ fail closed.
+            for escaped_rel in ("tools/escaped_test_helper.py", "tests/nested/test_escaped.py"):
+                target = repo / escaped_rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text("def test_hidden_escape():\n    assert True\n", encoding="utf-8")
+                subprocess.run(["git", "-C", str(repo), "add", escaped_rel], check=True)
+                self.assertEqual(runner.escaped_tracked_tests(repo), [escaped_rel])
+                self.assertEqual(runner.run_policy_tests(repo / "tests", cwd=repo, workers=2), 1)
+                subprocess.run(["git", "-C", str(repo), "rm", "-f", "-q", escaped_rel], check=True)
+
+            # Negative control 2: a failing scripts/**/test_*.py fails run_policy_tests.
+            (repo / "scripts" / "pkg" / "test_helper.py").write_text(
+                "def test_broken():\n    assert False\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(runner.run_policy_tests(repo / "tests", cwd=repo, workers=2), 1)
+
 
 def _flatten(suite: unittest.TestSuite):
     for item in suite:

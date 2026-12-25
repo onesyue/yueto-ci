@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
-"""Run discovered policy modules in parallel processes.
+"""Run discovered policy modules and script test suites in parallel processes.
 
-The module list is every ``test_*.py`` under the tests directory. A new file
-runs without a workflow edit. Each module is its own ``unittest discover``
-process, so an import error fails that module and the run.
+The target list is every ``test_*.py`` under ``tests/`` plus every tracked
+``scripts/**/test_*.py`` and ``scripts/**/test-*.py`` suite. A new file runs
+without a workflow edit, and any tracked Python test file that would escape
+discovery fails the run closed.
 """
 
 from __future__ import annotations
 
 import argparse
+import ast
 import importlib.metadata
 import os
 import shutil
@@ -27,22 +29,141 @@ def discovered_modules(directory: Path) -> list[str]:
     return sorted(path.stem for path in directory.glob("test_*.py") if path.is_file())
 
 
+def _is_git_worktree(root: Path) -> bool:
+    probe = subprocess.run(
+        ["git", "-C", str(root), "rev-parse", "--is-inside-work-tree"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return probe.returncode == 0 and probe.stdout.strip() == "true"
+
+
+def _is_script_test_name(name: str) -> bool:
+    return name.endswith(".py") and (
+        name.startswith(("test_", "test-")) or name.endswith(("_test.py", "-test.py"))
+    )
+
+
+def discovered_script_tests(root: Path) -> list[str]:
+    scripts_dir = root / "scripts"
+    if not scripts_dir.is_dir():
+        return []
+    if _is_git_worktree(root):
+        listed = subprocess.run(
+            ["git", "-C", str(root), "ls-files", "-z", "--", "scripts"],
+            capture_output=True,
+            check=True,
+        )
+        found = [
+            rel
+            for raw in listed.stdout.split(b"\0")
+            if raw
+            for rel in (os.fsdecode(raw),)
+            if _is_script_test_name(Path(rel).name) and (root / rel).is_file()
+        ]
+        return sorted(set(found))
+    return sorted(
+        path.relative_to(root).as_posix()
+        for path in scripts_dir.rglob("*.py")
+        if path.is_file() and _is_script_test_name(path.name)
+    )
+
+
+def discovered_targets(directory: Path, cwd: Path | None = None) -> list[str]:
+    targets = discovered_modules(directory)
+    if cwd is not None and directory.resolve() == (cwd.resolve() / "tests"):
+        targets.extend(discovered_script_tests(cwd.resolve()))
+    return targets
+
+
+def _defines_python_tests(path: Path) -> bool:
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    except (OSError, SyntaxError, UnicodeDecodeError):
+        return True
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test_"):
+            return True
+        if isinstance(node, ast.ClassDef) and any(
+            (isinstance(base, ast.Name) and base.id == "TestCase")
+            or (isinstance(base, ast.Attribute) and base.attr == "TestCase")
+            for base in node.bases
+        ):
+            return True
+    return False
+
+
+def escaped_tracked_tests(root: Path, discovered: set[str] | None = None) -> list[str]:
+    if not _is_git_worktree(root):
+        return []
+    listed = subprocess.run(
+        ["git", "-C", str(root), "ls-files", "-z", "--", "*.py", "**/*.py"],
+        capture_output=True,
+        check=False,
+    )
+    if listed.returncode != 0:
+        return ["<git-ls-files-failed>"]
+    if discovered is None:
+        discovered = set(discovered_targets(root / "tests", root))
+    escaped: list[str] = []
+    for raw in listed.stdout.split(b"\0"):
+        if not raw:
+            continue
+        rel = os.fsdecode(raw)
+        candidate = root / rel
+        if not candidate.is_file():
+            continue
+        name = candidate.name
+        if "test" not in candidate.stem.lower():
+            continue
+        if rel.startswith("tests/") and Path(rel).parent == Path("tests") and name.startswith("test_"):
+            if candidate.stem in discovered:
+                continue
+        elif rel in discovered:
+            continue
+        if _is_script_test_name(name) or _defines_python_tests(candidate):
+            escaped.append(rel)
+    return sorted(set(escaped))
+
+
 def _run_module(directory: Path, cwd: Path, name: str) -> tuple[str, int, str, float]:
     started = time.monotonic()
+    if name.endswith(".py"):
+        scripts_path = str(cwd / "scripts")
+        existing_py = os.environ.get("PYTHONPATH", "")
+        env = {
+            **os.environ,
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "PYTHONPATH": f"{scripts_path}{os.pathsep}{existing_py}" if existing_py else scripts_path,
+        }
+        command = [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-q",
+            "-p",
+            "no:cacheprovider",
+            str(cwd / name),
+        ]
+    else:
+        env = None
+        command = [
+            sys.executable,
+            "-m",
+            "unittest",
+            "discover",
+            "-s",
+            str(directory),
+            "-p",
+            f"{name}.py",
+            "-v",
+        ]
     try:
         result = subprocess.run(
-            [
-                sys.executable,
-                "-m",
-                "unittest",
-                "discover",
-                "-s",
-                str(directory),
-                "-p",
-                f"{name}.py",
-                "-v",
-            ],
+            command,
             cwd=cwd,
+            env=env,
             capture_output=True,
             text=True,
             check=False,
@@ -58,8 +179,14 @@ def run_policy_tests(
 ) -> int:
     directory = directory.resolve()
     cwd = (cwd or directory).resolve()
+    full_discovery = names is None
     if names is None:
-        names = discovered_modules(directory)
+        names = discovered_targets(directory, cwd)
+    if full_discovery and directory == (cwd / "tests"):
+        escaped = escaped_tracked_tests(cwd, set(names))
+        if escaped:
+            print(f"escaped tracked policy test files: {', '.join(escaped)}", file=sys.stderr)
+            return 1
     if not names:
         print("policy discovery found no tests", file=sys.stderr)
         return 1
@@ -143,6 +270,14 @@ def changed_modules(root: Path) -> list[str]:
         source = module.read_text()
         if any(name in source for name in names):
             selected.add(module.stem)
+    for rel in discovered_script_tests(root):
+        script_test = root / rel
+        if Path(rel) in changed or script_test.parent.name in names:
+            selected.add(rel)
+            continue
+        source = script_test.read_text(encoding="utf-8")
+        if any(name in source for name in names):
+            selected.add(rel)
     return sorted(selected)
 
 

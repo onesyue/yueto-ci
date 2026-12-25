@@ -17,7 +17,7 @@ from pathlib import Path
 
 OPS_VALIDATION = "yueops"
 SCHEMA = 1
-MANIFEST_KEYS = {
+REQUIRED_MANIFEST_KEYS = {
     "schema",
     "services",
     "owned",
@@ -26,6 +26,7 @@ MANIFEST_KEYS = {
     "host_and_validation_files",
     "tests",
 }
+MANIFEST_KEYS = REQUIRED_MANIFEST_KEYS | {"shared_groups"}
 MODULE_RE = re.compile(r"tests/(?:[A-Za-z0-9_.-]+/)*test_[A-Za-z0-9_.-]+\.py")
 DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}")
 HEX = set("0123456789abcdef")
@@ -87,7 +88,7 @@ def load_manifest(path: Path | None = None, services_path: Path | None = None) -
         catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         raise ScopeError(f"scope manifest is unreadable: {exc}") from exc
-    if not isinstance(raw, dict) or set(raw) != MANIFEST_KEYS:
+    if not isinstance(raw, dict) or not (REQUIRED_MANIFEST_KEYS <= set(raw) <= MANIFEST_KEYS):
         raise ScopeError("unexpected scope manifest keys")
     if type(raw["schema"]) is not int or raw["schema"] != SCHEMA:
         raise ScopeError("schema must be 1")
@@ -125,18 +126,77 @@ def load_manifest(path: Path | None = None, services_path: Path | None = None) -
         for _, right in test_prefixes[index + 1 :]:
             if _prefix_overlap(left, right):
                 raise ScopeError(f"test prefixes overlap: {left} and {right}")
-    _check_shared_inputs(raw["host_and_validation_files"], shared, owned_prefixes)
+    _check_shared_inputs(
+        raw["host_and_validation_files"],
+        shared,
+        raw.get("shared_groups", []),
+        services,
+        owned_prefixes,
+    )
     _check_non_runtime(raw["non_runtime_prefixes"], raw["host_and_validation_files"])
     return raw
 
 
-def _check_shared_inputs(
-    host_files: list, shared: list, owned_prefixes: list[tuple[str, str]]
-) -> None:
+def _path_prefix_overlap(left: str, right: str) -> bool:
+    return _matches_prefix(left.rstrip("/"), right) or _matches_prefix(right.rstrip("/"), left)
+
+
+def _refines_owned(prefix: str, consumers: set[str], owner: str, owned_prefix: str) -> bool:
+    return (
+        owned_prefix.endswith("/")
+        and prefix != owned_prefix
+        and prefix.startswith(owned_prefix)
+        and owner in consumers
+    )
+
+
+def _collect_shared_entries(shared: list, shared_groups: object, services: list[str]) -> list[tuple[str, set[str]]]:
+    if not isinstance(shared_groups, list):
+        raise ScopeError("shared_groups must be a list")
+    all_consumers = set(services)
+    entries: list[tuple[str, set[str]]] = []
     for prefix in shared:
         _check_prefix(prefix)
-        for _, owned_prefix in owned_prefixes:
-            if _prefix_overlap(prefix, owned_prefix):
+        entries.append((prefix, all_consumers))
+    for group in shared_groups:
+        if not isinstance(group, dict) or set(group) != {"services", "prefixes"}:
+            raise ScopeError("shared_groups entries must declare services and prefixes")
+        members = group["services"]
+        prefixes = group["prefixes"]
+        if (
+            not isinstance(members, list)
+            or len(members) < len(("a", "b"))
+            or len(members) != len(set(members))
+            or members != sorted(members)
+            or not set(members) <= all_consumers
+        ):
+            raise ScopeError("shared_groups services must be a sorted subset of at least two services")
+        if not isinstance(prefixes, list) or not prefixes:
+            raise ScopeError("shared_groups prefixes must be a non-empty list")
+        member_set = set(members)
+        for prefix in prefixes:
+            _check_prefix(prefix)
+            entries.append((prefix, member_set))
+    return entries
+
+
+def _check_shared_inputs(
+    host_files: list,
+    shared: list,
+    shared_groups: object,
+    services: list[str],
+    owned_prefixes: list[tuple[str, str]],
+) -> None:
+    shared_entries = _collect_shared_entries(shared, shared_groups, services)
+    for index, (left, _) in enumerate(shared_entries):
+        for right, _ in shared_entries[index + 1 :]:
+            if _path_prefix_overlap(left, right):
+                raise ScopeError(f"shared prefixes overlap: {left} and {right}")
+    for prefix, consumers in shared_entries:
+        for owner, owned_prefix in owned_prefixes:
+            if _path_prefix_overlap(prefix, owned_prefix) and not _refines_owned(
+                prefix, consumers, owner, owned_prefix
+            ):
                 raise ScopeError(f"shared overlaps owned: {prefix} and {owned_prefix}")
     if not isinstance(host_files, list):
         raise ScopeError("host_and_validation_files must be a list")
@@ -144,7 +204,7 @@ def _check_shared_inputs(
         if not isinstance(path, str) or not path or normalize_path(path) != path:
             raise ScopeError("host and validation files must be canonical repository paths")
         if any(_matches_prefix(path, prefix) for _, prefix in owned_prefixes) or any(
-            _matches_prefix(path, prefix) for prefix in shared
+            _matches_prefix(path, prefix) for prefix, _ in shared_entries
         ):
             raise ScopeError(f"host and validation file overlaps a service input: {path}")
     if host_files != sorted(set(host_files)):
@@ -206,17 +266,60 @@ def _is_test_module(path: str) -> bool:
     )
 
 
-def _service_hits(normalized: str, services: list[str], document: dict) -> list[str]:
+def _owned_matches(normalized: str, services: list[str], document: dict) -> list[tuple[str, int]]:
     is_test = _is_test_module(normalized)
-    return [
-        name
-        for name in services
-        if any(_matches_prefix(normalized, prefix) for prefix in document["owned"][name])
-        or (
-            is_test
-            and any(normalized.startswith(prefix) for prefix in document["tests"][name])
-        )
+    hits: list[tuple[str, int]] = []
+    for name in services:
+        lengths = [
+            len(prefix)
+            for prefix in document["owned"][name]
+            if _matches_prefix(normalized, prefix)
+        ]
+        if is_test:
+            lengths.extend(
+                len(prefix)
+                for prefix in document["tests"][name]
+                if normalized.startswith(prefix)
+            )
+        if lengths:
+            hits.append((name, max(lengths)))
+    return hits
+
+
+def _shared_matches(normalized: str, services: list[str], document: dict) -> list[tuple[set[str], int]]:
+    all_services = set(services)
+    hits = [
+        (all_services, len(prefix))
+        for prefix in document["shared"]
+        if _matches_prefix(normalized, prefix)
     ]
+    for group in document.get("shared_groups") or ():
+        consumers = set(group["services"])
+        for prefix in group["prefixes"]:
+            if _matches_prefix(normalized, prefix):
+                hits.append((consumers, len(prefix)))
+    return hits
+
+
+def _resolve_path_owners(normalized: str, services: list[str], document: dict) -> set[str] | None:
+    owned_hits = _owned_matches(normalized, services, document)
+    shared_hits = _shared_matches(normalized, services, document)
+    if len(shared_hits) > 1:
+        raise ScopeError(f"path matches multiple shared groups: {normalized}")
+    if owned_hits and shared_hits:
+        consumers, shared_len = shared_hits[0]
+        if len(owned_hits) == 1:
+            owner, owned_len = owned_hits[0]
+            if shared_len > owned_len and owner in consumers:
+                return consumers
+        raise ScopeError(f"path matches owned and shared: {normalized}")
+    if len(owned_hits) > 1:
+        raise ScopeError(f"path matches multiple services: {normalized}")
+    if owned_hits:
+        return {owned_hits[0][0]}
+    if shared_hits:
+        return shared_hits[0][0]
+    return None
 
 
 def _path_scope(paths: list[str] | None, document: dict) -> tuple[list[str], bool]:
@@ -246,18 +349,9 @@ def _path_scope(paths: list[str] | None, document: dict) -> tuple[list[str], boo
             chosen.update(services)
             saw_runtime = True
             continue
-        hits = _service_hits(normalized, services, document)
-        shared_hit = any(_matches_prefix(normalized, prefix) for prefix in document["shared"])
-        if hits and shared_hit:
-            raise ScopeError(f"path matches owned and shared: {normalized}")
-        if len(hits) > 1:
-            raise ScopeError(f"path matches multiple services: {normalized}")
-        if hits:
-            chosen.add(hits[0])
-            saw_runtime = True
-            continue
-        if shared_hit:
-            chosen.update(services)
+        owners = _resolve_path_owners(normalized, services, document)
+        if owners is not None:
+            chosen.update(owners)
             saw_runtime = True
             continue
         if any(_matches_prefix(normalized, prefix) for prefix in non_runtime):
@@ -371,6 +465,90 @@ def _checked_plan(plan: dict) -> tuple[dict, list[dict], list[dict]]:
     return copied, builds, validations
 
 
+def _verify_single_service_siblings(
+    dispatch: str,
+    services: list[str],
+    source: Path | None,
+    base: str | None,
+) -> None:
+    if source is None or not base:
+        return
+    siblings = [name for name in services if name != dispatch]
+    stale = required_image_consumers(siblings, source, base)
+    if stale:
+        affected = ", ".join(stale)
+        raise ScopeError(
+            f"single-service dispatch {dispatch!r} refused: changes since {str(base)[:12]} "
+            f"affect sibling image build inputs ({affected}); dispatch {OPS_VALIDATION!r} instead"
+        )
+
+
+def _unstamped_selection(
+    builds: list[dict],
+    validations: list[dict],
+    services: list[str],
+    dispatch: str,
+    *,
+    explicit: bool,
+) -> list[dict]:
+    if builds:
+        return _selection_from(builds, services)
+    if not validations:
+        return []
+    names = [dispatch] if explicit else services
+    return _selection_from(
+        [
+            {"service": name, "repo": validations[0]["repo"], "ref": validations[0]["ref"]}
+            for name in names
+        ],
+        services,
+    )
+
+
+def _apply_group_selection(
+    copied: dict,
+    builds: list[dict],
+    validations: list[dict],
+    services: list[str],
+    affected: list[str],
+    full_validation: bool,
+) -> tuple[dict, list[dict], bool]:
+    if builds:
+        present = {row["service"] for row in builds}
+        chosen = [name for name in services if name in affected and name in present]
+        copied["matrix"] = [
+            row
+            for row in copied["matrix"]
+            if row.get("validation") != OPS_VALIDATION or row.get("service") in chosen
+        ]
+        copied["has_builds"] = len(copied["matrix"]) > 0
+    else:
+        chosen = [name for name in services if name in affected]
+    if not chosen:
+        if validations and not affected and not full_validation:
+            copied["ops_non_runtime_only"] = True
+            copied["ops_source_ref"] = validations[0]["ref"]
+        copied["validation_matrix"] = [
+            row for row in copied["validation_matrix"] if row.get("validation") != OPS_VALIDATION
+        ]
+        return copied, [], True
+    for row in copied["validation_matrix"]:
+        if row.get("validation") == OPS_VALIDATION:
+            _stamp(row, services if full_validation else chosen)
+    if builds:
+        selection = _selection_from(_ops_builds(copied), services)
+    else:
+        validation = _ops_validations(copied)[0]
+        selection = _selection_from(
+            [
+                {"service": name, "repo": validation["repo"], "ref": validation["ref"]}
+                for name in chosen
+            ],
+            services,
+        )
+    return copied, selection, True
+
+
 def filter_plan(
     plan: dict,
     paths: list[str] | None,
@@ -389,22 +567,12 @@ def filter_plan(
     copied, builds, validations = _checked_plan(plan)
 
     explicit = dispatch in services
+    if explicit and not keep_all and paths_known and paths is not None:
+        _verify_single_service_siblings(dispatch, services, source, base)
     # An unavailable diff leaves the plan untouched. A known empty diff still
     # needs the full, stamped validation scope from _path_scope.
     if explicit or keep_all or not paths_known or paths is None:
-        if builds:
-            selection = _selection_from(builds, services)
-        elif validations:
-            names = [dispatch] if explicit else services
-            selection = _selection_from(
-                [
-                    {"service": name, "repo": validations[0]["repo"], "ref": validations[0]["ref"]}
-                    for name in names
-                ],
-                services,
-            )
-        else:
-            selection = []
+        selection = _unstamped_selection(builds, validations, services, dispatch, explicit=explicit)
         return copied, selection, False
 
     if not builds and not validations:
@@ -412,43 +580,7 @@ def filter_plan(
     affected, full_validation = _path_scope(paths, document)
     siblings = [name for name in services if name not in affected]
     affected.extend(required_image_consumers(siblings, source, base))
-    if builds:
-        present = {row["service"] for row in builds}
-        chosen = [name for name in services if name in affected and name in present]
-    else:
-        chosen = [name for name in services if name in affected]
-
-    if builds:
-        copied["matrix"] = [
-            row
-            for row in copied["matrix"]
-            if row.get("validation") != OPS_VALIDATION or row.get("service") in chosen
-        ]
-        copied["has_builds"] = len(copied["matrix"]) > 0
-    if not chosen:
-        if validations and not affected and not full_validation:
-            copied["ops_non_runtime_only"] = True
-            copied["ops_source_ref"] = validations[0]["ref"]
-        copied["validation_matrix"] = [
-            row for row in copied["validation_matrix"] if row.get("validation") != OPS_VALIDATION
-        ]
-        return copied, [], True
-
-    for row in copied["validation_matrix"]:
-        if row.get("validation") == OPS_VALIDATION:
-            _stamp(row, services if full_validation else chosen)
-    if builds:
-        selection = _selection_from(_ops_builds(copied), services)
-    else:
-        validation = _ops_validations(copied)[0]
-        selection = _selection_from(
-            [
-                {"service": name, "repo": validation["repo"], "ref": validation["ref"]}
-                for name in chosen
-            ],
-            services,
-        )
-    return copied, selection, True
+    return _apply_group_selection(copied, builds, validations, services, affected, full_validation)
 
 
 def owned_modules(
