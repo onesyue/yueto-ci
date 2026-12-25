@@ -8,7 +8,7 @@ run-name: ${{ github.event_name == 'workflow_dispatch' && format('Build & publis
 #   1) 手动: workflow_dispatch，默认只产出已验证/签名的 candidate；显式 promote
 #      才能更新 sha-* / latest，且候选必须在对应源码仓默认分支上、本镜像构建输入与
 #      HEAD 相同、且不比 :latest 旧（P2 #11，scripts/promote-source-gate.py）。YueBoard
-#      还必须精确等于中央 native-node contract pin；未 pin HEAD 只验证且不触发 registry 写入。
+#      通过单调递增 schema_floor（candidate >= contract schema_floor）与计算校验授权晋升，无需固定提交 pin。
 #   2) （已删除 2026-09-28）代码仓 repository_dispatch 入口——从未有发送方，全部构建走 1)。
 # ⚠️ 公开仓纪律：日志保持简洁；凡敏感值走 secrets（自动打码）；不产出 artifacts，产物只进 GHCR。
 
@@ -368,17 +368,16 @@ jobs:
             yueboard_contract_ref="$(python3 scripts/validate-native-node-contract.py resolve-yueboard-ref --explicit="$YUEBOARD_CONTRACT_REF")"
           fi
           if jq -e 'any(.validation_matrix[]; .validation == "yue-node")' <<<"$target_plan" >/dev/null; then
-            # Node's Board contract comes from the caller. Production ships pass the
-            # Board revision from the signed release ledger (ship.sh), exactly as
-            # Ops does, so a Board promote never needs a lockstep ci/siblings.lock
-            # land here (39 lock bumps in 20 days froze every component ship).
-            # The revision is recorded in the sealed plan and the private ship
-            # gates (ship-ready build_reuse + contract_floors) refuse any run
-            # whose recorded Board differs from the signed ledger. Without an
-            # explicit ref the reviewed lock remains the default for premerge
-            # and for legacy callers that predate the ledger-derived dispatch.
+            # Node's Board contract comes from the caller when explicit (ship.sh
+            # passes the Board revision from the signed release ledger). Without
+            # an explicit ref, prefer the promoted :latest Board revision (matching
+            # yueboard/yueops) and use ci/siblings.lock only as a last-resort fallback.
             if [ "$SERVICE" = yue-node ] && [ -n "$YUEBOARD_CONTRACT_REF" ]; then
               node_board_ref="$yueboard_contract_ref"
+            elif [ -n "$promoted_board_ref" ]; then
+              node_board_ref="$promoted_board_ref"
+            elif node_board_ref="$(python3 scripts/validate-native-node-contract.py resolve-yueboard-ref 2>/dev/null)"; then
+              :
             else
               node_board_ref="$(python3 scripts/update-siblings-lock.py --resolve onesyue/yueboard --lock ci/siblings.lock)"
             fi
@@ -1062,9 +1061,8 @@ jobs:
       # (GitHub release asset digest == the release's sha256.txt, 2026-09-27)
       # on every path, including a buf already on PATH.
       - name: Set up Buf for YueBoard protocol compatibility
-        # Every YueBoard role runs the shared preflight, which requires buf.
-        # Limiting the installer to quality left the other six roles red.
-        if: matrix.validation == 'yueboard'
+        # Go/proto YueBoard roles enforce buf; frontend-only roles (components, frontends) do not need it.
+        if: matrix.validation == 'yueboard' && matrix.board_role != 'components' && matrix.board_role != 'frontends'
         uses: bufbuild/buf-action@85aebf73123b5c15fd5528aaecbf9129cddf7fa7 # v1.6.0
         with:
           version: '1.72.0'
@@ -1134,6 +1132,7 @@ jobs:
       - name: Preflight validation dependencies
         env:
           VALIDATION_KIND: ${{ matrix.validation }}
+          BOARD_ROLE: ${{ matrix.board_role }}
         run: |
           set -euo pipefail
           if [ "$VALIDATION_KIND" = yueboard ]; then

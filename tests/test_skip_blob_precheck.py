@@ -32,7 +32,14 @@ BOARD_RENEWAL = BOARD139_RENEWAL_BLOB
 REJECTED_CI = "3e50d18a19aad788a7c86bc34ba3ba7885d7397d"
 ACCEPTED_CI = "5b0f22c339c0b23a2952df7eb873cc42a1da0ded"
 OPS_REV = "4ffbac5644f398473d95b4f19434949ce34a89c5"
-OPS_CHECKOUT = Path("/Users/j/Projects/yueto/yueops")
+OPS_CHECKOUT = Path(
+    os.environ.get("YUEOPS_CHECKOUT")
+    or (
+        Path(os.environ["YUETO_ROOT"]) / "yueops"
+        if os.environ.get("YUETO_ROOT")
+        else Path.home() / "Projects" / "yueto" / "yueops"
+    )
+)
 
 CDN_SOURCE = (
     "import os\n"

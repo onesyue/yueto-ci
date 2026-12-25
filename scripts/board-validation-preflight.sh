@@ -18,11 +18,20 @@ case "$0" in
   */*) verifier_dir=$(cd -- "${0%/*}" && pwd) ;;
   *) verifier_dir=$PWD ;;
 esac
+case "${BOARD_ROLE:-}" in
+  ''|quality|race|postgres|migration|e2e) require_buf=true ;;
+  components|frontends) require_buf=false ;;
+  *) fail "unsupported Board role: ${BOARD_ROLE}" ;;
+esac
 export TZ=UTC
 cd -- "$source_dir"
 case "$phase" in
   dependencies)
-    for tool in bash git buf corepack docker gcc go make node psql; do
+    tools=(bash git corepack docker gcc go make node psql)
+    if [ "$require_buf" = true ]; then
+      tools+=(buf)
+    fi
+    for tool in "${tools[@]}"; do
       command -v "$tool" >/dev/null 2>&1 || {
         echo "::error::runner is missing required yueboard tool: $tool" >&2
         exit 1

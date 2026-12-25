@@ -39,7 +39,7 @@ jobs:
           YUE_NODE_REF: ${{ inputs.yue_node_ref }}
         run: |
           set -euo pipefail
-          printf '%s\n' "$YUE_NODE_REF" | grep -Eq '^[0-9a-f]{40}$'
+          grep -Eq '^[0-9a-f]{40}$' <<<"$YUE_NODE_REF"
           printf 'ref=%s\n' "$YUE_NODE_REF" >> "$GITHUB_OUTPUT"
 
 

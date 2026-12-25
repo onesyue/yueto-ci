@@ -28,5 +28,7 @@ unset LINT_TOOL_VERSIONS_READY
 # shellcheck source=scripts/lint-tool-versions.sh
 source "$scripts/lint-tool-versions.sh"
 [ "${LINT_TOOL_VERSIONS_READY:-}" = 1 ]
-/usr/local/bin/govulncheck -version | grep -qF "$GOVULNCHECK_VERSION"
-/usr/local/bin/golangci-lint version | grep -qF "$GOLANGCI_LINT_VERSION"
+govuln_out="$(/usr/local/bin/govulncheck -version)"
+grep -qF "$GOVULNCHECK_VERSION" <<<"$govuln_out"
+lint_out="$(/usr/local/bin/golangci-lint version)"
+grep -qF "$GOLANGCI_LINT_VERSION" <<<"$lint_out"

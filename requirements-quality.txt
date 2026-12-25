@@ -1,2 +1,5 @@
-lizard==1.26.1
-vulture==2.14
+# Locked analyzers for .github/workflows/quality-ratchet.yml (Python 3.13, Linux x86_64).
+lizard==1.26.1 --hash=sha256:344e2bfb1b41d31207223ba844fac1f84da80053edf901b3df4ee051b152d0f5
+pathspec==1.1.1 --hash=sha256:a00ce642f577bf7f473932318056212bc4f8bfdf53128c78bbd5af0b9b20b189
+pygments==2.21.1 --hash=sha256:25abec17e464ad42ce80606a0f2f9d9097c59868e168ec41f28620c1d74f15e6
+vulture==2.14 --hash=sha256:d9a90dba89607489548a49d557f8bac8112bd25d3cbc8aeef23e860811bd5ed9

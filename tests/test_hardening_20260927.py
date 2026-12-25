@@ -246,10 +246,20 @@ class PlanPromotionGateTest(unittest.TestCase):
                     self.assertEqual({row["validation"] for row in rows}, {"yue-node"})
 
     def test_node_rejects_mutable_or_missing_board_inputs(self):
-        for explicit, lock in (("master", "d" * 40), ("", None), ("", "not-a-sha")):
-            with self.subTest(explicit=explicit, lock=lock):
+        result = self.run_plan(
+            REF_OVERRIDE="b" * 40, YUEBOARD_CONTRACT_REF="master", board_lock="d" * 40,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(getattr(result, "outputs"), "")
+        self.assertIsNone(getattr(result, "target_plan"))
+        for lock in (None, "not-a-sha"):
+            with self.subTest(lock=lock):
                 result = self.run_plan(
-                    REF_OVERRIDE="b" * 40, YUEBOARD_CONTRACT_REF=explicit, board_lock=lock,
+                    REF_OVERRIDE="b" * 40,
+                    YUEBOARD_CONTRACT_REF="",
+                    board_lock=lock,
+                    GHCR_USER="",
+                    GHCR_PASSWORD="",
                 )
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(getattr(result, "outputs"), "")
@@ -268,11 +278,21 @@ class PlanPromotionGateTest(unittest.TestCase):
         rows = getattr(result, "target_plan")["validation_matrix"]
         self.assertEqual({row["node_board_ref"] for row in rows}, {"e" * 40})
 
-    def test_node_promotion_without_explicit_board_keeps_the_lock_default(self):
-        result = self.run_plan(REF_OVERRIDE="b" * 40, YUEBOARD_CONTRACT_REF="", MANUAL_PROMOTE="true")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        rows = getattr(result, "target_plan")["validation_matrix"]
-        self.assertEqual({row["node_board_ref"] for row in rows}, {"d" * 40})
+    def test_node_promotion_without_explicit_board_prefers_promoted_then_lock_fallback(self):
+        promoted = self.run_plan(REF_OVERRIDE="b" * 40, YUEBOARD_CONTRACT_REF="", MANUAL_PROMOTE="true")
+        self.assertEqual(promoted.returncode, 0, promoted.stderr)
+        rows = getattr(promoted, "target_plan")["validation_matrix"]
+        self.assertEqual({row["node_board_ref"] for row in rows}, {"c" * 40})
+        fallback = self.run_plan(
+            REF_OVERRIDE="b" * 40,
+            YUEBOARD_CONTRACT_REF="",
+            MANUAL_PROMOTE="true",
+            GHCR_USER="",
+            GHCR_PASSWORD="",
+        )
+        self.assertEqual(fallback.returncode, 0, fallback.stderr)
+        fallback_rows = getattr(fallback, "target_plan")["validation_matrix"]
+        self.assertEqual({row["node_board_ref"] for row in fallback_rows}, {"d" * 40})
 
     def test_retired_repository_dispatch_cannot_promote(self):
         # The 2026-09-28 trigger removal left a planner arm that still set
@@ -291,7 +311,7 @@ class PlanPromotionGateTest(unittest.TestCase):
         self.assertEqual(getattr(result, "outputs"), "")
         self.assertIsNone(getattr(result, "target_plan"))
 
-    def test_all_keeps_node_lock_separate_from_promoted_board(self):
+    def test_all_aligns_node_board_ref_with_promoted_board_and_scopes_matrix_field(self):
         result = self.run_plan(SERVICE="all", REF_OVERRIDE="b" * 40)
         self.assertEqual(result.returncode, 0, result.stderr)
         outputs = getattr(result, "outputs").splitlines()
@@ -299,7 +319,7 @@ class PlanPromotionGateTest(unittest.TestCase):
         self.assertIn("promoted_board_ref=" + "c" * 40, outputs)
         rows = getattr(result, "target_plan")["validation_matrix"]
         self.assertEqual({row.get("node_board_ref") for row in rows if row["validation"] == "yue-node"},
-                         {"d" * 40})
+                         {"c" * 40})
         self.assertTrue(all("node_board_ref" not in row for row in rows if row["validation"] != "yue-node"))
 
     def test_ops_resolves_promoted_context_and_preserves_explicit_identity(self):
@@ -354,7 +374,7 @@ class PlanPromotionGateTest(unittest.TestCase):
         self.assertEqual(
             result.target_plan["validation_matrix"],
             [{"repo": "onesyue/yue-node", "ref": sha,
-              "validation": "yue-node", "node_profile": profile, "node_board_ref": "d" * 40}
+              "validation": "yue-node", "node_profile": profile, "node_board_ref": "c" * 40}
              for profile in ("hy2", "vless")],
         )
         self.assertIn("has_builds=false", result.outputs)

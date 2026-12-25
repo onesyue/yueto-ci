@@ -19,7 +19,14 @@ CONTRACT = (
     ROOT / "deadman" / "canonical" / "config" / "alert-chain-deadman-observer-contract.json"
 )
 WORKFLOW = ROOT / ".github" / "workflows" / "alert-chain-deadman.yml"
-YUEOPS = Path("/Users/j/Projects/yueto/yueops")
+YUEOPS = Path(
+    os.environ.get("YUEOPS_CHECKOUT")
+    or (
+        Path(os.environ["YUETO_ROOT"]) / "yueops"
+        if os.environ.get("YUETO_ROOT")
+        else Path.home() / "Projects" / "yueto" / "yueops"
+    )
+)
 CHECKOUT_PIN = "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1"
 def _run(args: list[str]) -> subprocess.CompletedProcess[str]:
     return subprocess.run(

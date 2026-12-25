@@ -286,3 +286,19 @@ class PlanYueopsMasterValidateTest(unittest.TestCase):
                 self.assertIn("malformed run list", result.stderr)
                 self.assertEqual(result.stdout, "")
 
+    def test_workflow_summarizes_flake_ledger_after_validation(self) -> None:
+        import yaml
+
+        document = yaml.safe_load((ROOT / ".github/workflows/yueops-master-validate.yml").read_text())
+        steps = document["jobs"]["validate"]["steps"]
+        dispatch = next(step for step in steps if step.get("name") == "Dispatch and wait for official validation_only")
+        summary = next(step for step in steps if step.get("name") == "Summarize validation flake ledger")
+        self.assertEqual(dispatch.get("id"), "dispatch")
+        self.assertGreaterEqual(dispatch["run"].count('echo "run_id=${run_id}" >> "$GITHUB_OUTPUT"'), 4)
+        self.assertEqual(summary["if"], "always() && steps.dispatch.outputs.run_id != ''")
+        self.assertEqual(summary["env"]["VALIDATE_RUN_ID"], "${{ steps.dispatch.outputs.run_id }}")
+        self.assertIn("--pattern 'ops-shard-*' --pattern 'yueops-pytest-timing-*'", summary["run"])
+        self.assertIn("python3 scripts/flake-ledger.py", summary["run"])
+        self.assertIn('cat "$ledger_dir/ledger.md" >> "$GITHUB_STEP_SUMMARY"', summary["run"])
+
+

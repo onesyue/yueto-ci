@@ -42,8 +42,13 @@ jobs:
             "repos/${GITHUB_REPOSITORY}/actions/workflows/weekly-vuln-sbom.yml/runs?status=success&per_page=1" \
             --jq '[.workflow_runs[] | {conclusion, createdAt: .created_at}]' \
             > "${RUNNER_TEMP:?}/weekly-success.json"
+          gh api \
+            "repos/${GITHUB_REPOSITORY}/actions/workflows/image-rescan.yml/runs?status=completed&per_page=5" \
+            --jq '[.workflow_runs[] | {conclusion, createdAt: .created_at}]' \
+            > "${RUNNER_TEMP}/image-rescan-runs.json"
           python3 scripts/weekly_scan_deadman.py \
             --runs "${RUNNER_TEMP}/weekly-success.json" \
+            --image-rescan-runs "${RUNNER_TEMP}/image-rescan-runs.json" \
             --now "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
       - name: Report weekly scan deadman failure
@@ -53,7 +58,7 @@ jobs:
         run: |
           set -euo pipefail
           printf '%s\n' '## Weekly scan deadman failed' \
-            'The weekly dependency scan has no success inside its freshness window.' \
+            'The weekly dependency scan or daily promoted-image rescan failed or exceeded its freshness window.' \
             'Evaluated on the public runner, independently of production alert delivery.' \
             "Run: ${RUN_URL}" >> "$GITHUB_STEP_SUMMARY"
           echo '::error::Weekly scan deadman did not complete successfully.'

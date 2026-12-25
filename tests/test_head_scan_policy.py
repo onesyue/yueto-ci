@@ -275,6 +275,24 @@ class ResolveHeadsTest(unittest.TestCase):
         )
         self.assertEqual(len(seen), 3)
 
+    def test_resolve_all_siblings_emits_every_first_party_repo(self) -> None:
+        seen: list[str] = []
+
+        def runner(argv, **_kwargs):
+            seen.append(argv[2])
+            return subprocess.CompletedProcess(argv, 0, stdout=f"{SHA}\t{REF}\n", stderr="")
+
+        with mock.patch.dict(os.environ, {"YUETO_CI_PAT": TOKEN}):
+            text = policy.resolve_heads(runner=runner, all_siblings=True)
+        self.assertEqual(
+            text,
+            "".join(
+                f"{key}={SHA}\n"
+                for key in ("yue_node", "yueboard", "yuelink", "yuelink_ci", "yueops", "yueto")
+            ),
+        )
+        self.assertEqual(len(seen), 6)
+
     def test_ls_remote_failure_does_not_include_stderr(self) -> None:
         def runner(argv, **_kwargs):
             return subprocess.CompletedProcess(argv, 128, stdout="", stderr=TOKEN)

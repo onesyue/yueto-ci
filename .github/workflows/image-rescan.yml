@@ -10,9 +10,9 @@ name: Rescan promoted images
 # is the `promoted-<rev>-<digest>` marker every promotion writes, so
 # scripts/plan-rescan-targets.py scans `:latest` plus the newest promoted
 # digests of each service (current, rollback predecessor, one more for a
-# lagging deploy). A failed or cancelled run opens / updates one deduplicated
-# YueOps incident through the same path the alert-chain deadman uses: a red
-# scheduled run nobody reads is not an alert.
+# lagging deploy). A failed or cancelled run records a durable step-summary
+# failure report without creating tickets, and weekly-scan-deadman.yml monitors
+# daily image-rescan freshness and latest-run conclusion.
 on:
   schedule:
     - cron: '17 2 * * *'

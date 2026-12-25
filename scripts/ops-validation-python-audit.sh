@@ -30,9 +30,9 @@ for vulnerability_service in pypi osv; do
       --format json --output "$python_audit_reports/$vulnerability_service.json" \
       2>"$audit_stderr" || audit_rc=$?
     cat "$audit_stderr" >&2
+    last_audit_line="$(awk 'NF { line = $0 } END { print line }' "$audit_stderr")"
     if [ "$audit_rc" -ne 0 ] && [ "$audit_attempt" -lt 4 ] &&
-       grep -v '^[[:space:]]*$' "$audit_stderr" | tail -n 1 |
-         grep -Eq '^requests\.exceptions\.(ConnectionError|ConnectTimeout|ReadTimeout|ChunkedEncodingError)\b|^requests\.exceptions\.HTTPError: 5[0-9]{2} '; then
+       grep -Eq '^requests\.exceptions\.(ConnectionError|ConnectTimeout|ReadTimeout|ChunkedEncodingError)\b|^requests\.exceptions\.HTTPError: 5[0-9]{2} ' <<<"$last_audit_line"; then
       rm -f -- "$audit_stderr"
       echo "pip-audit ${vulnerability_service}: transient provider failure on attempt ${audit_attempt}/4; retrying" >&2
       sleep "$(( audit_attempt * ${PIP_AUDIT_RETRY_FACTOR:-5} ))"

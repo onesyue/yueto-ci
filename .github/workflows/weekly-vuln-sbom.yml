@@ -73,17 +73,19 @@ jobs:
           command -v npm
 
 
-      - name: Resolve sibling lock
-        id: siblings
+      - name: Resolve sibling master heads
+        id: heads
+        env:
+          YUETO_CI_PAT: ${{ secrets.YUETO_CI_PAT }}
         run: |
           set -euo pipefail
-          python3 .ci-policy/scripts/update-siblings-lock.py --github-output --lock .ci-policy/ci/siblings.lock >> "$GITHUB_OUTPUT"
+          python3 .ci-policy/scripts/head_scan_policy.py resolve-heads --all-siblings >> "$GITHUB_OUTPUT"
 
       - name: Checkout yueops
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: onesyue/yueops
-          ref: ${{ steps.siblings.outputs.yueops }}
+          ref: ${{ steps.heads.outputs.yueops }}
           token: ${{ secrets.YUETO_CI_PAT }}
           persist-credentials: false
           path: sources/yueops
@@ -92,7 +94,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: onesyue/yueboard
-          ref: ${{ steps.siblings.outputs.yueboard }}
+          ref: ${{ steps.heads.outputs.yueboard }}
           token: ${{ secrets.YUETO_CI_PAT }}
           persist-credentials: false
           path: sources/yueboard
@@ -101,7 +103,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: onesyue/yue-node
-          ref: ${{ steps.siblings.outputs.yue_node }}
+          ref: ${{ steps.heads.outputs.yue_node }}
           token: ${{ secrets.YUETO_CI_PAT }}
           persist-credentials: false
           path: sources/yue-node
@@ -110,7 +112,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: onesyue/yueto
-          ref: ${{ steps.siblings.outputs.yueto }}
+          ref: ${{ steps.heads.outputs.yueto }}
           token: ${{ secrets.YUETO_CI_PAT }}
           persist-credentials: false
           path: sources/yueto
@@ -119,7 +121,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: onesyue/yuelink
-          ref: ${{ steps.siblings.outputs.yuelink }}
+          ref: ${{ steps.heads.outputs.yuelink }}
           token: ${{ secrets.YUETO_CI_PAT }}
           persist-credentials: false
           path: sources/yuelink
@@ -128,7 +130,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: onesyue/yuelink-ci
-          ref: ${{ steps.siblings.outputs.yuelink_ci }}
+          ref: ${{ steps.heads.outputs.yuelink_ci }}
           persist-credentials: false
           path: sources/yuelink-ci
 

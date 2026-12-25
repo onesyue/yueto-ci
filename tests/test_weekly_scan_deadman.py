@@ -1,4 +1,4 @@
-"""The weekly scan deadman fails only when success is missing or too old."""
+"""The weekly scan deadman monitors weekly SBOM and daily image-rescan runs."""
 
 from __future__ import annotations
 
@@ -24,8 +24,9 @@ def _run(created: datetime, conclusion: str = "success") -> dict[str, str]:
 
 
 class WeeklyScanDeadmanTest(unittest.TestCase):
-    def test_window_is_eight_days(self) -> None:
+    def test_windows_match_weekly_and_daily_schedules(self) -> None:
         self.assertEqual(deadman.WEEKLY_SCAN_SUCCESS_MAX_AGE, timedelta(days=8))
+        self.assertEqual(deadman.IMAGE_RESCAN_SUCCESS_MAX_AGE, timedelta(hours=36))
 
     def test_success_inside_the_window_passes(self) -> None:
         ok, detail = deadman.evaluate(
@@ -47,11 +48,54 @@ class WeeklyScanDeadmanTest(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("no successful run", detail)
 
-    def test_cli_reads_the_run_file(self) -> None:
+    def test_image_rescan_fresh_success_passes_alongside_weekly_scan(self) -> None:
+        ok, detail = deadman.evaluate(
+            [_run(NOW - timedelta(days=2))],
+            NOW,
+            image_rescan_runs=[_run(NOW - timedelta(hours=2))],
+        )
+        self.assertTrue(ok, detail)
+        self.assertIn("image rescan last succeeded", detail)
+
+    def test_image_rescan_latest_failure_fails_even_with_prior_success(self) -> None:
+        ok, detail = deadman.evaluate(
+            [_run(NOW - timedelta(days=1))],
+            NOW,
+            image_rescan_runs=[
+                _run(NOW - timedelta(hours=2), conclusion="failure"),
+                _run(NOW - timedelta(hours=26), conclusion="success"),
+            ],
+        )
+        self.assertFalse(ok)
+        self.assertIn("concluded failure", detail)
+
+    def test_image_rescan_stale_or_empty_runs_fail_closed(self) -> None:
+        stale_ok, stale_detail = deadman.evaluate(
+            [_run(NOW - timedelta(days=1))],
+            NOW,
+            image_rescan_runs=[_run(NOW - timedelta(hours=36, seconds=1))],
+        )
+        self.assertFalse(stale_ok)
+        self.assertIn("outside 36 hours", stale_detail)
+
+        empty_ok, empty_detail = deadman.evaluate(
+            [_run(NOW - timedelta(days=1))],
+            NOW,
+            image_rescan_runs=[],
+        )
+        self.assertFalse(empty_ok)
+        self.assertIn("no completed run", empty_detail)
+
+    def test_cli_reads_weekly_and_image_rescan_run_files(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "runs.json"
-            path.write_text(
+            weekly_path = Path(tmp) / "runs.json"
+            rescan_path = Path(tmp) / "rescan.json"
+            weekly_path.write_text(
                 json.dumps([_run(NOW - timedelta(days=1))]),
+                encoding="utf-8",
+            )
+            rescan_path.write_text(
+                json.dumps([_run(NOW - timedelta(hours=3))]),
                 encoding="utf-8",
             )
             result = subprocess.run(
@@ -59,7 +103,9 @@ class WeeklyScanDeadmanTest(unittest.TestCase):
                     sys.executable,
                     str(ROOT / "scripts" / "weekly_scan_deadman.py"),
                     "--runs",
-                    str(path),
+                    str(weekly_path),
+                    "--image-rescan-runs",
+                    str(rescan_path),
                     "--now",
                     NOW.strftime("%Y-%m-%dT%H:%M:%SZ"),
                 ],
@@ -68,8 +114,32 @@ class WeeklyScanDeadmanTest(unittest.TestCase):
                 text=True,
                 timeout=20,
             )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("last succeeded", result.stdout)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("weekly scan last succeeded", result.stdout)
+            self.assertIn("image rescan last succeeded", result.stdout)
+
+            rescan_path.write_text(
+                json.dumps([_run(NOW - timedelta(hours=1), conclusion="cancelled")]),
+                encoding="utf-8",
+            )
+            failed = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "scripts" / "weekly_scan_deadman.py"),
+                    "--runs",
+                    str(weekly_path),
+                    "--image-rescan-runs",
+                    str(rescan_path),
+                    "--now",
+                    NOW.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                ],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(failed.returncode, 1)
+            self.assertIn("concluded cancelled", failed.stdout)
 
     def test_workflow_is_a_read_only_scheduled_alert(self) -> None:
         text = WORKFLOW.read_text(encoding="utf-8")
@@ -81,6 +151,8 @@ class WeeklyScanDeadmanTest(unittest.TestCase):
         self.assertIn("runs-on: ubuntu-24.04", code)
         self.assertIn("scripts/weekly_scan_deadman.py", code)
         self.assertIn("weekly-vuln-sbom.yml/runs?status=success", code)
+        self.assertIn("image-rescan.yml/runs?status=completed", code)
+        self.assertIn("--image-rescan-runs", code)
         self.assertIn("::error::Weekly scan deadman did not complete successfully.", code)
         self.assertNotIn("packages: write", code)
         self.assertNotIn("id-token: write", code)

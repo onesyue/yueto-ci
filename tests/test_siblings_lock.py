@@ -34,19 +34,18 @@ DYNAMIC_REFS = {
     "${{ steps.source.outputs.revision }}",
     # client-core-matrix validates this output is a 40-character revision before checkout.
     "${{ steps.node.outputs.ref }}",
-    # daily head scan resolves refs/heads/master to a full SHA, then checks that SHA out.
+    # weekly SBOM + daily head scan resolve refs/heads/master to full SHAs before checkout.
     "${{ steps.heads.outputs.yueops }}",
     "${{ steps.heads.outputs.yueboard }}",
     "${{ steps.heads.outputs.yue_node }}",
+    "${{ steps.heads.outputs.yueto }}",
+    "${{ steps.heads.outputs.yuelink }}",
+    "${{ steps.heads.outputs.yuelink_ci }}",
 }
 LITERAL_SHA_REPOS = {"hysteria", "mihomo", "quic-go"}
 RESOLVE_COMMAND = {
     "build.yml": (
         '"${YUE_CI_PYTHON:?}" .ci-policy/scripts/update-siblings-lock.py '
-        "--github-output --lock .ci-policy/ci/siblings.lock"
-    ),
-    "weekly-vuln-sbom.yml": (
-        "python3 .ci-policy/scripts/update-siblings-lock.py "
         "--github-output --lock .ci-policy/ci/siblings.lock"
     ),
 }
@@ -113,6 +112,36 @@ class SiblingLockTest(unittest.TestCase):
             self.assertEqual(PIN.main(["--write", "--lock", str(path)]), 0)
             self.assertEqual(path.read_text(encoding="utf-8"), PIN.render(pins))
         self.assertEqual(seen, [PIN.remote_argv(repo) for repo in PIN.REPOS])
+
+    def test_write_workspace_uses_local_git_ls_remote(self) -> None:
+        import tempfile
+
+        pins = {repo: format(index + 10, "040x") for index, repo in enumerate(PIN.REPOS)}
+        seen: list[list[str]] = []
+
+        def fake_run(argv, **_kwargs):
+            seen.append(list(argv))
+            target = Path(argv[2])
+            repo = "yueto" if target.name == "umbrella" else target.name
+            return subprocess.CompletedProcess(
+                argv, 0, stdout=f"{pins[repo]}\t{PIN.REF}\n", stderr=""
+            )
+
+        with tempfile.TemporaryDirectory() as raw:
+            workspace = Path(raw) / "umbrella"
+            (workspace / ".git").mkdir(parents=True)
+            for repo in PIN.REPOS:
+                if repo != "yueto":
+                    (workspace / repo / ".git").mkdir(parents=True)
+            with tempfile_lock() as path, mock.patch("subprocess.run", fake_run):
+                self.assertEqual(
+                    PIN.main(["--write", "--workspace", str(workspace), "--lock", str(path)]),
+                    0,
+                )
+                self.assertEqual(path.read_text(encoding="utf-8"), PIN.render(pins))
+            with self.assertRaises(ValueError):
+                PIN.main(["--github-output", "--workspace", str(workspace), "--lock", str(LOCK)])
+        self.assertEqual(len(seen), len(PIN.REPOS))
 
     def test_write_rejects_a_moved_or_empty_advertisement(self) -> None:
         destination = LOCK.with_name("siblings.lock.reject")
@@ -191,7 +220,7 @@ class SiblingCheckoutTest(unittest.TestCase):
                     self.assertNotIn("master", resolve["run"])
                 elif resolve is not None:
                     self.fail(f"{path.name} resolves a sibling lock it does not checkout")
-        self.assertEqual(lock_refs, 7)
+        self.assertEqual(lock_refs, 1)
 
     def test_resolve_output_keys_match_the_constant(self) -> None:
         self.assertEqual(

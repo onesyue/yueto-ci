@@ -15,10 +15,13 @@ mkdir -p "$dest"
 dest="$(cd -- "$dest" && pwd)"
 
 version_ok() {
-  command -v govulncheck >/dev/null 2>&1 \
-    && command -v golangci-lint >/dev/null 2>&1 \
-    && govulncheck -version | grep -qF "$GOVULNCHECK_VERSION" \
-    && golangci-lint version | grep -qF "$GOLANGCI_LINT_VERSION"
+  local govuln_out lint_out
+  command -v govulncheck >/dev/null 2>&1 || return 1
+  command -v golangci-lint >/dev/null 2>&1 || return 1
+  govuln_out="$(govulncheck -version)" || return 1
+  lint_out="$(golangci-lint version)" || return 1
+  grep -qF "$GOVULNCHECK_VERSION" <<<"$govuln_out" \
+    && grep -qF "$GOLANGCI_LINT_VERSION" <<<"$lint_out"
 }
 
 copy_tool() {
@@ -54,8 +57,10 @@ echo "$GOLANGCI_LINT_SHA256  $lint_tar" \
   | sha256sum --check --strict
 tar -C "$tmp" -xzf "$lint_tar"
 install -m 0755 "$tmp/golangci-lint-${GOLANGCI_LINT_VERSION}-linux-amd64/golangci-lint" "$dest/golangci-lint"
-"$dest/golangci-lint" version | grep -qF "$GOLANGCI_LINT_VERSION"
+installed_lint_version="$("$dest/golangci-lint" version)"
+grep -qF "$GOLANGCI_LINT_VERSION" <<<"$installed_lint_version"
 
 GOBIN="$dest" GOTOOLCHAIN=local GOPROXY='https://proxy.golang.org,direct' \
   go install "golang.org/x/vuln/cmd/govulncheck@$GOVULNCHECK_VERSION"
-"$dest/govulncheck" -version | grep -qF "$GOVULNCHECK_VERSION"
+installed_govuln_version="$("$dest/govulncheck" -version)"
+grep -qF "$GOVULNCHECK_VERSION" <<<"$installed_govuln_version"

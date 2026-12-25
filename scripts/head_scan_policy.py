@@ -310,12 +310,13 @@ def parse_ls_remote(stdout: str, ref: str, repo: str) -> str:
     return sha
 
 
-def resolve_heads(runner=None) -> str:
+def resolve_heads(runner=None, *, all_siblings: bool = False) -> str:
     token = os.environ.get("YUETO_CI_PAT", "")
     if not token:
         raise PolicyError("head-scan: YUETO_CI_PAT is missing")
     module = siblings_module()
-    unknown = [repo for repo in HEAD_REPOS if repo not in module.REPOS]
+    target_repos = tuple(module.REPOS) if all_siblings else HEAD_REPOS
+    unknown = [repo for repo in target_repos if repo not in module.REPOS]
     if unknown:
         raise PolicyError("head-scan: head repository is not a sibling")
     auth = base64.b64encode(f"x-access-token:{token}".encode("utf-8")).decode("ascii")
@@ -325,7 +326,7 @@ def resolve_heads(runner=None) -> str:
     env["GIT_CONFIG_KEY_0"] = f"http.{GITHUB_HTTPS_ORIGIN}/.extraheader"
     env["GIT_CONFIG_VALUE_0"] = f"AUTHORIZATION: basic {auth}"
     lines = []
-    for repo in HEAD_REPOS:
+    for repo in target_repos:
         argv = [
             "git",
             "ls-remote",
@@ -586,7 +587,10 @@ def build_parser() -> argparse.ArgumentParser:
     parity.set_defaults(func=command_parity)
 
     resolve = sub.add_parser("resolve-heads")
-    resolve.set_defaults(func=lambda _args: print(resolve_heads(), end="") or 0)
+    resolve.add_argument("--all-siblings", action="store_true")
+    resolve.set_defaults(
+        func=lambda args: print(resolve_heads(all_siblings=args.all_siblings), end="") or 0
+    )
 
     scan = sub.add_parser("scan-heads")
     scan.add_argument("--sources", type=Path, required=True)

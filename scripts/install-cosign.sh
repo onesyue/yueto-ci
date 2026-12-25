@@ -37,6 +37,6 @@ resolved=$(PATH="$install_dir:$PATH" command -v cosign)
   fail "PATH resolved an unexpected cosign: $resolved"
 actual=$("$resolved" version)
 printf '%s\n' "$actual"
-printf '%s\n' "$actual" | grep -Eq "^[[:space:]]*GitVersion:[[:space:]]+${COSIGN_VERSION//./\\.}[[:space:]]*$" ||
+grep -Eq "^[[:space:]]*GitVersion:[[:space:]]+${COSIGN_VERSION//./\\.}[[:space:]]*$" <<<"$actual" ||
   fail "verified cosign reported an unexpected version: $actual"
 printf '%s\n' "$install_dir" >>"$GITHUB_PATH"

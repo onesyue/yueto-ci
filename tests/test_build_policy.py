@@ -1198,6 +1198,18 @@ class BuildPolicyTest(unittest.TestCase):
         report = (WORKFLOW_DIR / "quality-ratchet.yml").read_text(encoding="utf-8")
         self.assertIn("permissions:\n  contents: read\n", report)
         self.assertIn("continue-on-error: true", report)
+        self.assertIn(
+            "python3 -m pip install --require-hashes --only-binary=:all: -r policy/requirements-quality.txt",
+            report,
+        )
+        quality_reqs = [
+            line.strip()
+            for line in (ROOT / "requirements-quality.txt").read_text(encoding="utf-8").splitlines()
+            if line.strip() and not line.lstrip().startswith("#")
+        ]
+        self.assertGreaterEqual(len(quality_reqs), 4)
+        for req_line in quality_reqs:
+            self.assertRegex(req_line, r"^[A-Za-z0-9_.-]+==[^\s]+ --hash=sha256:[0-9a-f]{64}$")
         self.assertIn('complexity-ratchet.py target --base "$BASE"', report)
         for forbidden in ("secrets.", "packages: write", "id-token: write", "pull_request_target"):
             self.assertNotIn(forbidden, report)
@@ -1302,6 +1314,8 @@ class BuildPolicyTest(unittest.TestCase):
         self.assertIn("  packages: read", master_validate)
         self.assertIn("validation_only=true", master_validate_code)
         self.assertIn("promote=false", master_validate_code)
+        self.assertIn("python3 scripts/flake-ledger.py", master_validate_code)
+        self.assertIn('cat "$ledger_dir/ledger.md" >> "$GITHUB_STEP_SUMMARY"', master_validate_code)
         for forbidden in (
             "build-push-action",
             "imagetools create",
@@ -1502,7 +1516,8 @@ class BuildPolicyTest(unittest.TestCase):
             with self.subTest(invariant=invariant):
                 self.assertIn(invariant, self.workflow)
         preflight = (ROOT / "scripts/board-validation-preflight.sh").read_text()
-        self.assertIn("for tool in bash git buf corepack docker gcc go make node psql", preflight)
+        self.assertIn("tools=(bash git corepack docker gcc go make node psql)", preflight)
+        self.assertIn("tools+=(buf)", preflight)
         image = (ROOT / "images/yueops-ci-toolchain/Dockerfile").read_text(encoding="utf-8")
         for invariant in (
             "postgresql-18 postgresql-client-18 libpq-dev",
@@ -2098,6 +2113,8 @@ class BuildPolicyTest(unittest.TestCase):
             self.workflow.index("- name: Restore npm cache (yueops frontends)")
         ]
         self.assertIn("matrix.validation == 'yueboard'", buf_setup)
+        self.assertIn("matrix.board_role != 'components'", buf_setup)
+        self.assertIn("matrix.board_role != 'frontends'", buf_setup)
         self.assertNotIn("matrix.board_role == 'quality'", buf_setup)
         quality = self.workflow[
             self.workflow.index("- name: Validate YueBoard backend quality gates"):

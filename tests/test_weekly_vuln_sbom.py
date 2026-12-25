@@ -462,6 +462,10 @@ class WorkflowPolicyTest(unittest.TestCase):
             "token: ${{ secrets.YUETO_CI_PAT }}",
             private,
         )
+        resolve = steps["Resolve sibling master heads"]
+        self.assertIn("head_scan_policy.py resolve-heads --all-siblings", resolve)
+        self.assertNotIn("siblings.lock", self.code)
+        self.assertNotIn("update-siblings-lock.py", self.code)
 
 
 class VerifiedScannerInstallerTest(unittest.TestCase):

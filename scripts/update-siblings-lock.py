@@ -45,9 +45,22 @@ def output_key(repo: str) -> str:
     return name.replace("-", "_")
 
 
-def remote_argv(repo: str) -> list[str]:
+def workspace_repo_path(workspace: Path, repo: str) -> Path:
     if repo not in REPOS:
         raise ValueError(f"unknown sibling {repo}")
+    if repo == "yueto" and (workspace / ".git").exists():
+        return workspace
+    return workspace / repo
+
+
+def remote_argv(repo: str, workspace: Path | None = None) -> list[str]:
+    if repo not in REPOS:
+        raise ValueError(f"unknown sibling {repo}")
+    if workspace is not None:
+        target = workspace_repo_path(workspace, repo)
+        if not (target / ".git").exists():
+            raise ValueError(f"missing sibling checkout for {repo} under {workspace}")
+        return ["git", "ls-remote", str(target), REF]
     return ["git", "ls-remote", f"{GITHUB_HTTPS_ORIGIN}/{OWNER}/{repo}.git", REF]
 
 
@@ -91,9 +104,9 @@ def github_output(pins: dict[str, str]) -> str:
     return "".join(f"{output_key(repo)}={pins[repo]}\n" for repo in REPOS)
 
 
-def _ls_remote(repo: str) -> str:
+def _ls_remote(repo: str, workspace: Path | None = None) -> str:
     proc = subprocess.run(
-        remote_argv(repo),
+        remote_argv(repo, workspace),
         check=False,
         capture_output=True,
         text=True,
@@ -112,8 +125,8 @@ def _ls_remote(repo: str) -> str:
     return sha
 
 
-def write_lock(path: Path) -> None:
-    pins = {repo: _ls_remote(repo) for repo in REPOS}
+def write_lock(path: Path, workspace: Path | None = None) -> None:
+    pins = {repo: _ls_remote(repo, workspace) for repo in REPOS}
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(path.suffix + ".tmp")
     temporary.write_text(render(pins), encoding="utf-8")
@@ -127,9 +140,16 @@ def main(argv: list[str] | None = None) -> int:
     mode.add_argument("--github-output", action="store_true", help="print key=sha lines from the lock")
     mode.add_argument("--resolve", metavar="REPO", help="print one lock SHA")
     parser.add_argument("--lock", type=Path, default=DEFAULT_LOCK)
+    parser.add_argument(
+        "--workspace",
+        type=Path,
+        help="resolve default-branch SHAs via git ls-remote against clean local workspace checkouts",
+    )
     args = parser.parse_args(argv)
+    if args.workspace is not None and not args.write:
+        raise ValueError("--workspace requires --write")
     if args.write:
-        write_lock(args.lock)
+        write_lock(args.lock, args.workspace)
         return 0
     pins = load_lock(args.lock)
     if args.github_output:

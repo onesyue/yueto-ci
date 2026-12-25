@@ -70,6 +70,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       - name: Dispatch and wait for official validation_only
+        id: dispatch
         env:
           GH_TOKEN: ${{ github.token }}
           SOURCE: ${{ steps.plan.outputs.source }}
@@ -88,11 +89,14 @@ jobs:
             < "$RUNNER_TEMP/existing-runs.json")"
           case "$decision" in
             success\ [1-9]*)
-              echo "Official validation already succeeded for ${SOURCE}: run ${decision#success }"
+              run_id="${decision#success }"
+              echo "run_id=${run_id}" >> "$GITHUB_OUTPUT"
+              echo "Official validation already succeeded for ${SOURCE}: run ${run_id}"
               exit 0
               ;;
             pending\ [1-9]*)
               run_id="${decision#pending }"
+              echo "run_id=${run_id}" >> "$GITHUB_OUTPUT"
               echo "Official validation already in flight for ${SOURCE}: https://github.com/${GITHUB_REPOSITORY}/actions/runs/${run_id}"
               gh run watch "$run_id" --repo "${GITHUB_REPOSITORY}" --exit-status
               exit $?
@@ -100,7 +104,9 @@ jobs:
             failed\ [1-9]*)
               # The SHA already has a red verdict. Report it; never re-dispatch
               # the same SHA (the next master SHA gets its own single run).
-              echo "::error::Official validation already failed for ${SOURCE}: https://github.com/${GITHUB_REPOSITORY}/actions/runs/${decision#failed }"
+              run_id="${decision#failed }"
+              echo "run_id=${run_id}" >> "$GITHUB_OUTPUT"
+              echo "::error::Official validation already failed for ${SOURCE}: https://github.com/${GITHUB_REPOSITORY}/actions/runs/${run_id}"
               exit 1
               ;;
             none)
@@ -141,5 +147,31 @@ jobs:
             echo "::error::official validation_only run was not found for nonce ${nonce}"
             exit 1
           }
+          echo "run_id=${run_id}" >> "$GITHUB_OUTPUT"
           echo "Official validation: https://github.com/${GITHUB_REPOSITORY}/actions/runs/${run_id}"
           gh run watch "$run_id" --repo "${GITHUB_REPOSITORY}" --exit-status
+
+      - name: Summarize validation flake ledger
+        if: always() && steps.dispatch.outputs.run_id != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VALIDATE_RUN_ID: ${{ steps.dispatch.outputs.run_id }}
+        run: |
+          set -euo pipefail
+          artifacts_dir="$RUNNER_TEMP/flake-artifacts"
+          ledger_dir="$RUNNER_TEMP/flake-ledger"
+          rm -rf -- "$artifacts_dir" "$ledger_dir"
+          mkdir -p "$artifacts_dir"
+          if ! gh run download "$VALIDATE_RUN_ID" --repo "$GITHUB_REPOSITORY" \
+            --pattern 'ops-shard-*' --pattern 'yueops-pytest-timing-*' \
+            --dir "$artifacts_dir" 2>"$RUNNER_TEMP/flake-download.err"; then
+            echo "No pytest timing/shard artifacts downloaded for run ${VALIDATE_RUN_ID}; emitting empty flake ledger."
+          fi
+          if python3 scripts/flake-ledger.py \
+            --artifacts "$artifacts_dir" \
+            --output "$ledger_dir" \
+            --now "$(date -u +%Y-%m-%dT%H:%M:%SZ)"; then
+            cat "$ledger_dir/ledger.md" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::warning::flake-ledger summary skipped due to unparseable artifacts for run ${VALIDATE_RUN_ID}"
+          fi

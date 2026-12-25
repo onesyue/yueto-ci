@@ -69,7 +69,7 @@ jobs:
 
       - name: Install analyzers
         run: |
-          python3 -m pip install -r policy/requirements-quality.txt
+          python3 -m pip install --require-hashes --only-binary=:all: -r policy/requirements-quality.txt
           go install golang.org/x/tools/cmd/deadcode@v0.51.0
           go env GOPATH | sed 's|$|/bin|' >> "$GITHUB_PATH"
 

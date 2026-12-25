@@ -30,7 +30,7 @@ class ValidationOnlyTest(unittest.TestCase):
                 )
                 expected_rows = json.loads(expected.stdout)['validation_matrix']
                 if service == 'yue-node':
-                    expected_rows = [row | {'node_board_ref': 'd' * 40} for row in expected_rows]
+                    expected_rows = [row | {'node_board_ref': 'c' * 40} for row in expected_rows]
                 self.assertEqual(plan['validation_matrix'], expected_rows)
                 self.assertEqual(len(plan['validation_matrix']), count)
                 self.assertEqual(plan['matrix'], [])

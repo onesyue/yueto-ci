@@ -105,6 +105,27 @@ if os.getenv('FAIL_TOOL') == name: sys.exit(23)
         self.assertEqual(result.returncode, 23)
         self.assertEqual(len(rows), 1)
 
+    def test_dependencies_skip_buf_only_for_frontend_board_roles(self):
+        buf_link = self.bin / 'buf'
+        buf_target = buf_link.readlink()
+        buf_link.unlink()
+        try:
+            for role in ('components', 'frontends'):
+                result, rows = self.execute('dependencies', BOARD_ROLE=role)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(len(rows), 1)
+            for role in ('', 'quality', 'race', 'postgres', 'migration', 'e2e'):
+                result, rows = self.execute('dependencies', BOARD_ROLE=role)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('missing required yueboard tool: buf', result.stderr)
+                self.assertEqual(rows, [])
+        finally:
+            buf_link.symlink_to(buf_target)
+        invalid, rows = self.execute('dependencies', BOARD_ROLE='invalid-role')
+        self.assertEqual(invalid.returncode, 2)
+        self.assertIn('unsupported Board role', invalid.stderr)
+        self.assertEqual(rows, [])
+
     def test_contract_clears_cache_then_preserves_native_arguments_and_intent(self):
         for promote, matching in (('false', True), ('false', False), ('true', True), ('true', False)):
             promoted = self.sha if matching else 'a'*40
@@ -179,6 +200,12 @@ if os.getenv('FAIL_TOOL') == name: sys.exit(23)
         self.assertEqual(native['if'], "matrix.validation == 'yue-node' || matrix.validation == 'yueops'")
         self.assertIn('--yueboard-contract-source .ci-yueboard', native['run'])
         self.assertIn('exec bash .ci-policy/scripts/board-validation-preflight.sh dependencies', dependencies['run'])
+        self.assertEqual(dependencies['env']['BOARD_ROLE'], '${{ matrix.board_role }}')
+        buf_step = next(step for step in steps if step.get('name') == 'Set up Buf for YueBoard protocol compatibility')
+        self.assertEqual(
+            buf_step['if'],
+            "matrix.validation == 'yueboard' && matrix.board_role != 'components' && matrix.board_role != 'frontends'",
+        )
         self.assertIn('node-validation-preflight.sh dependencies', dependencies['run'])
         self.assertIn('yueops) tools+=(docker initdb jq node npm pg_ctl postgres psql sing-box-1.14 uv)', dependencies['run'])
         self.assertIn('board-validation-preflight.sh contract', contract['run'])
