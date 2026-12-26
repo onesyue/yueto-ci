@@ -305,6 +305,8 @@ def matching_candidate(current, run, api):
                        and job["run_attempt"] == attempt and type(job.get("id")) is int
                        and job["id"] >= 0 for job in required)):
         return False
+    if not selection_verdicts_present(current, run, api):
+        return False
     plan = next(job for job in required if job["name"] == "plan")
     log = api.get(f"actions/jobs/{plan['id']}/logs", raw=True)
     allowed_services = _allowed_services(current["service"])
@@ -322,6 +324,28 @@ def matching_candidate(current, run, api):
 
     with ThreadPoolExecutor(max_workers=VALIDATION_IMAGE_WORKERS) as pool:
         return all(pool.map(same_image, required))
+
+
+def selection_verdicts_present(current, run, api):
+    """publish downloads ops-selection-<run>-<attempt>-<service>; require each one live.
+
+    2026-12-26: run 51933285852 attempt 2 (a `gh run rerun --failed`) reported its
+    carried-over select-* jobs at run_attempt=2, but their artifacts kept the
+    attempt-1 name. Reuse passed and every publish job failed at "Download this
+    service selection verdict" (run 51937754134).
+    """
+    services = [name.removeprefix("select-") for name in current["validation_jobs"]
+                if name.startswith("select-")]
+    if not services:
+        return True
+    payload = api.get(f"actions/runs/{run['id']}/artifacts?per_page=100")
+    if not isinstance(payload, dict) or not isinstance(payload.get("artifacts"), list):
+        return False
+    rows = payload["artifacts"]
+    if type(payload.get("total_count")) is not int or payload["total_count"] != len(rows):
+        return False
+    live = {row.get("name") for row in rows if isinstance(row, dict) and row.get("expired") is False}
+    return all(f"ops-selection-{run['id']}-{run['run_attempt']}-{svc}" in live for svc in services)
 
 
 def reusable_run(current, api, now):

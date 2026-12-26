@@ -636,10 +636,13 @@ class EvidenceProbeTest(unittest.TestCase):
                           labels=["ubuntu-24.04"], runner_group_name="GitHub Actions", id=i)
                      for i, name in enumerate(["plan", "validate-yueops", "select-yue-bot", "validation-evidence"])]
         self.log = PLAN_LOG.format(ref=self.REF)
+        self.artifacts = [{"name": "ops-selection-7-1-yue-bot", "expired": False}]
 
     def get(self, path, raw=False, limit=None):
         if path.startswith("actions/workflows/"):
             return {"workflow_runs": [self.run]}
+        if path == "actions/runs/7/artifacts?per_page=100":
+            return {"artifacts": self.artifacts, "total_count": len(self.artifacts)}
         if path.startswith("compare/"):
             self.assertEqual(path, f"compare/{self.run['head_sha']}...{self.current['head_sha']}")
             if self.compare is None:
@@ -681,6 +684,17 @@ class EvidenceProbeTest(unittest.TestCase):
             self.assertIsNone(self.decide())
         for key in ("REF_OVERRIDE", "VALIDATION_IDENTITY"):
             with mock.patch.object(self, "log", self.log + next(line for line in self.log.splitlines() if key in line)):
+                self.assertIsNone(self.decide())
+
+    def test_rerun_attempt_without_its_own_selection_artifact_is_not_reused(self):
+        # 2026-12-26 runs 51933285852 (attempt 2) -> 51937754134: carried-over
+        # select-* jobs kept attempt-1 artifact names; publish could not download them.
+        self.assertEqual(self.decide(), self.run)
+        for artifacts in ([{"name": "ops-selection-7-0-yue-bot", "expired": False}],
+                          [{"name": "ops-selection-7-1-yue-bot", "expired": True}],
+                          [{"name": "ops-selection-7-1-checkin-api", "expired": False}],
+                          []):
+            with self.subTest(artifacts=artifacts), mock.patch.object(self, "artifacts", artifacts):
                 self.assertIsNone(self.decide())
 
     def release_only(self, files=("scripts/release_pr.py",)):
