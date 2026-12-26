@@ -204,26 +204,32 @@ class YtcCapabilityRegistryTest(unittest.TestCase):
             validate_trust(kind, _write(Path(tmp), files), contract)
 
     @staticmethod
-    def board_caps(served: str = '"caps-v1",\n\t"node-advisory-v1",') -> dict[str, str]:
+    def board_caps(served: str = '"caps-v1",\n\t"node-advisory-v1",', contract_ver: int = 8) -> dict[str, str]:
         files = yueboard_files()
         files["internal/modules/clientconfig/capabilities.go"] = (
             "const (\n"
             '\tCapabilitiesPath          = "/api/v1/client/capabilities"\n'
             '\tCapabilitiesHeader        = "X-YueLink-Capabilities"\n'
+            f"\tCapabilitiesContract      = {contract_ver}\n"
             ")\n"
             f"var ServedCapabilities = []string{{\n\t{served}\n}}\n"
+            'payload := map[string]any{"contract_version": int64(CapabilitiesContract)}\n'
             "body, _, err := signPayload(payload, key, keyID)\n"
         )
         return files
 
     @staticmethod
-    def link_caps(advertised: str = "'caps-v1', 'node-advisory-v1'") -> dict[str, str]:
+    def link_caps(
+        advertised: str = "'caps-v1', 'node-advisory-v1'",
+        version_guard: str = "if (payload['contract_version'] < 8) {}\n",
+    ) -> dict[str, str]:
         files = yuelink_files()
         files["lib/core/capabilities/capability_negotiation.dart"] = (
             f"const List<String> kAdvertisedCapabilities = <String>[{advertised}];\n"
             "this.pubKeyB64 = kClientConfigCurrentPubKeyB64,\n"
             "if (json['key_id'] != kClientConfigCurrentKeyId) {}\n"
             "if (payload['kind'] != 'yueto-capabilities') {}\n"
+            f"{version_guard}"
             "if (payload['advertised_digest'] != advertisedDigest) {}\n"
         )
         return files
@@ -233,8 +239,14 @@ class YtcCapabilityRegistryTest(unittest.TestCase):
         self.check("yuelink", yuelink_files())
 
     def test_registered_tokens_pass_on_both_sides(self) -> None:
-        self.check("yueboard", self.board_caps())
-        self.check("yuelink", self.link_caps())
+        self.check("yueboard", self.board_caps(contract_ver=8))
+        self.check("yueboard", self.board_caps(contract_ver=9))
+        self.check("yuelink", self.link_caps(version_guard="if (payload['contract_version'] < 8) {}\n"))
+        self.check("yuelink", self.link_caps(version_guard="if (payload['contract_version'] != 8) {}\n"))
+        with self.assertRaisesRegex(RuntimeError, "CapabilitiesContract"):
+            self.check("yueboard", self.board_caps(contract_ver=7))
+        with self.assertRaisesRegex(RuntimeError, "CapabilitiesContract|contract_version"):
+            self.check("yuelink", self.link_caps(version_guard="if (payload['contract_version'] != 9) {}\n"))
 
     def test_board_serving_an_unregistered_token_fails_only_board(self) -> None:
         with self.assertRaisesRegex(RuntimeError, "not in the contract registry"):

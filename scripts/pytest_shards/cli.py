@@ -836,7 +836,7 @@ def main():
     except (ValueError, OSError, LookupError, TypeError, AttributeError, RecursionError,
             OverflowError, configparser.Error, subprocess.SubprocessError) as error:
         if args.command == "expand" and report is None:
-            from admission_diagnostics import rejection
+            from .support import rejection
             rejection(str(error))
         if args.command in ("run", "native-start", "native-terminal"):
             try:

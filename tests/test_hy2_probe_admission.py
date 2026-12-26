@@ -19,7 +19,14 @@ ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github/workflows/hy2-probe.yml"
 HYSTERIA_SHA = "c7c91bb398460031aeda898297a5ef4743c4c583"
 SUCCESSOR_SHA = "ea5418dc7468ccee899adc4680891d962ec2ccf2"
-QUIC_SHA = "6e04cc5812b7d1041bd0382c953149076e1a5def"
+HYSTERIA_2141_YUE3_SHA = "e05ee6412dd03e55640b6ec75a455d7d6c4aef9f"
+HYSTERIA_2141_YUE4_SHA = "a40aa171129610295381c406d01181a7522bc37f"
+QUIC_YUE1_SHA = "6e04cc5812b7d1041bd0382c953149076e1a5def"
+QUIC_YUE6_SHA = "dc8973fcd3e665049dc283aecc45b15f9532242d"
+QUIC_YUE7_SHA = "91dee2c90cf8bc8b9f16dd2ba910ba723a3cd6eb"
+QUIC_YUE1_SUM = "h1:PakWfZivnEvnlMLIinntBoQ7vYoFd8cvv1iX5gVtX54="
+QUIC_YUE6_SUM = "h1:lncDhTScoP9l+2rrcUF/n8keicbZrXykOXxRKn3jCyM="
+QUIC_YUE7_SUM = "h1:4zJenAN9NmjMZ9lGBev3cEkAT4IZzxVR2BvQjWM/S0M="
 VALIDSIG = (
     r"grep -Eq '^\[GNUPG:\] VALIDSIG CEF96E9A4ECB741C78329CA3FE2659E6AC769954 "
     r".* D9D3C6E59E7465BD07C2177142239A996FDA9F55$' "
@@ -32,20 +39,24 @@ ADMISSION_MARKERS = (
     "on:\n  workflow_dispatch:\n",
     "permissions:\n  contents: read\n",
     "if: github.repository == 'onesyue/yueto-ci' && github.ref == 'refs/heads/master'",
-    f"repository: onesyue/hysteria\n          ref: {HYSTERIA_SHA}\n          token: ${{{{ secrets.YUETO_CI_PAT }}}}\n",
-    f"repository: onesyue/quic-go\n          ref: {QUIC_SHA}\n          token: ${{{{ secrets.YUETO_CI_PAT }}}}\n",
+    f"repository: onesyue/hysteria\n          ref: {HYSTERIA_2141_YUE4_SHA}\n          token: ${{{{ secrets.YUETO_CI_PAT }}}}\n",
+    f"repository: onesyue/quic-go\n          ref: {QUIC_YUE7_SHA}\n          token: ${{{{ secrets.YUETO_CI_PAT }}}}\n",
     "gpg --batch --import policy/policy/yueops-owner.gpg",
-    'HYSTERIA_VERSION: ${{ steps.reviewed.outputs.version }}',
-    'HYSTERIA_REVISION: ${{ steps.reviewed.outputs.revision }}',
+    "HYSTERIA_VERSION: ${{ steps.reviewed.outputs.version }}",
+    "HYSTERIA_REVISION: ${{ steps.reviewed.outputs.revision }}",
+    "QUIC_VERSION: ${{ steps.reviewed.outputs.quic_version }}",
+    "QUIC_REVISION: ${{ steps.reviewed.outputs.quic_revision }}",
+    "QUIC_SUM: ${{ steps.reviewed.outputs.quic_sum }}",
     'git -C hysteria checkout --detach "$HYSTERIA_REVISION"',
-    '"hysteria:core/$HYSTERIA_VERSION" "hysteria:extras/$HYSTERIA_VERSION" quic-go:v0.65.1-yue.1',
+    'git -C quic-go checkout --detach "$QUIC_REVISION"',
+    '"hysteria:core/$HYSTERIA_VERSION" "hysteria:extras/$HYSTERIA_VERSION" "quic-go:$QUIC_VERSION"',
     'test "$(git -C "$repo" rev-parse "$tag^{}")" = "$(git -C "$repo" rev-parse HEAD)"',
     'git -C "$repo" verify-tag --raw "$tag"',
     VALIDSIG,
     "go build -mod=readonly -trimpath -buildvcs=true",
     BUILD_REVISION_CHECK,
     r"grep -Fx $'\tbuild\tvcs.modified=false' buildinfo.txt",
-    r"grep -Fx $'\t=>\tgithub.com/onesyue/quic-go\tv0.65.1-yue.1\th1:PakWfZivnEvnlMLIinntBoQ7vYoFd8cvv1iX5gVtX54=' buildinfo.txt",
+    r"""grep -Fx $'\t=>\tgithub.com/onesyue/quic-go\t'"$QUIC_VERSION"$'\t'"$QUIC_SUM" buildinfo.txt""",
     "sha256sum hysteria-probe > SHA256SUMS",
     "name: hy2-probe-${{ steps.reviewed.outputs.revision }}",
 )
@@ -81,12 +92,15 @@ class Hy2ProbeAdmissionTests(unittest.TestCase):
     def setUp(self) -> None:
         self.workflow = WORKFLOW.read_text(encoding="utf-8")
 
-    def test_dispatch_only_allows_the_two_reviewed_module_versions(self) -> None:
+    def test_dispatch_only_allows_the_reviewed_module_versions(self) -> None:
         workflow = yaml.load(self.workflow, Loader=yaml.BaseLoader)
         field = workflow["on"]["workflow_dispatch"]["inputs"]["probe_version"]
         self.assertEqual(field["type"], "choice")
         self.assertEqual(field["default"], "v2.14.0-yue.1")
-        self.assertEqual(field["options"], ["v2.14.0-yue.1", "v2.14.0-yue.2"])
+        self.assertEqual(
+            field["options"],
+            ["v2.14.0-yue.1", "v2.14.0-yue.2", "v2.14.1-yue.3", "v2.14.1-yue.4"],
+        )
         steps = workflow["jobs"]["build"]["steps"]
         selector = next(step for step in steps if step.get("id") == "reviewed")
         self.assertEqual(selector["env"], {"REQUESTED_VERSION": "${{ inputs.probe_version }}"})
@@ -104,12 +118,15 @@ class Hy2ProbeAdmissionTests(unittest.TestCase):
         self.assertNotIn("create-github-app-token", self.workflow)
         self.assertNotIn("YUETO_CI_APP_", self.workflow)
         cases = {
-            "": ("v2.14.0-yue.1", HYSTERIA_SHA),
-            "v2.14.0-yue.1": ("v2.14.0-yue.1", HYSTERIA_SHA),
-            "v2.14.0-yue.2": ("v2.14.0-yue.2", SUCCESSOR_SHA),
+            "": ("v2.14.0-yue.1", HYSTERIA_SHA, "v0.65.1-yue.1", QUIC_YUE1_SHA, QUIC_YUE1_SUM),
+            "v2.14.0-yue.1": ("v2.14.0-yue.1", HYSTERIA_SHA, "v0.65.1-yue.1", QUIC_YUE1_SHA, QUIC_YUE1_SUM),
+            "v2.14.0-yue.2": ("v2.14.0-yue.2", SUCCESSOR_SHA, "v0.65.1-yue.1", QUIC_YUE1_SHA, QUIC_YUE1_SUM),
+            "v2.14.1-yue.3": ("v2.14.1-yue.3", HYSTERIA_2141_YUE3_SHA, "v0.65.1-yue.6", QUIC_YUE6_SHA, QUIC_YUE6_SUM),
+            "v2.14.1-yue.4": ("v2.14.1-yue.4", HYSTERIA_2141_YUE4_SHA, "v0.65.1-yue.7", QUIC_YUE7_SHA, QUIC_YUE7_SUM),
             "master": None,
             SUCCESSOR_SHA: None,
             "v2.14.0-yue.3": None,
+            "v2.14.1-yue.5": None,
             "v2.14.0-yue.2\nrevision=other": None,
         }
         for requested, expected in cases.items():
@@ -125,12 +142,19 @@ class Hy2ProbeAdmissionTests(unittest.TestCase):
                     self.assertFalse(output.exists())
                 else:
                     self.assertEqual(result.returncode, 0, result.stderr)
-                    version, revision = expected
-                    self.assertEqual(output.read_text(), f"version={version}\nrevision={revision}\n")
+                    version, revision, qver, qrev, qsum = expected
+                    self.assertEqual(
+                        output.read_text(),
+                        f"version={version}\nrevision={revision}\nquic_version={qver}\nquic_revision={qrev}\nquic_sum={qsum}\n",
+                    )
 
     def test_build_revision_cannot_be_swapped_between_artifacts(self) -> None:
         self.assertIn(BUILD_REVISION_CHECK, self.workflow)
-        for expected, wrong in [(HYSTERIA_SHA, SUCCESSOR_SHA), (SUCCESSOR_SHA, HYSTERIA_SHA)]:
+        for expected, wrong in [
+            (HYSTERIA_SHA, SUCCESSOR_SHA),
+            (SUCCESSOR_SHA, HYSTERIA_SHA),
+            (HYSTERIA_2141_YUE3_SHA, HYSTERIA_2141_YUE4_SHA),
+        ]:
             with self.subTest(expected=expected), tempfile.TemporaryDirectory() as temp:
                 for actual in (expected, wrong):
                     Path(temp, "buildinfo.txt").write_text(f"\tbuild\tvcs.revision={actual}\n")

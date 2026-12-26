@@ -20,12 +20,15 @@ from .fragments import read, require
 _CANONICAL = ("full-object", "known-fields")
 _PRODUCTS = ("yueops", "yueboard", "yuelink", "yue-node", "release-workstation")
 _DART_CONST_RE = re.compile(r"\bconst\s+String\s+(\w+)\s*=\s*'([^']*)'\s*;")
+_DART_INT_CONST_RE = re.compile(r"\b(?:static\s+)?const\s+(?:int\s+)?(\w+)\s*=\s*(-?\d+)\s*;")
 _DART_UPDATE_MAP_RE = re.compile(
     r"\bkUpdateManifestPublicKeysB64\s*=\s*(?:const\s+)?"
     r"(?:<\s*String\s*,\s*String\s*>\s*)?\{([^{}]*)\}\s*;"
 )
 _DART_MAP_ENTRY_RE = re.compile(r"(\w+)\s*:\s*'([A-Za-z0-9+/=]+)'")
 _GO_CONST_RE = re.compile(r"^\s*(\w+)\s*=\s*\"([^\"]*)\"", re.MULTILINE)
+_GO_INT_CONST_RE = re.compile(r"^\s*(\w+)\s*(?:int(?:64)?\s*)?=\s*(-?\d+)\b", re.MULTILINE)
+_CAPABILITIES_FLOOR_VERSION = 8
 
 
 def _fail(message: str) -> NoReturn:
@@ -260,6 +263,72 @@ def _update_ring(roots: str, constants: dict[str, str], trust: dict) -> set[str]
     return set(shipped.values())
 
 
+def _check_yuelink_capabilities_version(text: str) -> None:
+    stripped = re.sub(r"('[^'\n]*')|//[^\n]*|/\*.*?\*/", r"\1", text, flags=re.DOTALL)
+    int_consts = {name: int(raw) for name, raw in _DART_INT_CONST_RE.findall(stripped)}
+    aliases = {r"payload\[\s*['\"]contract_version['\"]\s*\]"}
+    for match in re.finditer(
+        r"\b(?:final|int|var|Object\?)\s+(\w+)\s*=\s*payload\[\s*['\"]contract_version['\"]\s*\]",
+        stripped,
+    ):
+        aliases.add(rf"\b{re.escape(match.group(1))}\b")
+    lhs_pattern = "(?:" + "|".join(sorted(aliases)) + ")"
+    checks = re.findall(
+        rf"{lhs_pattern}\s*(!=|<=|>=|<|>)\s*(-?\d+|[A-Za-z_]\w*)",
+        stripped,
+    )
+    if not checks:
+        _fail("YueLink capability negotiation must check payload['contract_version']")
+    parsed: list[tuple[str, int]] = []
+    for op, token in checks:
+        if re.fullmatch(r"-?\d+", token):
+            bound = int(token)
+        elif token in int_consts:
+            bound = int_consts[token]
+        else:
+            _fail(f"YueLink contract_version check references non-constant {token!r}")
+        parsed.append((op, bound))
+
+    def rejected(version: int) -> bool:
+        for op, bound in parsed:
+            if (
+                (op == "!=" and version != bound)
+                or (op == "<" and version < bound)
+                or (op == "<=" and version <= bound)
+                or (op == ">" and version > bound)
+                or (op == ">=" and version >= bound)
+            ):
+                return True
+        return False
+
+    if not rejected(_CAPABILITIES_FLOOR_VERSION - 1):
+        _fail(
+            f"YueLink capability negotiation must reject contract_version < {_CAPABILITIES_FLOOR_VERSION}"
+        )
+    if rejected(_CAPABILITIES_FLOOR_VERSION):
+        _fail(
+            f"YueLink capability negotiation must accept CapabilitiesContract = {_CAPABILITIES_FLOOR_VERSION}"
+        )
+
+
+def _check_yueboard_capabilities_version(text: str, contract: dict) -> None:
+    stripped = re.sub(r'("[^"\n]*")|//[^\n]*|/\*.*?\*/', r"\1", text, flags=re.DOTALL)
+    int_consts = {name: int(raw) for name, raw in _GO_INT_CONST_RE.findall(stripped)}
+    board_version = int_consts.get("CapabilitiesContract")
+    if board_version is None:
+        _fail("YueBoard capabilities.go must define integer CapabilitiesContract")
+    max_version = contract.get("version")
+    if not isinstance(max_version, int) or isinstance(max_version, bool):
+        _fail("contract version must be an integer")
+    if board_version < _CAPABILITIES_FLOOR_VERSION or board_version > max_version:
+        _fail(
+            f"YueBoard CapabilitiesContract = {board_version} must satisfy "
+            f"{_CAPABILITIES_FLOOR_VERSION} <= CapabilitiesContract <= {max_version}"
+        )
+    if not re.search(r'"contract_version"\s*:\s*(?:int64\(\s*)?CapabilitiesContract\b', stripped):
+        _fail("YueBoard capabilities payload must bind contract_version to CapabilitiesContract")
+
+
 def validate_yuelink_trust(root: Path, contract: dict) -> None:
     trust = contract["trust_plane"]
     keys = trust["keys"]
@@ -314,6 +383,7 @@ def validate_yuelink_trust(root: Path, contract: dict) -> None:
             "payload['kind'] != 'yueto-capabilities'",
             "payload['advertised_digest'] != advertisedDigest",
         ], "YueLink capability answer verifier")
+        _check_yuelink_capabilities_version(text)
         block = re.search(r"const List<String> kAdvertisedCapabilities = <String>\[([^\]]*)\]", text)
         if block is None:
             _fail("YueLink kAdvertisedCapabilities list not found")
@@ -336,6 +406,7 @@ def validate_yueboard_trust(root: Path, contract: dict) -> None:
                     "body, _, err := signPayload(payload, key, keyID)",
                     'CapabilitiesHeader        = "X-YueLink-Capabilities"',
                 ], "YueBoard capability negotiation signer")
+                _check_yueboard_capabilities_version(text, contract)
                 block = re.search(r"var ServedCapabilities = \[\]string\{([^}]*)\}", text)
                 if block is None:
                     _fail("YueBoard ServedCapabilities list not found")

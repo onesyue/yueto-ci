@@ -85,3 +85,47 @@ def test_missing_anchor_fails_before_source_scan(tmp_path, missing, error):
         del plane["keys"]["roster"]
     with pytest.raises(RuntimeError, match=error):
         trust.validate_trust("yuelink", tmp_path, contract)
+
+
+@pytest.mark.parametrize(
+    ("snippet", "ok"),
+    [
+        ("if (payload['contract_version'] != 8) { throw err; }", True),
+        ("if (payload['contract_version'] is! int || payload['contract_version'] < 8) { throw err; }", True),
+        ("if (payload['contract_version'] <= 7) { throw err; }", True),
+        ("const int _kMinContract = 8;\nif (payload['contract_version'] < _kMinContract) { throw err; }", True),
+        ("final cv = payload['contract_version'];\nif (cv is! int || cv < 8) { throw err; }", True),
+        ("if (payload['contract_version'] != 9) { throw err; }", False),
+        ("if (payload['contract_version'] < 9) { throw err; }", False),
+        ("if (payload['contract_version'] < 7) { throw err; }", False),
+        ("if (payload['schema_version'] != 1) { throw err; }", False),
+    ],
+)
+def test_yuelink_capabilities_contract_version_guard(snippet, ok):
+    if ok:
+        trust._check_yuelink_capabilities_version(snippet)
+    else:
+        with pytest.raises(RuntimeError, match="contract_version|CapabilitiesContract"):
+            trust._check_yuelink_capabilities_version(snippet)
+
+
+@pytest.mark.parametrize(
+    ("board_const", "payload_line", "ok"),
+    [
+        ("CapabilitiesContract = 8", '"contract_version": int64(CapabilitiesContract),', True),
+        ("CapabilitiesContract = 9", '"contract_version": CapabilitiesContract,', True),
+        ("CapabilitiesContract = 7", '"contract_version": int64(CapabilitiesContract),', False),
+        ("CapabilitiesContract = 10", '"contract_version": int64(CapabilitiesContract),', False),
+        ('CapabilitiesContract = "8"', '"contract_version": int64(CapabilitiesContract),', False),
+        ("CapabilitiesContract = 8", '"contract_version": int64(9),', False),
+    ],
+)
+def test_yueboard_capabilities_contract_version_guard(board_const, payload_line, ok):
+    policy = Path(__file__).resolve().parents[2] / "native-node-contract.json"
+    contract = json.loads(policy.read_text(encoding="utf-8"))
+    source = f"const (\n\t{board_const}\n)\nvar p = map[string]any{{\n\t{payload_line}\n}}\n"
+    if ok:
+        trust._check_yueboard_capabilities_version(source, contract)
+    else:
+        with pytest.raises(RuntimeError, match="CapabilitiesContract|contract_version"):
+            trust._check_yueboard_capabilities_version(source, contract)

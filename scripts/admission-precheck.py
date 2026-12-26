@@ -19,13 +19,13 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
-from admission_diagnostics import (
+from pytest_shards import policy_history, support
+from pytest_shards.support import (
     SOURCE_EVIDENCE_REJECTED,
     admission_cause,
     rejection,
     render_summary,
 )
-from pytest_shards import policy_history, support
 from dependency_cooldown import check_range, load_release_registry
 
 RUNTIME_REQUIRED = "owner-signed source inputs bound; runtime admission still required"

@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 SPEC = importlib.util.spec_from_file_location(
-    "clusters", Path(__file__).with_name("ci-failure-clusters.py")
+    "clusters", Path(__file__).resolve().parents[1] / "scripts/ci-failure-clusters.py"
 )
 assert SPEC and SPEC.loader
 clusters = importlib.util.module_from_spec(SPEC)

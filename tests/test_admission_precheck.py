@@ -14,12 +14,11 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
-import admission_diagnostics
+from pytest_shards import policy_history, skip_bindings, support as admission_diagnostics
 spec = importlib.util.spec_from_file_location("precheck", ROOT / "scripts/admission-precheck.py")
 assert spec and spec.loader
 PRE = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(PRE)
-from pytest_shards import policy_history, skip_bindings
 from pytest_shards.support import git as shard_git, shared_inputs
 
 

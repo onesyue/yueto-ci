@@ -29,7 +29,7 @@ from ci_constants import CI_FAILURE_CLUSTER_WORKERS
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ci_check_failures
-from admission_diagnostics import admission_log_cause, render_summary
+from pytest_shards.support import admission_log_cause, render_summary
 
 WORKFLOW = "Build & publish images"
 ADMISSION_STEP = "Plan complete Ops jobs before collection"

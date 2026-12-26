@@ -103,10 +103,13 @@
   "non_runtime_prefixes": [
     "docs/",
     ".agents/",
-    ".grok/",
     "README.md",
     "AGENTS.md",
     "scripts/ONEOFF-ARCHIVE-INDEX.json"
+  ],
+  "host_and_validation_prefixes": [
+    "scripts/",
+    "migrations/panel/"
   ],
   "host_and_validation_files": [
     "scripts/alert-chain-heartbeat.sh",

@@ -240,10 +240,15 @@ class OpsServiceScopeTest(unittest.TestCase):
                 self.assertEqual({row["service"] for row in result["matrix"]},
                                  {"checkin-api", "yue-bot"} if plan["matrix"] else set())
 
-            for unknown in ("scripts/new-witness.py", "tests/test_new_witness.py", "yueops/common.py"):
+            for unknown in ("other/new-witness.py", "tests/test_new_witness.py", "yueops/common.py"):
                 _, selected, _ = scope.filter_plan(template, paths + [unknown], "yueops",
                                                    source=self.repo, base=self.base)
                 self.assertEqual([row["service"] for row in selected], all_services)
+            for host_prefixed in ("scripts/new-witness.py", "migrations/panel/00195_idx.sql"):
+                res_hp, sel_hp, _ = scope.filter_plan(template, paths + [host_prefixed], "yueops",
+                                                      source=self.repo, base=self.base)
+                self.assertEqual([row["service"] for row in sel_hp], ["checkin-api", "yue-bot"])
+                self.assertEqual(res_hp["validation_matrix"][0]["ops_services"], all_services)
             for base in (None, "0" * 40):
                 _, selected, _ = scope.filter_plan(template, paths, "yueops", source=self.repo, base=base)
                 self.assertEqual([row["service"] for row in selected], all_services)
@@ -297,11 +302,33 @@ class OpsServiceScopeTest(unittest.TestCase):
                 self.assertEqual(plan["validation_matrix"][0]["ops_services"], all_services)
                 self.assertNotIn("ops_service", plan["validation_matrix"][0])
 
-                self.assertEqual(owners([test]), all_services)
+                self.assertEqual(owners([test]), [])
                 template = json.loads(self.planner("yueops").stdout)
-                for changed, base in (([test], self.base), (paths, None)):
+                # Even if paths lists only [test], required_image_consumers detects that
+                # `source` changed in Git for `owner` while leaving unchanged siblings pruned.
+                git_owner_plan, git_owner_sel, _ = scope.filter_plan(
+                    template, [test], "yueops", source=self.repo, base=self.base
+                )
+                self.assertEqual([row["service"] for row in git_owner_sel], [owner])
+                self.assertEqual(git_owner_plan["validation_matrix"][0]["ops_services"], all_services)
+                for changed, base in (([test], None), (paths, None)):
                     _, selected, _ = scope.filter_plan(template, changed, "yueops", source=self.repo, base=base)
                     self.assertEqual([row["service"] for row in selected], all_services)
+                # When a commit touches ONLY [test] with unchanged Docker build inputs, 0 images build.
+                test_only_base = self._commit(self.repo, "baseline before test-only edit") if False else subprocess.check_output(
+                    ["git", "-C", str(self.repo), "rev-parse", "HEAD"], text=True
+                ).strip()
+                with (self.repo / test).open("a") as handle:
+                    handle.write("# test-only\n")
+                self._commit(self.repo, "test-only edit")
+                only_test_plan, only_test_sel, _ = scope.filter_plan(
+                    template, [test], "yueops", source=self.repo, base=test_only_base
+                )
+                self.assertEqual(only_test_sel, [])
+                self.assertEqual(only_test_plan["matrix"], [])
+                self.assertFalse(only_test_plan["has_builds"])
+                self.assertIs(only_test_plan.get("ops_non_runtime_only"), True)
+                self.assertEqual(only_test_plan["validation_matrix"][0]["ops_services"], all_services)
                 for extra in (test + ".bak", "tests/test_other.py", "yueops/common.py", ""):
                     self.assertEqual(owners(paths + [extra]), all_services)
                 for alias in (" " + test, test + " ", "./" + test, test.replace("/", "\\")):
@@ -353,8 +380,19 @@ class OpsServiceScopeTest(unittest.TestCase):
             scope.affected_services(changed + ["docs/runbook/future.md"]),
             ["yueops-web"],
         )
+        self.assertEqual(
+            scope.affected_services(changed + ["scripts/lib/cn_admission_future.py"]),
+            ["yueops-web"],
+        )
+        host_plus_web = json.loads(
+            self.planner("yueops", changed + ["scripts/lib/cn_admission_future.py"]).stdout
+        )
+        self.assertEqual([row["service"] for row in host_plus_web["matrix"]], ["yueops-web"])
+        self.assertEqual(
+            host_plus_web["validation_matrix"][0]["ops_services"],
+            ["checkin-api", "yue-bot", "yueops-web"],
+        )
         for other in (
-            "scripts/lib/cn_admission_future.py",
             "tests/test_cn_admission_future.py",
             "yueops/node_labels.py",
         ):
@@ -422,9 +460,9 @@ class OpsServiceScopeTest(unittest.TestCase):
     def test_unknown_and_shared_paths_keep_every_ops_service(self) -> None:
         cases = [
             ["yueops/runtime.py"],
-            ["scripts/foo.sh"],
+            ["unknown-dir/foo.sh"],
             ["alembic_extra/versions/x.py"],
-            ["telegram-bot/README.md", "scripts/foo.sh"],
+            ["telegram-bot/README.md", "unknown-dir/foo.sh"],
             ["telegram-bot-extra/x.py"],
             ["services/yue-bot-extra/app.py"],
             ["tests/test_checkin_not_py.txt"],
@@ -442,6 +480,79 @@ class OpsServiceScopeTest(unittest.TestCase):
                 self.assertEqual(ops[0]["ops_services"], ["checkin-api", "yue-bot", "yueops-web"])
                 self.assertNotIn("ops_service", ops[0])
 
+    def test_host_and_validation_prefixes_decouple_images_while_keeping_full_validation(self) -> None:
+        manifest = scope.load_manifest()
+        self.assertEqual(
+            manifest["host_and_validation_prefixes"],
+            ["scripts/", "migrations/panel/"],
+        )
+        all_services = ["checkin-api", "yue-bot", "yueops-web"]
+        previous = {
+            "yueops-web": _digest(2),
+            "checkin-api": _digest(3),
+            "yue-bot": _digest(4),
+        }
+        # 1) Pure host-script or panel-migration wave builds 0 Docker images, runs full validation,
+        #    and carries forward all 3 unchanged service digests.
+        for host_only in (
+            ["scripts/yueops-ddns.sh"],
+            ["migrations/panel/00195_panel_idx.sql"],
+            ["docs/runbook/twp0-watch.md", "scripts/yueops-ddns.sh"],
+        ):
+            with self.subTest(host_only=host_only):
+                self.assertEqual(scope._path_scope(host_only, manifest), ([], True))
+                self.assertEqual(scope.affected_services(host_only), [])
+                res = self.planner("yueops", paths=host_only)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                plan = json.loads(res.stdout)
+                self.assertEqual(plan["matrix"], [])
+                self.assertFalse(plan["has_builds"])
+                self.assertIs(plan.get("ops_non_runtime_only"), True)
+                self.assertEqual(len(plan["validation_matrix"]), 1)
+                self.assertEqual(plan["validation_matrix"][0]["ops_services"], all_services)
+                self.assertEqual(scope.image_digests(previous, plan, {}), previous)
+
+        # 2) Explicit owned / shared_groups / non_runtime entries under scripts/ take precedence
+        #    BEFORE host_and_validation_prefixes.
+        self.assertEqual(scope._path_scope(["scripts/kb-embed-batch.py"], manifest), (["yue-bot"], False))
+        self.assertEqual(
+            scope._path_scope(["scripts/ai-eval-regression.py"], manifest),
+            (["checkin-api", "yue-bot"], False),
+        )
+        self.assertEqual(scope._path_scope(["scripts/cn-admission.py"], manifest), (["yueops-web"], False))
+        self.assertEqual(scope._path_scope(["scripts/ONEOFF-ARCHIVE-INDEX.json"], manifest), ([], False))
+
+        # 3) Mixed yueops-web + host script + docs wave builds ONLY yueops-web with full validation.
+        ddns_web_wave = [
+            "docs/runbook/twp0-watch.md",
+            "scripts/yueops-ddns.sh",
+            "tests/test_web_tcs_lease_selfheal_20261226.py",
+            "web/api/metrics_ingest.py",
+        ]
+        self.assertEqual(scope._path_scope(ddns_web_wave, manifest), (["yueops-web"], True))
+        web_res = self.planner("yueops", paths=ddns_web_wave)
+        self.assertEqual(web_res.returncode, 0, web_res.stderr)
+        web_plan = json.loads(web_res.stdout)
+        self.assertEqual([row["service"] for row in web_plan["matrix"]], ["yueops-web"])
+        self.assertTrue(web_plan["has_builds"])
+        self.assertNotIn("ops_non_runtime_only", web_plan)
+        self.assertEqual(web_plan["validation_matrix"][0]["ops_services"], all_services)
+
+        # 4) Manifest validation rejects overlapping or service-shadowed host_and_validation_prefixes.
+        with tempfile.TemporaryDirectory() as temporary:
+            document = Path(temporary) / "ops-service-scope.json"
+            for bad_prefix, pattern in (
+                (["scripts/", "scripts/sub/"], "overlap"),
+                (["docs/sub/"], "non-runtime"),
+                (["web/scripts/"], "service input"),
+                (["yueops/scripts/"], "service input"),
+            ):
+                bad = json.loads(MANIFEST.read_text(encoding="utf-8"))
+                bad["host_and_validation_prefixes"] = bad_prefix
+                document.write_text(json.dumps(bad), encoding="utf-8")
+                with self.assertRaisesRegex(scope.ScopeError, pattern):
+                    scope.load_manifest(document, SERVICES)
+
     def test_non_runtime_prefixes_skip_full_validation(self) -> None:
         manifest = scope.load_manifest()
         self.assertEqual(
@@ -449,12 +560,12 @@ class OpsServiceScopeTest(unittest.TestCase):
             [
                 "docs/",
                 ".agents/",
-                ".grok/",
                 "README.md",
                 "AGENTS.md",
                 "scripts/ONEOFF-ARCHIVE-INDEX.json",
             ],
         )
+        self.assertNotIn(".grok/", manifest["non_runtime_prefixes"])
         self.assertNotIn("docs/runbook/cn-admission.md", manifest["owned"]["yueops-web"])
         for removed in (
             ".agents/skills/yueops-telegram/SKILL.md",
@@ -466,7 +577,6 @@ class OpsServiceScopeTest(unittest.TestCase):
             ["docs/runbook/future.md"],
             ["docs/runbook/cn-admission.md"],
             [".agents/skills/yueops-telegram/SKILL.md"],
-            [".grok/rules/ops.md"],
             ["README.md"],
             ["AGENTS.md"],
             ["scripts/ONEOFF-ARCHIVE-INDEX.json"],
@@ -474,7 +584,6 @@ class OpsServiceScopeTest(unittest.TestCase):
                 "docs/a.md",
                 "docs/runbook/cn-admission.md",
                 ".agents/skills/yueops-ai-support/SKILL.md",
-                ".grok/settings.json",
                 "README.md",
                 "AGENTS.md",
                 "scripts/ONEOFF-ARCHIVE-INDEX.json",

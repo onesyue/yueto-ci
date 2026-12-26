@@ -26,7 +26,7 @@ REQUIRED_MANIFEST_KEYS = {
     "host_and_validation_files",
     "tests",
 }
-MANIFEST_KEYS = REQUIRED_MANIFEST_KEYS | {"shared_groups"}
+MANIFEST_KEYS = REQUIRED_MANIFEST_KEYS | {"shared_groups", "host_and_validation_prefixes"}
 MODULE_RE = re.compile(r"tests/(?:[A-Za-z0-9_.-]+/)*test_[A-Za-z0-9_.-]+\.py")
 DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}")
 HEX = set("0123456789abcdef")
@@ -133,7 +133,13 @@ def load_manifest(path: Path | None = None, services_path: Path | None = None) -
         services,
         owned_prefixes,
     )
-    _check_non_runtime(raw["non_runtime_prefixes"], raw["host_and_validation_files"])
+    _check_non_runtime(
+        raw["non_runtime_prefixes"],
+        raw["host_and_validation_files"],
+        raw.get("host_and_validation_prefixes", []),
+        owned_prefixes,
+        _collect_shared_entries(shared, raw.get("shared_groups", []), services),
+    )
     return raw
 
 
@@ -211,7 +217,35 @@ def _check_shared_inputs(
         raise ScopeError("host and validation files must be sorted and unique")
 
 
-def _check_non_runtime(prefixes: object, host_files: list) -> None:
+def _check_host_prefixes(
+    host_prefixes: object,
+    non_runtime: list[str],
+    owned_prefixes: list[tuple[str, str]],
+    shared_entries: list[tuple[str, set[str]]],
+) -> None:
+    if not isinstance(host_prefixes, list):
+        raise ScopeError("host_and_validation_prefixes must be a list")
+    checked: list[str] = []
+    for prefix in host_prefixes:
+        _check_prefix(prefix)
+        if any(_path_prefix_overlap(prefix, existing) for existing in checked):
+            raise ScopeError(f"host and validation prefixes overlap: {prefix}")
+        if any(_matches_prefix(prefix.rstrip("/"), nr) for nr in non_runtime):
+            raise ScopeError(f"host and validation prefix matches a non-runtime prefix: {prefix}")
+        if any(_matches_prefix(prefix.rstrip("/"), op) for _, op in owned_prefixes) or any(
+            _matches_prefix(prefix.rstrip("/"), sp) for sp, _ in shared_entries
+        ):
+            raise ScopeError(f"host and validation prefix overlaps a service input: {prefix}")
+        checked.append(prefix)
+
+
+def _check_non_runtime(
+    prefixes: object,
+    host_files: list,
+    host_prefixes: object = (),
+    owned_prefixes: list[tuple[str, str]] = (),
+    shared_entries: list[tuple[str, set[str]]] = (),
+) -> None:
     """Doc, skill, and archive-index paths are not image or validation inputs."""
     if not isinstance(prefixes, list):
         raise ScopeError("non_runtime_prefixes must be a list")
@@ -226,6 +260,8 @@ def _check_non_runtime(prefixes: object, host_files: list) -> None:
                 raise ScopeError(
                     f"host and validation file matches a non-runtime prefix: {path}"
                 )
+    if host_prefixes != ():
+        _check_host_prefixes(host_prefixes, prefixes, list(owned_prefixes), list(shared_entries))
 
 
 def normalize_path(raw: object) -> str | None:
@@ -330,6 +366,7 @@ def _path_scope(paths: list[str] | None, document: dict) -> tuple[list[str], boo
     """
     services = list(document["services"])
     host_files = set(document["host_and_validation_files"])
+    host_prefixes = list(document.get("host_and_validation_prefixes") or [])
     non_runtime = list(document.get("non_runtime_prefixes") or [])
     chosen: set[str] = set()
     full_validation = False
@@ -340,7 +377,7 @@ def _path_scope(paths: list[str] | None, document: dict) -> tuple[list[str], boo
             chosen.update(services)
             saw_runtime = True
             continue
-        # Only a literal reviewed path can defer image selection to fingerprints.
+        # Exact host_and_validation_files override service test prefixes (e.g. test_checkin_dockerfile_*).
         if raw in host_files:
             full_validation = True
             saw_runtime = True
@@ -356,15 +393,20 @@ def _path_scope(paths: list[str] | None, document: dict) -> tuple[list[str], boo
             continue
         if any(_matches_prefix(normalized, prefix) for prefix in non_runtime):
             continue
+        # Broad host/migration prefixes run after explicit owned/shared/non-runtime overrides.
+        if raw == normalized and any(_matches_prefix(raw, prefix) for prefix in host_prefixes):
+            full_validation = True
+            saw_runtime = True
+            continue
         chosen.update(services)
         saw_runtime = True
     # A known empty diff has no narrower ownership evidence. A diff that only
-    # touches non-runtime paths does not fall back to every service.
+    # touches non-runtime paths or host-only scripts does not force all images.
     if not paths:
         return services, full_validation
     if not saw_runtime:
         return [], full_validation
-    return [name for name in services if name in chosen] or services, full_validation
+    return [name for name in services if name in chosen], full_validation
 
 
 def affected_services(paths: list[str] | None, manifest: dict | None = None) -> list[str]:
@@ -525,12 +567,17 @@ def _apply_group_selection(
     else:
         chosen = [name for name in services if name in affected]
     if not chosen:
-        if validations and not affected and not full_validation:
+        if validations and not affected:
             copied["ops_non_runtime_only"] = True
             copied["ops_source_ref"] = validations[0]["ref"]
-        copied["validation_matrix"] = [
-            row for row in copied["validation_matrix"] if row.get("validation") != OPS_VALIDATION
-        ]
+        if full_validation:
+            for row in copied["validation_matrix"]:
+                if row.get("validation") == OPS_VALIDATION:
+                    _stamp(row, services)
+        else:
+            copied["validation_matrix"] = [
+                row for row in copied["validation_matrix"] if row.get("validation") != OPS_VALIDATION
+            ]
         return copied, [], True
     for row in copied["validation_matrix"]:
         if row.get("validation") == OPS_VALIDATION:

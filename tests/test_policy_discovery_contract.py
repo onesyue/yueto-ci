@@ -199,7 +199,8 @@ class PolicyDiscoveryContractTest(unittest.TestCase):
         runner = _runner()
         targets = runner.discovered_targets(ROOT / "tests", ROOT)
         script_targets = [target for target in targets if target.startswith("scripts/")]
-        self.assertGreaterEqual(len(script_targets), 10)
+        self.assertGreaterEqual(len(script_targets), 4)
+        self.assertEqual([t for t in script_targets if Path(t).parent == Path("scripts")], [])
         self.assertIn("scripts/input_fingerprint/test_dockerfile_boundaries.py", script_targets)
         self.assertIn("scripts/native_node_contract/test_contract_boundaries.py", script_targets)
         self.assertEqual(runner.escaped_tracked_tests(ROOT, set(targets)), [])
