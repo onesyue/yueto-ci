@@ -6,7 +6,7 @@ on:
       probe_version:
         description: Reviewed Hysteria module version
         type: choice
-        default: v2.14.0-yue.1
+        default: v2.14.1-yue.4
         options:
           - v2.14.0-yue.1
           - v2.14.0-yue.2
@@ -38,7 +38,7 @@ jobs:
         run: |
           set -euo pipefail
           case "$REQUESTED_VERSION" in
-            ''|v2.14.0-yue.1)
+            v2.14.0-yue.1)
               version=v2.14.0-yue.1
               revision=c7c91bb398460031aeda898297a5ef4743c4c583
               quic_version=v0.65.1-yue.1
@@ -59,7 +59,7 @@ jobs:
               quic_revision=dc8973fcd3e665049dc283aecc45b15f9532242d
               quic_sum=h1:lncDhTScoP9l+2rrcUF/n8keicbZrXykOXxRKn3jCyM=
               ;;
-            v2.14.1-yue.4)
+            ''|v2.14.1-yue.4)
               version=v2.14.1-yue.4
               revision=a40aa171129610295381c406d01181a7522bc37f
               quic_version=v0.65.1-yue.7
@@ -133,3 +133,4 @@ jobs:
           name: hy2-probe-${{ steps.reviewed.outputs.revision }}
           path: artifact/
           if-no-files-found: error
+          retention-days: 14

@@ -1198,6 +1198,8 @@ class BuildPolicyTest(unittest.TestCase):
         report = (WORKFLOW_DIR / "quality-ratchet.yml").read_text(encoding="utf-8")
         self.assertIn("permissions:\n  contents: read\n", report)
         self.assertIn("continue-on-error: true", report)
+        self.assertIn("bash policy/scripts/install-verified-deadcode.sh", report)
+        self.assertNotIn("go install", report)
         self.assertIn(
             "python3 -m pip install --require-hashes --only-binary=:all: -r policy/requirements-quality.txt",
             report,
@@ -2137,7 +2139,8 @@ class BuildPolicyTest(unittest.TestCase):
         self.assertIn("CGO_ENABLED: '1'", race)
         self.assertNotIn("govulncheck", race_body)
         tools = (ROOT / "scripts" / "install-board-quality-tools.sh").read_text()
-        self.assertIn("golang.org/x/vuln/cmd/govulncheck@$GOVULNCHECK_VERSION", tools)
+        self.assertIn("install-verified-govulncheck.sh", tools)
+        self.assertNotIn("go install", tools)
         self.assertIn("golangci-lint-${GOLANGCI_LINT_VERSION}-linux-amd64.tar.gz", tools)
         self.assertIn(
             "$GOLANGCI_LINT_SHA256",

@@ -3,7 +3,7 @@ name: Client core interop matrix
 # sing-box v1.14.4 c005f35300ce76427dc285481ec5695f5b179cd2 sha256 699a1b510aa4396b2176d32d1181920399ebf1e267835da6f3b598d0f7c24968
 # mihomo v1.19.34 0455d0d28c4526937380505153e65a843d8612e8 sha256 223fab877e5795ce780ba39902e5f0b1113c1256ae244a7160f1165e017e9ccc
 # xray v26.11.9 676eaf66f8f05d4d558ee7a74b4736623d3feeb9 sha256 b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82
-# yue-mihomo b6ea58108a90e4c710cc431d5a3a4f376284302f
+# yue-mihomo 4848d69fc111bf81a72090262205036153fd7a81
 
 on:
   workflow_dispatch:
@@ -55,7 +55,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: onesyue/mihomo
-          ref: b6ea58108a90e4c710cc431d5a3a4f376284302f
+          ref: 4848d69fc111bf81a72090262205036153fd7a81
           token: ${{ secrets.YUETO_CI_PAT }}
           fetch-depth: 1
           path: fork-mihomo
@@ -117,6 +117,7 @@ jobs:
             matrix-report/matrix.json
             matrix-report/matrix.md
           if-no-files-found: error
+          retention-days: 14
 
       - name: Publish the matrix summary
         if: always()

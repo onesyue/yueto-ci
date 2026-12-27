@@ -486,6 +486,7 @@ class VerifiedScannerInstallerTest(unittest.TestCase):
             "lint-tool-versions.sh",
             "scanner-tool-versions.sh",
             "install-verified-govulncheck.sh",
+            "install-verified-deadcode.sh",
             "install-verified-dart.sh",
             "install-verified-uv.sh",
         ):
@@ -618,6 +619,65 @@ class VerifiedScannerInstallerTest(unittest.TestCase):
         (self.base / "images/yueops-ci-toolchain/uv.sha256").write_text(
             hashlib.sha256(self.artifact.read_bytes()).hexdigest() + "\n"
         )
+
+    def write_deadcode_zip(self) -> None:
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as archive:
+            version = "v0.51.0"
+            archive.writestr(
+                f"golang.org/x/tools@{version}/go.mod",
+                "module golang.org/x/tools\n\ngo 1.26\n",
+            )
+            archive.writestr(
+                f"golang.org/x/tools@{version}/cmd/deadcode/main.go",
+                "package main\nfunc main() {}\n",
+            )
+        self.artifact.write_bytes(buffer.getvalue())
+        self.replace_pin(
+            self.scripts / "install-verified-deadcode.sh",
+            "DEADCODE_ZIP_SHA256",
+            hashlib.sha256(self.artifact.read_bytes()).hexdigest(),
+        )
+        self.shim(
+            "go",
+            textwrap.dedent(
+                """
+                printf 'go %s\\n' "$*" >> "$CALLS"
+                if [ "$1" = version ] && [ "$2" = -m ]; then
+                  printf '%s: go1.27.2\\n\\tpath\\tgolang.org/x/tools/cmd/deadcode\\n\\tmod\\tgolang.org/x/tools\\tv0.51.0\\th1:fixture\\n' "$3"
+                  exit 0
+                fi
+                [ "$1" = install ] || exit 97
+                case "${GOPROXY:-}" in
+                  file://*,https://proxy.golang.org)
+                    proxy_dir="${GOPROXY#file://}"
+                    proxy_dir="${proxy_dir%%,*}"
+                    ;;
+                  *)
+                    echo "unexpected GOPROXY: ${GOPROXY:-}" >&2
+                    exit 96
+                    ;;
+                esac
+                mod_v="$proxy_dir/golang.org/x/tools/@v"
+                [ -f "$mod_v/list" ] && grep -qx 'v0.51.0' "$mod_v/list" || exit 95
+                [ -f "$mod_v/v0.51.0.mod" ] && [ -f "$mod_v/v0.51.0.info" ] && [ -f "$mod_v/v0.51.0.zip" ] || exit 94
+                mkdir -p "${GOBIN:?}"
+                printf '#!/bin/bash\\nexit 0\\n' > "$GOBIN/deadcode"
+                chmod +x "$GOBIN/deadcode"
+                """
+            ).lstrip(),
+        )
+
+    def test_deadcode_zip_pin_and_list_metadata_are_load_bearing(self) -> None:
+        self.write_deadcode_zip()
+        result = self.run_installer("install-verified-deadcode.sh")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("verified deadcode v0.51.0", result.stdout)
+        self.replace_pin(self.scripts / "install-verified-deadcode.sh", "DEADCODE_ZIP_SHA256", "0" * 64)
+        self.github_path.write_text("")
+        failed = self.run_installer("install-verified-deadcode.sh")
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertEqual(self.github_path.read_text(), "")
 
     def test_govulncheck_zip_pin_is_load_bearing(self) -> None:
         self.write_govulncheck_zip()

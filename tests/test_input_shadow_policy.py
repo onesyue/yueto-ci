@@ -709,9 +709,17 @@ class EvidenceProbeTest(unittest.TestCase):
         for paths in (
             ("scripts/release_pr.py", "tests/test_release_pr.py"),
             ("README.md", "AGENTS.md", "docs/contract-facts.md"),
-            (".github/workflows/weekly-vuln-sbom.yml", "scripts/install-verified-govulncheck.sh"),
+            (
+                ".github/workflows/weekly-vuln-sbom.yml",
+                "scripts/install-verified-uv.sh",
+                "requirements-audit.txt",
+            ),
             (".github/workflows/alert-chain-deadman.yml", "deadman/canonical/yueops-producer.json"),
-            (".quality/complexity-baseline.json", "scripts/complexity-ratchet.py"),
+            (
+                ".quality/complexity-baseline.json",
+                "scripts/complexity-ratchet.py",
+                "scripts/install-verified-deadcode.sh",
+            ),
             ("scripts/actions-retention.py", "scripts/ghcr-retention.py"),
             (
                 "scripts/check_step_timeouts.py",
@@ -721,15 +729,25 @@ class EvidenceProbeTest(unittest.TestCase):
             (
                 "scripts/check-policy.sh",
                 "scripts/run-policy-tests.py",
+                "scripts/run-policy-docker.sh",
+                "scripts/ci_check_hosted.py",
+                "scripts/verify-selected-toolchain.sh",
                 "scripts/gate_timing.py",
                 "scripts/check_flag_manifest.py",
             ),
             (
                 "scripts/plan-rescan-targets.py",
                 "scripts/scan-yueto-ci-gitleaks.sh",
+                ".github/dependabot.yml",
+                ".gitleaks.toml",
+                ".gitleaksignore",
                 "requirements-policy.txt",
                 "requirements-quality.txt",
                 "scripts/client_matrix/runner.py",
+                "scripts/find-dispatched-workflow-run.py",
+                "scripts/flake-ledger.py",
+                "scripts/input_fingerprint/test_dockerfile_boundaries.py",
+                "scripts/native_node_contract/test_contract_boundaries.py",
             ),
         ):
             with self.subTest(paths=paths):
@@ -845,6 +863,77 @@ class EvidenceProbeTest(unittest.TestCase):
                     left.startswith(right) or right.startswith(left),
                     f"overlapping POST_VALIDATION_PREFIXES: {left} vs {right}",
                 )
+
+    def test_script_tests_and_non_build_helpers_stay_post_validation(self):
+        root = Path(__file__).resolve().parents[1]
+        script_tests = sorted(
+            p.relative_to(root).as_posix()
+            for p in (root / "scripts").rglob("*.py")
+            if p.name.startswith("test_") or p.name.endswith("_test.py")
+        )
+        self.assertGreaterEqual(len(script_tests), 4)
+        for rel in script_tests:
+            self.assertTrue(
+                EV.is_post_validation_path(rel),
+                f"script unit test {rel} must be in POST_VALIDATION_PATHS",
+            )
+        self.assertFalse(EV.is_post_validation_path("scripts/input_fingerprint/fingerprint.py"))
+
+        def code(text: str) -> str:
+            return "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+
+        build_body = json.dumps(yaml.safe_load(WORKFLOW.read_text())["jobs"])
+        toolchain_body = json.dumps(
+            yaml.safe_load((root / ".github/workflows/ci-toolchain.yml").read_text())["jobs"]
+        )
+        scripts = {
+            p: code(p.read_text(errors="replace"))
+            for p in sorted((root / "scripts").rglob("*"))
+            if p.is_file() and p.suffix in {".py", ".sh", ""} and p.name != "verification-evidence.py"
+        }
+
+        def pattern(path: Path) -> str:
+            found = rf"{re.escape(path.name)}\b"
+            if path.suffix == ".py":
+                found += rf"|\bimport\s+{re.escape(path.stem)}\b|\bfrom\s+{re.escape(path.stem)}\s+import\b"
+            return found
+
+        def reaches_product_ci(target: Path) -> bool:
+            reach, frontier = {target}, [target]
+            while frontier:
+                current = frontier.pop()
+                for script, text in scripts.items():
+                    if script not in reach and re.search(pattern(current), text):
+                        reach.add(script)
+                        frontier.append(script)
+            return any(
+                re.search(pattern(path), build_body) or re.search(pattern(path), toolchain_body)
+                for path in reach
+            )
+
+        helper_candidates: set[str] = {"scripts/run-policy-docker.sh"}
+        for wf in sorted((root / ".github/workflows").glob("*.yml")):
+            if wf.name in {"build.yml", "ci-toolchain.yml"}:
+                continue
+            for rel in re.findall(r"(?<!deadman/canonical/)scripts/[A-Za-z0-9_./-]+\.(?:py|sh)", code(wf.read_text())):
+                if rel == "scripts/ci-check.sh":
+                    continue
+                target = root / rel
+                if target.is_file() and not reaches_product_ci(target):
+                    helper_candidates.add(rel)
+
+        self.assertGreaterEqual(len(helper_candidates), 12)
+        for rel in sorted(helper_candidates):
+            self.assertTrue(
+                EV.is_post_validation_path(rel),
+                f"standalone weekly/policy helper {rel} is not used by build.yml and must be in POST_VALIDATION_PATHS",
+            )
+        with mock.patch.object(
+            EV,
+            "POST_VALIDATION_PATHS",
+            EV.POST_VALIDATION_PATHS - {"scripts/install-verified-deadcode.sh"},
+        ):
+            self.assertFalse(EV.is_post_validation_path("scripts/install-verified-deadcode.sh"))
 
     def test_host_image_binds_major_family_on_hosted_vm_jobs(self):
         # Minor VM patches (e.g. 20260901.100.1 vs 20260907.300.1 on ubuntu-24.04)

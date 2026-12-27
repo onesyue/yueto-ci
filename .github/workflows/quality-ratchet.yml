@@ -70,8 +70,7 @@ jobs:
       - name: Install analyzers
         run: |
           python3 -m pip install --require-hashes --only-binary=:all: -r policy/requirements-quality.txt
-          go install golang.org/x/tools/cmd/deadcode@v0.51.0
-          go env GOPATH | sed 's|$|/bin|' >> "$GITHUB_PATH"
+          bash policy/scripts/install-verified-deadcode.sh
 
       - name: Measure target against the base revision
         id: measure

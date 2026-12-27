@@ -10,13 +10,14 @@ import subprocess
 import tarfile
 import tempfile
 import unittest
+import zipfile
 
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 IMAGE = ROOT / 'images/yueops-ci-toolchain'
 INSTALLERS = ('ops-validation-gitleaks.sh', 'install-cosign.sh', 'install-verified-buildx.sh', 'install-verified-syft.sh')
-BOARD_INPUTS = ('install-board-quality-tools.sh', 'lint-tool-versions.sh')
+BOARD_INPUTS = ('install-board-quality-tools.sh', 'install-verified-govulncheck.sh', 'lint-tool-versions.sh')
 
 
 class VerifiedImageTools(unittest.TestCase):
@@ -80,10 +81,16 @@ class VerifiedImageTools(unittest.TestCase):
         lint_archive = artifacts / 'golangci-lint.tgz'
         with tarfile.open(lint_archive, 'w:gz') as handle:
             handle.add(lint, arcname=f'golangci-lint-{lint_version}-linux-amd64/golangci-lint')
+        vuln_zip = artifacts / 'vuln.zip'
+        with zipfile.ZipFile(vuln_zip, 'w') as handle:
+            handle.writestr(f'golang.org/x/vuln@{vuln_version}/go.mod', 'module golang.org/x/vuln\n')
         digest = self.capture(r"GOLANGCI_LINT_SHA256='([^']+)'", authority)
         authority = authority.replace(digest, '0'*64 if corrupt == 'install-board-quality-tools.sh' else hashlib.sha256(lint_archive.read_bytes()).hexdigest())
+        vuln_digest = self.capture(r"GOVULNCHECK_ZIP_SHA256='([^']+)'", authority)
+        authority = authority.replace(vuln_digest, hashlib.sha256(vuln_zip.read_bytes()).hexdigest())
         (scripts / 'lint-tool-versions.sh').write_text(authority)
         shutil.copy(ROOT / 'scripts/install-board-quality-tools.sh', scripts)
+        shutil.copy(ROOT / 'scripts/install-verified-govulncheck.sh', scripts)
         vuln = artifacts / 'govulncheck'
         vuln.write_text(f'#!/bin/sh\necho "govulncheck {vuln_version}"\n')
         vuln.chmod(0o755)
@@ -105,6 +112,7 @@ case "$url" in
  */cosign/*) artifact=cosign;;
  */buildx/*) artifact=buildx;;
  */golangci-lint/*) artifact=golangci-lint.tgz;;
+ */golang.org/x/vuln/@v/*.zip) artifact=vuln.zip;;
  *) exit 97;;
 esac
 cp "$ARTIFACTS/$artifact" "$output"''',

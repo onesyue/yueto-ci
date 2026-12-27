@@ -59,6 +59,7 @@ ADMISSION_MARKERS = (
     r"""grep -Fx $'\t=>\tgithub.com/onesyue/quic-go\t'"$QUIC_VERSION"$'\t'"$QUIC_SUM" buildinfo.txt""",
     "sha256sum hysteria-probe > SHA256SUMS",
     "name: hy2-probe-${{ steps.reviewed.outputs.revision }}",
+    "retention-days: 14",
 )
 
 FORBIDDEN_MARKERS = (
@@ -96,7 +97,7 @@ class Hy2ProbeAdmissionTests(unittest.TestCase):
         workflow = yaml.load(self.workflow, Loader=yaml.BaseLoader)
         field = workflow["on"]["workflow_dispatch"]["inputs"]["probe_version"]
         self.assertEqual(field["type"], "choice")
-        self.assertEqual(field["default"], "v2.14.0-yue.1")
+        self.assertEqual(field["default"], "v2.14.1-yue.4")
         self.assertEqual(
             field["options"],
             ["v2.14.0-yue.1", "v2.14.0-yue.2", "v2.14.1-yue.3", "v2.14.1-yue.4"],
@@ -118,7 +119,7 @@ class Hy2ProbeAdmissionTests(unittest.TestCase):
         self.assertNotIn("create-github-app-token", self.workflow)
         self.assertNotIn("YUETO_CI_APP_", self.workflow)
         cases = {
-            "": ("v2.14.0-yue.1", HYSTERIA_SHA, "v0.65.1-yue.1", QUIC_YUE1_SHA, QUIC_YUE1_SUM),
+            "": ("v2.14.1-yue.4", HYSTERIA_2141_YUE4_SHA, "v0.65.1-yue.7", QUIC_YUE7_SHA, QUIC_YUE7_SUM),
             "v2.14.0-yue.1": ("v2.14.0-yue.1", HYSTERIA_SHA, "v0.65.1-yue.1", QUIC_YUE1_SHA, QUIC_YUE1_SUM),
             "v2.14.0-yue.2": ("v2.14.0-yue.2", SUCCESSOR_SHA, "v0.65.1-yue.1", QUIC_YUE1_SHA, QUIC_YUE1_SUM),
             "v2.14.1-yue.3": ("v2.14.1-yue.3", HYSTERIA_2141_YUE3_SHA, "v0.65.1-yue.6", QUIC_YUE6_SHA, QUIC_YUE6_SUM),

@@ -12,6 +12,7 @@ import tarfile
 import tempfile
 import textwrap
 import unittest
+import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 AUTHORITY = ROOT / 'scripts/lint-tool-versions.sh'
@@ -36,6 +37,7 @@ class LintAuthorityTest(unittest.TestCase):
         self.scripts = self.root / 'scripts'
         self.scripts.mkdir()
         for name in ('lint-tool-versions.sh', 'install-board-quality-tools.sh',
+                     'install-verified-govulncheck.sh',
                      'ops-validation-migrations.sh', 'ci-retry.sh'):
             shutil.copyfile(ROOT / 'scripts' / name, self.scripts / name)
         self.authority = self.scripts / 'lint-tool-versions.sh'
@@ -45,16 +47,20 @@ class LintAuthorityTest(unittest.TestCase):
         self.dest = self.root / 'destination'
         self.calls = self.root / 'calls'
         self.archive = self.root / 'download'
+        self.vuln_archive = self.root / 'vuln_download'
         self.env = {key: value for key, value in os.environ.items()
                     if not key.startswith(('GIT_', 'GH_', 'GITHUB_', 'GOLANGCI_', 'GOVULNCHECK_', 'SQUAWK_', 'ACTIONLINT_', 'LINT_'))}
         self.env.update(PATH=f'{self.bin}:/usr/bin:/bin', RUNNER_TEMP=str(self.root),
                         GITHUB_PATH=str(self.root / 'github-path'), MIGRATION_BASE='fixture',
-                        CALLS=str(self.calls), DOWNLOAD=str(self.archive))
+                        CALLS=str(self.calls), DOWNLOAD=str(self.archive),
+                        VULN_DOWNLOAD=str(self.vuln_archive))
         self.shim('uname', 'case "$1" in -s) echo Linux ;; -m) echo x86_64 ;; esac\n')
         self.shim('curl', '''printf 'curl %s\n' "$*" >> "$CALLS"
 [ "${DOWNLOAD_FAIL:-0}" = 0 ] || exit 7
+src="$DOWNLOAD"
+case "$*" in *proxy.golang.org/golang.org/x/vuln/@v/*) src="$VULN_DOWNLOAD" ;; esac
 while [ "$#" -gt 0 ]; do
-  if [ "$1" = --output ]; then cp "$DOWNLOAD" "$2"; exit; fi
+  if [ "$1" = --output ]; then cp "$src" "$2"; exit; fi
   shift
 done
 exit 98
@@ -83,6 +89,11 @@ chmod +x "$GOBIN/govulncheck"
         lines = [f"readonly {name}='{value}'" if line.startswith(f'readonly {name}=') else line
                  for line in text.splitlines()]
         self.authority.write_text('\n'.join(lines) + '\n')
+
+    def prepare_vuln_zip(self, version: str = 'v1.8.0') -> None:
+        with zipfile.ZipFile(self.vuln_archive, 'w') as archive:
+            archive.writestr(f'golang.org/x/vuln@{version}/go.mod', 'module golang.org/x/vuln\n')
+        self.replace_pin('GOVULNCHECK_ZIP_SHA256', hashlib.sha256(self.vuln_archive.read_bytes()).hexdigest())
 
     def prepare_download(self, kind: str, version: str) -> None:
         body = f'#!/bin/bash\nprintf "executed {kind} %s\\n" "$*" >> "$CALLS"\necho {kind} {version}\n'.encode()
@@ -130,6 +141,7 @@ chmod +x "$GOBIN/govulncheck"
                 self.authority.write_text(AUTHORITY.read_text())
                 self.replace_pin(pin, '9.8.7')
                 self.replace_pin('GOVULNCHECK_VERSION', 'v9.8.7')
+                self.prepare_vuln_zip('v9.8.7')
                 self.prepare_download(kind, '9.8.7')
                 self.calls.unlink(missing_ok=True)
                 result = self.run_consumer(consumer, **{pin: 'evil-env', 'GOVULNCHECK_VERSION': 'evil-env',
@@ -154,6 +166,7 @@ chmod +x "$GOBIN/govulncheck"
             for failure in ('digest', 'transport', 'version'):
                 with self.subTest(consumer=consumer, failure=failure):
                     self.authority.write_text(AUTHORITY.read_text())
+                    self.prepare_vuln_zip('v1.8.0')
                     self.prepare_download(kind, '0.0.0' if failure == 'version' else version)
                     if failure == 'digest':
                         self.replace_pin(hash_pin, '0' * 64)
@@ -178,6 +191,7 @@ chmod +x "$GOBIN/govulncheck"
         self.assertEqual(self.log(), '')
         (self.bin / 'govulncheck').unlink()
         (self.bin / 'golangci-lint').unlink()
+        self.prepare_vuln_zip('v1.8.0')
         self.prepare_download('golangci-lint', '2.14.0')
         result = self.run_consumer('board', GO_FAIL='1')
         self.assertEqual(result.returncode, 38)

@@ -289,6 +289,7 @@ class WorkflowTest(unittest.TestCase):
         self.assertIn("--report-only", workflow)
         self.assertNotIn("--strict", workflow)
         self.assertIn("ref: ${{ steps.node.outputs.ref }}", workflow)
+        self.assertIn("retention-days: 14", workflow)
         for forbidden in ("packages: write", "id-token: write", "build-push-action", "cosign", "promote"):
             self.assertNotIn(forbidden, workflow)
         for pin in CLIENTS:

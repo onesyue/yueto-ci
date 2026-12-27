@@ -18,4 +18,5 @@ scripts/**
 !scripts/install-verified-buildx.sh
 !scripts/install-verified-syft.sh
 !scripts/install-board-quality-tools.sh
+!scripts/install-verified-govulncheck.sh
 !scripts/lint-tool-versions.sh

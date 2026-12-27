@@ -60,7 +60,8 @@ install -m 0755 "$tmp/golangci-lint-${GOLANGCI_LINT_VERSION}-linux-amd64/golangc
 installed_lint_version="$("$dest/golangci-lint" version)"
 grep -qF "$GOLANGCI_LINT_VERSION" <<<"$installed_lint_version"
 
-GOBIN="$dest" GOTOOLCHAIN=local GOPROXY='https://proxy.golang.org,direct' \
-  go install "golang.org/x/vuln/cmd/govulncheck@$GOVULNCHECK_VERSION"
+RUNNER_TEMP="$tmp" GITHUB_PATH="$tmp/github-path" \
+  bash "$(dirname "$0")/install-verified-govulncheck.sh"
+install -m 0755 "$tmp/govulncheck-bin/govulncheck" "$dest/govulncheck"
 installed_govuln_version="$("$dest/govulncheck" -version)"
 grep -qF "$GOVULNCHECK_VERSION" <<<"$installed_govuln_version"

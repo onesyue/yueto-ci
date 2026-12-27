@@ -237,6 +237,7 @@ exit 22
             "install-verified-buildx.sh",
             "install-verified-trivy.sh",
             "install-verified-govulncheck.sh",
+            "install-verified-deadcode.sh",
             "install-verified-dart.sh",
             "install-verified-uv.sh",
             "freeze-build-plan.sh",
