@@ -362,6 +362,35 @@ class ActionsRetention(unittest.TestCase):
                     self.assertEqual(code, 1, out)
                     self.assertFalse(any(method == "DELETE" for method, _ in fake.calls))
 
+    def test_post_delete_stale_total_count_allows_cache_pruning_and_relist(self):
+        module = load()
+        fake = FakeGitHub(runs=[run_(1, 60)], caches=[cache(10, 14), cache(11, 2, "refs/heads/master")])
+        fake.canned[("GET", f"/repos/{REPO}/actions/caches")] = [
+            (
+                200,
+                {},
+                json.dumps(
+                    {
+                        "total_count": 9,
+                        "actions_caches": [cache(10, 14), cache(11, 2, "refs/heads/master")],
+                    }
+                ).encode(),
+            )
+        ]
+        code, out = Env(fake).main(module=module)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(fake.runs, {})
+        self.assertEqual(set(fake.caches), {11})
+
+        client = module.Client(TOKEN, transport=fake, sleep=lambda _: None)
+        fake.canned[("GET", f"/repos/{REPO}/actions/runs")] = [
+            (200, {}, json.dumps({"total_count": 12, "workflow_runs": [run_(2, 45)]}).encode())
+        ]
+        items = client.paginate(
+            f"/repos/{REPO}/actions/runs", "workflow_runs", allow_stale_total=True
+        )
+        self.assertEqual([item["id"] for item in items], [2])
+
     def test_dry_run_deletes_nothing(self):
         fake = FakeGitHub(runs=[run_(1, 90)], artifacts=[artifact(2, 90, 1)], caches=[cache(3, 30)])
         code, out = Env(fake).main("--dry-run")

@@ -925,7 +925,11 @@ class BuildPolicyTest(unittest.TestCase):
             '"${{ github.event.inputs.runner }}"', compute.group("body")
         )
         self.assertIn(
-            'echo "cache_to=type=gha,mode=max,scope=${{ matrix.service }}"',
+            "SERVICE: ${{ matrix.service }}",
+            compute.group("body"),
+        )
+        self.assertIn(
+            'echo "cache_to=type=gha,mode=max,scope=${SERVICE}"',
             compute.group("body"),
         )
         self.assertIn(
@@ -2474,7 +2478,7 @@ class BuildPolicyTest(unittest.TestCase):
             "Validate native-node cross-repository contract",
             self.workflow,
         )
-        self.assertIn("--kind '${{ matrix.validation }}'", self.workflow)
+        self.assertIn('--kind "$VALIDATION_KIND"', self.workflow)
         self.assertIn("BUILD_PROFILE=auto", self.workflow)
         for kind in ("yue-node", "yueops", "yueboard", "yuelink"):
             self.assertIn(f'"{kind}"', self.native_validator)

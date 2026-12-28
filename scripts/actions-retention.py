@@ -157,7 +157,7 @@ class Client:
             raise ApiError(status, message or "request failed")
         raise ApiError(0, "retries exhausted")  # pragma: no cover
 
-    def paginate(self, path, key=None, params=None):
+    def paginate(self, path, key=None, params=None, *, allow_stale_total=False):
         """Validate the complete listing before exposing any deletion targets."""
         items = []
         seen = set()
@@ -173,21 +173,27 @@ class Client:
                 count = data.get("total_count")
                 if type(count) is not int or count < 0:
                     raise ApiError(status, "invalid listing count")
-                if total is not None and total != count:
+                if total is not None and total != count and not allow_stale_total:
                     raise ApiError(status, "inconsistent listing count")
                 total = count
             if not isinstance(batch, list) or len(batch) > PER_PAGE:
                 raise ApiError(status, "invalid listing page")
-            if total is not None and len(items) + len(batch) > total:
+            if total is not None and not allow_stale_total and len(items) + len(batch) > total:
                 raise ApiError(status, "listing exceeds reported count")
             for item in batch:
                 ident = item.get("id") if isinstance(item, dict) else None
-                if type(ident) is not int or ident <= 0 or ident in seen:
+                if type(ident) is not int or ident <= 0:
+                    raise ApiError(status, "invalid or duplicate listing id")
+                if ident in seen:
+                    if allow_stale_total:
+                        continue
                     raise ApiError(status, "invalid or duplicate listing id")
                 seen.add(ident)
                 items.append(item)
-            if len(batch) < PER_PAGE or len(items) == total:
-                if total is not None and len(items) != total:
+            if total is not None and not allow_stale_total and len(items) == total:
+                return items
+            if len(batch) < PER_PAGE:
+                if total is not None and not allow_stale_total and len(items) != total:
                     raise ApiError(status, "incomplete listing")
                 return items
         raise ApiError(0, "listing exceeds page limit")
@@ -549,8 +555,12 @@ def prune_actions(client, repo, now, keep, summary, dry_run, budget, max_rounds)
 
 
 def prune_caches(client, repo, now, summary, dry_run, budget):
+    allow_stale = bool(
+        not dry_run and (summary.deleted["artifacts"] or summary.deleted["runs"] or summary.errors)
+    )
     caches = client.paginate(f"/repos/{repo}/actions/caches", "actions_caches",
-                             {"sort": "last_accessed_at", "direction": "asc"})
+                             {"sort": "last_accessed_at", "direction": "asc"},
+                             allow_stale_total=allow_stale)
     for cache in caches:
         if cache.get("id") is None:
             continue

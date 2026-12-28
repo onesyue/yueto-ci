@@ -195,7 +195,7 @@ class PostgresIntegrationExecutionTest(unittest.TestCase):
                 if not eval(compile(tree, '<workflow role>', 'eval'), {'__builtins__': {}}, {}):
                     continue
                 environment = dict(self.environment, RUNNER_TEMP=runner_temp, YUE_CI_PYTHON=sys.executable,
-                                   GITHUB_WORKSPACE=str(self.root))
+                                   GITHUB_WORKSPACE=str(self.root), GITHUB_RUN_ID='123', GITHUB_RUN_ATTEMPT='1')
                 # Exercise the actual workflow address contract, not a loopback substitute.
                 for key in GATE.DSNS:
                     match = re.search(r'^          ' + key + r": (.+)$", block, re.M)
@@ -213,7 +213,6 @@ class PostgresIntegrationExecutionTest(unittest.TestCase):
                 step_phases = [{'postgres': 'domain', 'migration': 'remaining'}[item] for item in step_roles]
                 if 'domain' in step_phases and reset:
                     raise RuntimeError('domain inherited reset acknowledgement')
-                run = run.replace('${{ github.run_id }}', '123').replace('${{ github.run_attempt }}', '1')
                 result = subprocess.run(['bash', '-c', run], cwd=self.root, env=environment,
                                         capture_output=True, text=True, timeout=90)
                 if result.returncode:
@@ -268,7 +267,7 @@ class PostgresIntegrationExecutionTest(unittest.TestCase):
         workflow = (ROOT / '.github/workflows/build.yml').read_text()
         command = ('bash .ci-policy/scripts/board-validation.sh postgres \\\n'
                    '            "$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE/.ci-policy" "$RUNNER_TEMP" \\\n'
-                   '            --database-adapter github-service --receipt "$RUNNER_TEMP/yueboard-pg-${{ github.run_id }}-${{ github.run_attempt }}.json"')
+                   '            --database-adapter github-service --receipt "$RUNNER_TEMP/yueboard-pg-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.json"')
         self.assertIn(command, workflow)
         workflow = workflow.replace(command, 'echo "domain runs in migration"', 1)
         remaining = '          bash .ci-policy/scripts/board-validation.sh migration'
@@ -777,8 +776,8 @@ class PostgresWorkflowWiringTest(unittest.TestCase):
                 self.assertIn('--database-adapter github-service', block)
                 self.assertNotIn('YUEBOARD_ADMIN_DATABASE_URL:', block)
                 self.assertNotIn('CLEAN_PG_DSN:', block)
-                self.assertIn('github.run_id', block)
-                self.assertIn('github.run_attempt', block)
+                self.assertIn('GITHUB_RUN_ID', block)
+                self.assertIn('GITHUB_RUN_ATTEMPT', block)
                 self.assertIn("YUEBOARD_MIGRATION_TEST_PRODUCTION_SCALE: '1'", block)
         lifecycle = workflow[clean:remaining]
         self.assertIn('board-validation.sh postgres-clean', lifecycle)

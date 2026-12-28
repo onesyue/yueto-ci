@@ -6,12 +6,14 @@ on:
       probe_version:
         description: Reviewed Hysteria module version
         type: choice
-        default: v2.14.1-yue.4
+        default: v2.14.1-yue.6
         options:
           - v2.14.0-yue.1
           - v2.14.0-yue.2
           - v2.14.1-yue.3
           - v2.14.1-yue.4
+          - v2.14.1-yue.5
+          - v2.14.1-yue.6
 
 permissions:
   contents: read
@@ -59,12 +61,26 @@ jobs:
               quic_revision=dc8973fcd3e665049dc283aecc45b15f9532242d
               quic_sum=h1:lncDhTScoP9l+2rrcUF/n8keicbZrXykOXxRKn3jCyM=
               ;;
-            ''|v2.14.1-yue.4)
+            v2.14.1-yue.4)
               version=v2.14.1-yue.4
               revision=a40aa171129610295381c406d01181a7522bc37f
               quic_version=v0.65.1-yue.7
               quic_revision=91dee2c90cf8bc8b9f16dd2ba910ba723a3cd6eb
               quic_sum=h1:4zJenAN9NmjMZ9lGBev3cEkAT4IZzxVR2BvQjWM/S0M=
+              ;;
+            v2.14.1-yue.5)
+              version=v2.14.1-yue.5
+              revision=7f15205d67691804b94a9c4f89b9820e44336f4a
+              quic_version=v0.65.1-yue.8
+              quic_revision=740722199693db28d1b34f1d0c6d5858329c5d14
+              quic_sum=h1:R3EsTgpiqqW8EJvyiUYP/Eve3G2ppJZF0icf3wFX/kU=
+              ;;
+            ''|v2.14.1-yue.6)
+              version=v2.14.1-yue.6
+              revision=e8cea33e780cb303e267eed2ded7e26944ae184b
+              quic_version=v0.65.1-yue.9
+              quic_revision=31aaf7917378b689f50c5420d5271e31aadbb360
+              quic_sum=h1:K+H8GIQNSsAXeVupzYnFZkG/zZXrxkpoM/tmpsduDu8=
               ;;
             *) echo 'Unsupported Hysteria probe version' >&2; exit 1 ;;
           esac
@@ -73,7 +89,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: onesyue/hysteria
-          ref: a40aa171129610295381c406d01181a7522bc37f
+          ref: e8cea33e780cb303e267eed2ded7e26944ae184b
           token: ${{ secrets.YUETO_CI_PAT }}
           fetch-depth: 0
           path: hysteria
@@ -81,14 +97,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: onesyue/quic-go
-          ref: 91dee2c90cf8bc8b9f16dd2ba910ba723a3cd6eb
+          ref: 31aaf7917378b689f50c5420d5271e31aadbb360
           token: ${{ secrets.YUETO_CI_PAT }}
           fetch-depth: 0
           path: quic-go
           persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: '1.27.4'
+          go-version: '1.27.5'
           cache: false
       - name: Verify signed tags and build the Linux observer
         env:

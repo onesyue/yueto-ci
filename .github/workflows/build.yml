@@ -1220,7 +1220,7 @@ jobs:
               "$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE/.ci-policy" "$GITHUB_WORKSPACE/.ci-yueboard"
           fi
           "$YUE_CI_PYTHON" .ci-policy/scripts/validate-native-node-contract.py \
-            --kind '${{ matrix.validation }}' --source . --yueboard-contract-source .ci-yueboard
+            --kind "$VALIDATION_KIND" --source . --yueboard-contract-source .ci-yueboard
 
       # C1 (2026-09-27): the private-fork read credential lives ONLY in this
       # step. It verifies the signed fork tags and nothing else; the step's env
@@ -1325,7 +1325,7 @@ jobs:
           # migration coverage on its own fresh service.
           bash .ci-policy/scripts/board-validation.sh postgres \
             "$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE/.ci-policy" "$RUNNER_TEMP" \
-            --database-adapter github-service --receipt "$RUNNER_TEMP/yueboard-pg-${{ github.run_id }}-${{ github.run_attempt }}.json"
+            --database-adapter github-service --receipt "$RUNNER_TEMP/yueboard-pg-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.json"
 
       - name: Validate YueBoard clean PostgreSQL lifecycle
         if: matrix.validation == 'yueboard' && matrix.board_role == 'postgres'
@@ -1366,7 +1366,7 @@ jobs:
           # Full migration + nativeproto suites run last, with scale cases on.
           bash .ci-policy/scripts/board-validation.sh migration \
             "$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE/.ci-policy" "$RUNNER_TEMP" \
-            --database-adapter github-service --receipt "$RUNNER_TEMP/yueboard-pg-${{ github.run_id }}-${{ github.run_attempt }}.json"
+            --database-adapter github-service --receipt "$RUNNER_TEMP/yueboard-pg-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.json"
 
       - name: Collect YueBoard PostgreSQL failure diagnostics
         if: failure() && matrix.validation == 'yueboard' && (matrix.board_role == 'postgres' || matrix.board_role == 'migration')
@@ -1384,6 +1384,8 @@ jobs:
       # pnpm-lock.yaml、仓根 packageManager、一次 root install；否则 = 旧布局（web / web-admin
       # 各自一份锁与 packageManager）。旧 commit 必须仍能按原路径复核，所以两条路径并存；
       # 判定只看这一个标记，并以 step 输出交给后面三个只属于新布局的阶段。
+      # Note: root scripts/check-supply-chain-pins.py and test_board_frontend_executor.py
+      # pin this exact env-free prepare command line (`${{ matrix.board_role }}`).
       - name: Validate yueboard frontends
         id: board_frontend
         if: matrix.validation == 'yueboard' && (matrix.board_role == 'frontends' || matrix.board_role == 'components' || matrix.board_role == 'e2e')
@@ -1882,12 +1884,13 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           RUNNER_KIND: ${{ github.event.inputs.runner || 'ubuntu-24.04' }}
+          SERVICE: ${{ matrix.service }}
         run: |
           set -euo pipefail
           SOURCE_SHA=$(git rev-parse HEAD)
           SHA_SHORT="${SOURCE_SHA:0:7}"
           BUILD_TIME=$(git log -1 --format=%cI HEAD)
-          IMG="ghcr.io/onesyue/${{ matrix.service }}"
+          IMG="ghcr.io/onesyue/${SERVICE}"
           {
             echo "image=${IMG}"
             echo "source_sha=${SOURCE_SHA}"
@@ -1901,7 +1904,7 @@ jobs:
           # the signing window exporting it again.
           if [[ "$EVENT_NAME" != "workflow_dispatch" ||
                 "$RUNNER_KIND" != "yue-local-release" ]]; then
-            echo "cache_to=type=gha,mode=max,scope=${{ matrix.service }}" \
+            echo "cache_to=type=gha,mode=max,scope=${SERVICE}" \
               >> "$GITHUB_OUTPUT"
           fi
 
@@ -2612,10 +2615,12 @@ jobs:
 
       - name: Resolve source identity
         id: meta
+        env:
+          SERVICE: ${{ matrix.service }}
         run: |
           set -euo pipefail
           SOURCE_SHA=$(git rev-parse HEAD)
-          IMG="ghcr.io/onesyue/${{ matrix.service }}"
+          IMG="ghcr.io/onesyue/${SERVICE}"
           [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
           {
             echo "image=${IMG}"

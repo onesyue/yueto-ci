@@ -147,9 +147,9 @@ CLIENTS = (
     ),
     ClientPin(
         client_id="yue-mihomo",
-        version="4848d69fc111bf81a72090262205036153fd7a81",
+        version="c92fd47f4ec0975b6384de2f8304bbb1f1ed072a",
         repository="onesyue/mihomo",
-        commit="4848d69fc111bf81a72090262205036153fd7a81",
+        commit="c92fd47f4ec0975b6384de2f8304bbb1f1ed072a",
         asset="",
         sha256="",
         archive="source",

@@ -31,6 +31,25 @@ class ValidateToolchainPins(unittest.TestCase):
         jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
         self.assert_pinned(jobs, (ROOT / ".node-version").read_text().strip())
 
+    def test_all_workflows_pin_go_1_27_5_and_avoid_inline_run_interpolations(self):
+        setup_go_count = 0
+        for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
+            doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+            for job in (doc.get("jobs") or {}).values():
+                for step in job.get("steps") or []:
+                    action = step.get("uses", "").partition("@")[0]
+                    if action == "actions/setup-go":
+                        setup_go_count += 1
+                        self.assertEqual(
+                            step.get("with", {}).get("go-version"),
+                            "1.27.5",
+                            f"{path.name} setup-go drifted from 1.27.5",
+                        )
+                    if path.name == "build.yml" and "${{" in step.get("run", ""):
+                        # Root scripts/check-supply-chain-pins.py pins id: board_frontend verbatim.
+                        self.assertEqual(step.get("id"), "board_frontend", step.get("name"))
+        self.assertGreaterEqual(setup_go_count, 8)
+
     def test_floating_selectors_fail(self):
         jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
         node = (ROOT / ".node-version").read_text().strip()

@@ -21,12 +21,18 @@ HYSTERIA_SHA = "c7c91bb398460031aeda898297a5ef4743c4c583"
 SUCCESSOR_SHA = "ea5418dc7468ccee899adc4680891d962ec2ccf2"
 HYSTERIA_2141_YUE3_SHA = "e05ee6412dd03e55640b6ec75a455d7d6c4aef9f"
 HYSTERIA_2141_YUE4_SHA = "a40aa171129610295381c406d01181a7522bc37f"
+HYSTERIA_2141_YUE5_SHA = "7f15205d67691804b94a9c4f89b9820e44336f4a"
+HYSTERIA_2141_YUE6_SHA = "e8cea33e780cb303e267eed2ded7e26944ae184b"
 QUIC_YUE1_SHA = "6e04cc5812b7d1041bd0382c953149076e1a5def"
 QUIC_YUE6_SHA = "dc8973fcd3e665049dc283aecc45b15f9532242d"
 QUIC_YUE7_SHA = "91dee2c90cf8bc8b9f16dd2ba910ba723a3cd6eb"
+QUIC_YUE8_SHA = "740722199693db28d1b34f1d0c6d5858329c5d14"
+QUIC_YUE9_SHA = "31aaf7917378b689f50c5420d5271e31aadbb360"
 QUIC_YUE1_SUM = "h1:PakWfZivnEvnlMLIinntBoQ7vYoFd8cvv1iX5gVtX54="
 QUIC_YUE6_SUM = "h1:lncDhTScoP9l+2rrcUF/n8keicbZrXykOXxRKn3jCyM="
 QUIC_YUE7_SUM = "h1:4zJenAN9NmjMZ9lGBev3cEkAT4IZzxVR2BvQjWM/S0M="
+QUIC_YUE8_SUM = "h1:R3EsTgpiqqW8EJvyiUYP/Eve3G2ppJZF0icf3wFX/kU="
+QUIC_YUE9_SUM = "h1:K+H8GIQNSsAXeVupzYnFZkG/zZXrxkpoM/tmpsduDu8="
 VALIDSIG = (
     r"grep -Eq '^\[GNUPG:\] VALIDSIG CEF96E9A4ECB741C78329CA3FE2659E6AC769954 "
     r".* D9D3C6E59E7465BD07C2177142239A996FDA9F55$' "
@@ -39,8 +45,8 @@ ADMISSION_MARKERS = (
     "on:\n  workflow_dispatch:\n",
     "permissions:\n  contents: read\n",
     "if: github.repository == 'onesyue/yueto-ci' && github.ref == 'refs/heads/master'",
-    f"repository: onesyue/hysteria\n          ref: {HYSTERIA_2141_YUE4_SHA}\n          token: ${{{{ secrets.YUETO_CI_PAT }}}}\n",
-    f"repository: onesyue/quic-go\n          ref: {QUIC_YUE7_SHA}\n          token: ${{{{ secrets.YUETO_CI_PAT }}}}\n",
+    f"repository: onesyue/hysteria\n          ref: {HYSTERIA_2141_YUE6_SHA}\n          token: ${{{{ secrets.YUETO_CI_PAT }}}}\n",
+    f"repository: onesyue/quic-go\n          ref: {QUIC_YUE9_SHA}\n          token: ${{{{ secrets.YUETO_CI_PAT }}}}\n",
     "gpg --batch --import policy/policy/yueops-owner.gpg",
     "HYSTERIA_VERSION: ${{ steps.reviewed.outputs.version }}",
     "HYSTERIA_REVISION: ${{ steps.reviewed.outputs.revision }}",
@@ -97,10 +103,17 @@ class Hy2ProbeAdmissionTests(unittest.TestCase):
         workflow = yaml.load(self.workflow, Loader=yaml.BaseLoader)
         field = workflow["on"]["workflow_dispatch"]["inputs"]["probe_version"]
         self.assertEqual(field["type"], "choice")
-        self.assertEqual(field["default"], "v2.14.1-yue.4")
+        self.assertEqual(field["default"], "v2.14.1-yue.6")
         self.assertEqual(
             field["options"],
-            ["v2.14.0-yue.1", "v2.14.0-yue.2", "v2.14.1-yue.3", "v2.14.1-yue.4"],
+            [
+                "v2.14.0-yue.1",
+                "v2.14.0-yue.2",
+                "v2.14.1-yue.3",
+                "v2.14.1-yue.4",
+                "v2.14.1-yue.5",
+                "v2.14.1-yue.6",
+            ],
         )
         steps = workflow["jobs"]["build"]["steps"]
         selector = next(step for step in steps if step.get("id") == "reviewed")
@@ -119,15 +132,17 @@ class Hy2ProbeAdmissionTests(unittest.TestCase):
         self.assertNotIn("create-github-app-token", self.workflow)
         self.assertNotIn("YUETO_CI_APP_", self.workflow)
         cases = {
-            "": ("v2.14.1-yue.4", HYSTERIA_2141_YUE4_SHA, "v0.65.1-yue.7", QUIC_YUE7_SHA, QUIC_YUE7_SUM),
+            "": ("v2.14.1-yue.6", HYSTERIA_2141_YUE6_SHA, "v0.65.1-yue.9", QUIC_YUE9_SHA, QUIC_YUE9_SUM),
             "v2.14.0-yue.1": ("v2.14.0-yue.1", HYSTERIA_SHA, "v0.65.1-yue.1", QUIC_YUE1_SHA, QUIC_YUE1_SUM),
             "v2.14.0-yue.2": ("v2.14.0-yue.2", SUCCESSOR_SHA, "v0.65.1-yue.1", QUIC_YUE1_SHA, QUIC_YUE1_SUM),
             "v2.14.1-yue.3": ("v2.14.1-yue.3", HYSTERIA_2141_YUE3_SHA, "v0.65.1-yue.6", QUIC_YUE6_SHA, QUIC_YUE6_SUM),
             "v2.14.1-yue.4": ("v2.14.1-yue.4", HYSTERIA_2141_YUE4_SHA, "v0.65.1-yue.7", QUIC_YUE7_SHA, QUIC_YUE7_SUM),
+            "v2.14.1-yue.5": ("v2.14.1-yue.5", HYSTERIA_2141_YUE5_SHA, "v0.65.1-yue.8", QUIC_YUE8_SHA, QUIC_YUE8_SUM),
+            "v2.14.1-yue.6": ("v2.14.1-yue.6", HYSTERIA_2141_YUE6_SHA, "v0.65.1-yue.9", QUIC_YUE9_SHA, QUIC_YUE9_SUM),
             "master": None,
             SUCCESSOR_SHA: None,
             "v2.14.0-yue.3": None,
-            "v2.14.1-yue.5": None,
+            "v2.14.1-yue.7": None,
             "v2.14.0-yue.2\nrevision=other": None,
         }
         for requested, expected in cases.items():
