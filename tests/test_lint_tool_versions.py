@@ -155,7 +155,8 @@ chmod +x "$GOBIN/govulncheck"
                     self.assertTrue((self.dest / 'golangci-lint').exists())
                     self.assertTrue((self.dest / 'govulncheck').exists())
                 if consumer == 'squawk':
-                    self.assertIn('--pg-version=15.0', self.log())
+                    self.assertIn('--pg-version=18.0', self.log())
+                    self.assertNotIn('require-timeout-settings', self.log())
                     self.assertIn('fixture.sql', self.log())
 
     def test_bad_digest_transport_and_binary_version_fail(self) -> None:

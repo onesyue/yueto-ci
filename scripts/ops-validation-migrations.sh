@@ -7,9 +7,9 @@ unset LINT_TOOL_VERSIONS_READY
 source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/lint-tool-versions.sh"
 [ "${LINT_TOOL_VERSIONS_READY:-}" = 1 ] || { echo 'missing lint tool version authority' >&2; exit 2; }
 squawk_flags=(
-  --pg-version=15.0
+  --pg-version=18.0
   --assume-in-transaction
-  "--exclude=prefer-robust-stmts,prefer-text-field,prefer-identity,require-timeout-settings"
+  "--exclude=prefer-robust-stmts,prefer-text-field,prefer-identity"
 )
 # Write first, then read: process substitution would hide a failed
 # range selector and turn an invalid base into a green empty scan.
