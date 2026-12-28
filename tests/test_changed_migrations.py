@@ -361,6 +361,19 @@ class ChangedMigrationsTest(unittest.TestCase):
         self.assertEqual(result.stdout, b"")
         self.assertIn(b"0 changed", result.stderr)
 
+    def test_historical_add_sticker_and_post_deploy_baseline_do_not_block_new_migration(self):
+        self.write("telegram-bot/yue/migrations/add_sticker_tables.sql", "SELECT 1;\n")
+        self.write("telegram-bot/yue/migrations/310_kb_help_center_sync.sql", "SELECT 310;\n")
+        self.write("telegram-bot/yue/migrations/post-deploy/308_retire_account_backup_tables.sql", "SELECT 308;\n")
+        base = self.commit()
+        added = "telegram-bot/yue/migrations/311_deprecate_retired_kb_contradictions.sql"
+        self.write(added, "UPDATE kb_documents SET active = false WHERE id = 10;\n")
+        self.commit()
+        result = self.select(base)
+        self.assertEqual((result.returncode, result.stdout), (0, added.encode() + b"\0"), result.stderr)
+        plan = json.loads(self.select(base, "--json").stdout)
+        self.assertEqual((plan["ok"], plan["risk"], plan["count"], plan["diagnostics"]), (True, "pass", 1, []))
+
     def test_workflow_invokes_selector_before_reading_output(self):
         workflow = workflow_text()
         sql = workflow.split("- name: Lint changed YueOps SQL migrations", 1)[1].split("\n  build:", 1)[0]

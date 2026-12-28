@@ -25,6 +25,8 @@ from datetime import datetime
 from pathlib import Path
 
 SQL_PREFIX = "telegram-bot/yue/migrations/"
+POST_DEPLOY_PREFIX = SQL_PREFIX + "post-deploy/"
+LEGACY_BASELINE_SQL = frozenset({SQL_PREFIX + "add_sticker_tables.sql"})
 # Include case variants in the diff so that .SQL cannot silently bypass validation.
 SQL_PATH = SQL_PREFIX + "*.[sS][qQ][lL]"
 SQL_NAME = re.compile(r"([0-9]+)_[^\W_][\w-]*\.sql")
@@ -217,12 +219,24 @@ def parsed_sql(content: bytes) -> list[dict]:
         raise MigrationError("diff", message) from exc
 
 
+def _is_exempt_historical_baseline_sql(path: str) -> bool:
+    if path in LEGACY_BASELINE_SQL:
+        return True
+    if path.startswith(POST_DEPLOY_PREFIX):
+        return bool(SQL_NAME.fullmatch(path.removeprefix(POST_DEPLOY_PREFIX)))
+    return False
+
+
 def baseline_sql(repo: Path, base: str, *, offline=False) -> list[str]:
     raw = git(repo, "ls-tree", "-r", "-z", "--name-only", base, "--", SQL_PREFIX, offline=offline)
     if raw and not raw.endswith(b"\0"):
         raise MigrationError("diff", "malformed migration baseline")
     paths = raw.decode().split("\0") if raw else []
-    return [path for path in paths if path.lower().endswith(".sql")]
+    return [
+        path
+        for path in paths
+        if path.lower().endswith(".sql") and not _is_exempt_historical_baseline_sql(path)
+    ]
 
 
 def migration_risks(repo: Path, base: str, paths: dict[str, str], *, offline=False) -> list[dict]:
