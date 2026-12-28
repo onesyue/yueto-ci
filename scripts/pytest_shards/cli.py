@@ -525,7 +525,24 @@ def join(value, evidence, validation_result, expected_sha, source=None, role_art
                 "release_acceptance": not bool(value.get("validation_only", False)),
                 "admission_sha256": value["admission_sha256"],
                 "sharded_corpus_evaluated": False}
-    require(validation_result == "success", "selected validation matrix did not succeed")
+    if validation_result != "success":
+        failed_roles = sorted(
+            role
+            for role, row in (role_artifacts or {}).items()
+            if isinstance(row, dict)
+            and row.get("job_conclusion") not in (None, "success")
+        )
+        detail = (
+            " ("
+            + ", ".join(
+                f"{role}={role_artifacts[role].get('job_conclusion')}"
+                for role in failed_roles
+            )
+            + ")"
+            if failed_roles
+            else ""
+        )
+        require(False, "selected validation matrix did not succeed" + detail)
     if value["mode"] != "sharded":
         return {"schema": 1, "status": "VALIDATION_MATRIX_COMPLETE",
                 "mode": value["mode"], "admission_sha256": value["admission_sha256"],

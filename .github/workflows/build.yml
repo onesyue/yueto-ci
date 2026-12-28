@@ -523,6 +523,17 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Preflight pure-stdlib Ops inventory
+        if: steps.plan.outputs.ops_source != '' && github.event.inputs.runner != 'yue-local-release'
+        env:
+          OPS_SOURCE: ${{ steps.plan.outputs.ops_source }}
+        run: |
+          set -euo pipefail
+          if [ -f .ops-shard-source/scripts/generate-ops-inventory.py ] && [ ! -L .ops-shard-source/scripts/generate-ops-inventory.py ]; then
+            python3 -c 'import os, sys; sys.path.insert(0, "scripts"); import source_evidence; source_evidence.verify_signed_commit(".ops-shard-source", os.environ["OPS_SOURCE"])'
+            (cd .ops-shard-source && python3 scripts/generate-ops-inventory.py --check)
+          fi
+
       - name: Fetch the default branch for admission
         if: steps.plan.outputs.ops_source != '' && github.event.inputs.runner != 'yue-local-release'
         env:
@@ -1660,6 +1671,7 @@ jobs:
         env:
           BUILDS: ${{ needs.plan.outputs.matrix }}
           SELECTION: ${{ needs.plan.outputs.ops_selection_matrix }}
+          VALIDATION_RESULT: ${{ !inputs.validation_only && needs.plan.outputs.ops_mode != 'none' && steps.service_checks.outputs.ops_result || needs.validate.result }}
           GH_TOKEN: ${{ github.token }}
           ADMISSION_SHA256: ${{ needs.plan.outputs.admission_sha256 }}
           YUETO_HANDOFF_ATTEMPT: ${{ needs.plan.outputs.admission_attempt }}
@@ -1671,7 +1683,7 @@ jobs:
             "$RUNNER_TEMP/validation-jobs.json" "$RUNNER_TEMP/run-artifacts.json" \
             "$RUNNER_TEMP/ops-role-artifacts.json" >> "$GITHUB_OUTPUT"
       - name: Download all current Ops role evidence
-        if: needs.plan.outputs.evidence_run == '' && needs.plan.outputs.ops_mode == 'sharded'
+        if: needs.plan.outputs.evidence_run == '' && needs.plan.outputs.ops_mode == 'sharded' && steps.shard_artifacts.outputs.ids != ''
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           artifact-ids: ${{ steps.shard_artifacts.outputs.ids }}

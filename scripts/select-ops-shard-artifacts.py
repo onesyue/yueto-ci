@@ -20,14 +20,50 @@ def main():
     )
     jobs = [row for page in read_json(jobs_path) for row in page["jobs"]]
     artifacts = [row for page in read_json(artifacts_path) for row in page["artifacts"]]
-    builds = json.loads(os.environ["BUILDS"]) or json.loads(os.environ["SELECTION"])
+    validation_only = (
+        admission.get("validation_only") is True
+        or os.environ.get("VALIDATION_ONLY", "").strip().lower() == "true"
+    )
+    builds = (
+        []
+        if validation_only
+        else (
+            json.loads(os.environ["BUILDS"])
+            or json.loads(os.environ.get("SELECTION", "[]"))
+        )
+    )
+    validation_result = os.environ.get("VALIDATION_RESULT", "success")
     selected = select(
-        admission, jobs, artifacts, int(os.environ["GITHUB_RUN_ATTEMPT"]), builds
+        admission,
+        jobs,
+        artifacts,
+        int(os.environ["GITHUB_RUN_ATTEMPT"]),
+        builds,
+        validation_result=validation_result,
+        validation_only=validation_only,
     )
     with output.open("x") as handle:
         json.dump(selected, handle, sort_keys=True)
-    print("ids=" + ",".join(str(row["artifact_id"]) for row in selected.values()))
+    ids = [
+        str(row["artifact_id"])
+        for row in selected.values()
+        if row["artifact_id"] is not None
+    ]
+    print("ids=" + ",".join(ids))
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (ValueError, OSError, KeyError, TypeError) as error:
+        print(
+            json.dumps(
+                {
+                    "status": "REJECTED",
+                    "release_acceptance": False,
+                    "problem": str(error),
+                }
+            ),
+            file=sys.stderr,
+        )
+        raise SystemExit(1) from None
