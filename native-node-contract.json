@@ -1,6 +1,6 @@
 {
   "version": 9,
-  "schema_floor": 185,
+  "schema_floor": 200,
   "layout": {
     "node-1": {
       "inventory_type": "hy2",
