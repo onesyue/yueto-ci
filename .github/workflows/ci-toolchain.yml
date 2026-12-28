@@ -22,7 +22,6 @@ on:
 
 permissions:
   contents: read
-  packages: write
 
 env:
   # Job timeout-minutes cannot read workflow env. The image job keeps this
@@ -37,6 +36,9 @@ jobs:
   image:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write # push ghcr.io/onesyue/yueops-ci-toolchain image
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

@@ -1226,8 +1226,11 @@ class BuildPolicyTest(unittest.TestCase):
             for line in toolchain.splitlines()
             if not line.lstrip().startswith("#")
         )
+        toolchain_top = toolchain.split("\npermissions:\n", 1)[1].split("\n\n", 1)[0]
+        self.assertIn("  contents: read", toolchain_top)
+        self.assertNotIn("packages: write", toolchain_top)
         self.assertIn(
-            "permissions:\n  contents: read\n  packages: write",
+            "    permissions:\n      contents: read\n      packages: write",
             toolchain,
         )
         self.assertIn("context: .\n          file: images/yueops-ci-toolchain/Dockerfile", toolchain_code)
@@ -1315,9 +1318,14 @@ class BuildPolicyTest(unittest.TestCase):
             for line in master_validate.splitlines()
             if not line.lstrip().startswith("#")
         )
-        self.assertIn("permissions:\n  contents: read", master_validate)
-        self.assertIn("  actions: write", master_validate)
-        self.assertIn("  packages: read", master_validate)
+        mv_top = master_validate.split("\npermissions:\n", 1)[1].split("\n\n", 1)[0]
+        self.assertIn("  contents: read", mv_top)
+        self.assertIn("  packages: read", mv_top)
+        self.assertNotIn("actions: write", mv_top)
+        self.assertIn(
+            "    permissions:\n      contents: read\n      actions: write",
+            master_validate,
+        )
         self.assertIn("validation_only=true", master_validate_code)
         self.assertIn("promote=false", master_validate_code)
         self.assertIn("python3 scripts/flake-ledger.py", master_validate_code)
