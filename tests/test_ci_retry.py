@@ -83,6 +83,10 @@ exit 22
             "attestation denied\nTLS handshake timeout",
             "none of the expected identities matched\nHTTP 503",
             "x509: certificate signed by unknown authority",
+            "checksum mismatch\nTLS handshake timeout",
+            "sha256sum: WARNING: 1 computed checksum did NOT match\nartifact: FAILED\nHTTP 503",
+            "AssertionError: expected digest\nTLS handshake timeout",
+            "FAILED tests/test_check_policy_entry.py::test_x\nHTTP 502 Bad Gateway",
         ):
             for command in ("keyless_cosign sign image", "keyless_cosign attest image",
                             "verify_cosign verify image", "verify_cosign verify-attestation image"):

@@ -193,9 +193,20 @@ def run_policy_tests(
     if workers is None:
         workers = os.cpu_count() or 1
     workers = max(1, min(int(workers), len(names)))
+    schedule = list(names)
+    if len(schedule) > 4:
+        def _target_weight(item: str) -> tuple[int, str]:
+            path = cwd / item if item.endswith(".py") else directory / f"{item}.py"
+            try:
+                size = path.stat().st_size
+            except OSError:
+                size = 0
+            return (-size, item)
+
+        schedule.sort(key=_target_weight)
     failures = 0
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = [pool.submit(_run_module, directory, cwd, name) for name in names]
+        futures = [pool.submit(_run_module, directory, cwd, name) for name in schedule]
         for future in as_completed(futures):
             name, code, output, seconds = future.result()
             if timings is not None:

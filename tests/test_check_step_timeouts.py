@@ -29,6 +29,11 @@ class StepTimeoutTests(unittest.TestCase):
             return subprocess.run([sys.executable, str(CHECKER), str(path)],
                                   text=True, capture_output=True, timeout=10, check=False)
 
+    def test_live_build_workflow_passes_step_timeout_guard(self):
+        result = subprocess.run([sys.executable, str(CHECKER), "--json"],
+                                text=True, capture_output=True, timeout=10, check=False)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_removed_board_budget_names_the_step(self):
         race = next(deepcopy(step) for step in self.workflow["jobs"]["validate"]["steps"]
                     if step.get("name") == BOARD_RACE)

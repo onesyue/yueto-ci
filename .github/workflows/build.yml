@@ -82,6 +82,23 @@ env:
   # Healthy sharded pytest steps finish in under 11 minutes; a hang used to
   # keep its runner for 120 and starved every queued premerge (2026-11-26).
   OPS_PYTEST_STEP_TIMEOUT_MINUTES: "25"
+  TOOLCHAIN_BUILD_STEP_TIMEOUT_MINUTES: "35"
+  TOOLCHAIN_SELFCHECK_STEP_TIMEOUT_MINUTES: "10"
+  NODE_TEST_STEP_TIMEOUT_MINUTES: "30"
+  BOARD_QUALITY_STEP_TIMEOUT_MINUTES: "30"
+  BOARD_TEST_STEP_TIMEOUT_MINUTES: "45"
+  BOARD_PG_STEP_TIMEOUT_MINUTES: "40"
+  BOARD_PG_CLEAN_STEP_TIMEOUT_MINUTES: "25"
+  BOARD_MIGRATION_STEP_TIMEOUT_MINUTES: "45"
+  BOARD_FRONTEND_STEP_TIMEOUT_MINUTES: "25"
+  BOARD_E2E_STEP_TIMEOUT_MINUTES: "45"
+  OPS_BACKEND_STEP_TIMEOUT_MINUTES: "45"
+  OPS_OBLIGATIONS_STEP_TIMEOUT_MINUTES: "30"
+  OPS_FRONTEND_STEP_TIMEOUT_MINUTES: "20"
+  OPS_MINIAPP_STEP_TIMEOUT_MINUTES: "20"
+  OPS_NODE_TEST_STEP_TIMEOUT_MINUTES: "15"
+  UI_STATIC_STEP_TIMEOUT_MINUTES: "20"
+  IMAGE_BUILD_STEP_TIMEOUT_MINUTES: "90"
 
 # One queue per (target, source ref) shared across validate-only, build, and
 # promote runs. A promote=true dispatch for a SHA already running validation_only
@@ -158,6 +175,7 @@ jobs:
 
       - name: Build and push the toolchain image
         id: image
+        timeout-minutes: ${{ fromJSON(env.TOOLCHAIN_BUILD_STEP_TIMEOUT_MINUTES) }}
         uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
         with:
           context: .
@@ -192,6 +210,7 @@ jobs:
           printf 'toolchain image ghcr.io/onesyue/yueops-ci-toolchain@%s\n' "$DIGEST"
 
       - name: Self-check initdb and sing-box
+        timeout-minutes: ${{ fromJSON(env.TOOLCHAIN_SELFCHECK_STEP_TIMEOUT_MINUTES) }}
         run: |
           set -euo pipefail
           image="ghcr.io/onesyue/yueops-ci-toolchain:${GITHUB_SHA}"
@@ -1272,6 +1291,7 @@ jobs:
       # so -mod=vendor needs no module download and no private-fork access.
       - name: Validate yue-node
         if: matrix.validation == 'yue-node'
+        timeout-minutes: ${{ fromJSON(env.NODE_TEST_STEP_TIMEOUT_MINUTES) }}
         env:
           CGO_ENABLED: '1'
           GOFLAGS: -mod=vendor
@@ -1289,12 +1309,14 @@ jobs:
 
       - name: Validate YueBoard backend quality gates
         if: matrix.validation == 'yueboard' && matrix.board_role == 'quality'
+        timeout-minutes: ${{ fromJSON(env.BOARD_QUALITY_STEP_TIMEOUT_MINUTES) }}
         run: |
           bash .ci-policy/scripts/board-validation.sh quality \
             "$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE/.ci-policy" "$RUNNER_TEMP"
 
       - name: Validate YueBoard race
         if: matrix.validation == 'yueboard' && matrix.board_role == 'race'
+        timeout-minutes: ${{ fromJSON(env.BOARD_TEST_STEP_TIMEOUT_MINUTES) }}
         env:
           CGO_ENABLED: '1'
         run: |
@@ -1309,6 +1331,7 @@ jobs:
 
       - name: Validate YueBoard PostgreSQL integration
         if: matrix.validation == 'yueboard' && matrix.board_role == 'postgres'
+        timeout-minutes: ${{ fromJSON(env.BOARD_PG_STEP_TIMEOUT_MINUTES) }}
         env:
           YUEBOARD_TEST_DATABASE_URL: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.runner == 'yue-local-release' && 'postgres://postgres:ci@postgres:5432/yueboard_test' || 'postgres://postgres:ci@postgres:5432/yueboard_test' }}
           YUEBOARD_TRAFFIC_TEST_DATABASE_URL: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.runner == 'yue-local-release' && 'postgres://postgres:ci@postgres:5432/yueboard_test' || 'postgres://postgres:ci@postgres:5432/yueboard_test' }}
@@ -1340,6 +1363,7 @@ jobs:
 
       - name: Validate YueBoard clean PostgreSQL lifecycle
         if: matrix.validation == 'yueboard' && matrix.board_role == 'postgres'
+        timeout-minutes: ${{ fromJSON(env.BOARD_PG_CLEAN_STEP_TIMEOUT_MINUTES) }}
         env:
           YUEBOARD_ADMIN_DATABASE_URL: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.runner == 'yue-local-release' && 'postgres://postgres:ci@postgres:5432/postgres' || 'postgres://postgres:ci@postgres:5432/postgres' }}
           CLEAN_PG_DSN: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.runner == 'yue-local-release' && 'postgres://postgres:ci@postgres:5432/yueboard_clean_gate' || 'postgres://postgres:ci@postgres:5432/yueboard_clean_gate' }}
@@ -1351,6 +1375,7 @@ jobs:
 
       - name: Validate YueBoard PostgreSQL module and migration integration
         if: matrix.validation == 'yueboard' && matrix.board_role == 'migration'
+        timeout-minutes: ${{ fromJSON(env.BOARD_MIGRATION_STEP_TIMEOUT_MINUTES) }}
         env:
           YUEBOARD_TEST_DATABASE_URL: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.runner == 'yue-local-release' && 'postgres://postgres:ci@postgres:5432/yueboard_test' || 'postgres://postgres:ci@postgres:5432/yueboard_test' }}
           YUEBOARD_TRAFFIC_TEST_DATABASE_URL: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.runner == 'yue-local-release' && 'postgres://postgres:ci@postgres:5432/yueboard_test' || 'postgres://postgres:ci@postgres:5432/yueboard_test' }}
@@ -1400,6 +1425,7 @@ jobs:
       - name: Validate yueboard frontends
         id: board_frontend
         if: matrix.validation == 'yueboard' && (matrix.board_role == 'frontends' || matrix.board_role == 'components' || matrix.board_role == 'e2e')
+        timeout-minutes: ${{ fromJSON(env.BOARD_FRONTEND_STEP_TIMEOUT_MINUTES) }}
         run: |
           "$YUE_CI_PYTHON" .ci-policy/scripts/board-validation-output.py ${{ matrix.board_role }} \
             "$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE/.ci-policy" "$RUNNER_TEMP" --frontend-phase prepare
@@ -1407,12 +1433,14 @@ jobs:
       # 的合法 commit）：新布局下缺任何一个入口都是 FATAL，不是跳过；旧布局整段不适用。
       - name: Validate YueBoard frontend lint
         if: matrix.validation == 'yueboard' && matrix.board_role == 'frontends' && steps.board_frontend.outputs.layout == 'workspace'
+        timeout-minutes: ${{ fromJSON(env.BOARD_FRONTEND_STEP_TIMEOUT_MINUTES) }}
         run: |
           "$YUE_CI_PYTHON" .ci-policy/scripts/board-validation-output.py frontends \
             "$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE/.ci-policy" "$RUNNER_TEMP" --frontend-phase lint
 
       - name: Validate YueBoard component tests
         if: matrix.validation == 'yueboard' && matrix.board_role == 'components' && steps.board_frontend.outputs.layout == 'workspace'
+        timeout-minutes: ${{ fromJSON(env.BOARD_FRONTEND_STEP_TIMEOUT_MINUTES) }}
         run: |
           "$YUE_CI_PYTHON" .ci-policy/scripts/board-validation-output.py components \
             "$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE/.ci-policy" "$RUNNER_TEMP" --frontend-phase test
@@ -1422,6 +1450,7 @@ jobs:
       - name: Validate YueBoard end-to-end suite
         id: board_e2e
         if: matrix.validation == 'yueboard' && matrix.board_role == 'e2e' && steps.board_frontend.outputs.layout == 'workspace'
+        timeout-minutes: ${{ fromJSON(env.BOARD_E2E_STEP_TIMEOUT_MINUTES) }}
         env:
           YUEBOARD_ADMIN_DATABASE_URL: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.runner == 'yue-local-release' && 'postgres://postgres:ci@127.0.0.1:55434/postgres' || 'postgres://postgres:ci@127.0.0.1:5432/postgres' }}
           YUEBOARD_E2E_DATABASE_URL: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.runner == 'yue-local-release' && 'postgres://postgres:ci@127.0.0.1:55434/yueboard_e2e?sslmode=disable' || 'postgres://postgres:ci@127.0.0.1:5432/yueboard_e2e?sslmode=disable' }}
@@ -1444,6 +1473,7 @@ jobs:
 
       - name: Validate YueBoard responsive and design contracts
         if: matrix.validation == 'yueboard' && matrix.board_role == 'frontends'
+        timeout-minutes: ${{ fromJSON(env.BOARD_FRONTEND_STEP_TIMEOUT_MINUTES) }}
         run: |
           "$YUE_CI_PYTHON" .ci-policy/scripts/board-validation-output.py frontends \
             "$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE/.ci-policy" "$RUNNER_TEMP" --frontend-phase design
@@ -1490,6 +1520,7 @@ jobs:
 
       - name: Validate yueops backend
         if: matrix.validation == 'yueops' && (matrix.ops_role == 'native' || matrix.ops_role == 'legacy')
+        timeout-minutes: ${{ fromJSON(env.OPS_BACKEND_STEP_TIMEOUT_MINUTES) }}
         env:
           YUETO_SHARED_SELECTION: ${{ !inputs.validation_only && needs.plan.outputs.has_builds == 'true' && needs.plan.outputs.ops_selection_matrix || '[]' }}
           UV_PYTHON_DOWNLOADS: never
@@ -1518,6 +1549,7 @@ jobs:
 
       - name: Validate yueops PostgreSQL and systemd native obligations
         if: matrix.validation == 'yueops' && (matrix.ops_role == 'native' || matrix.ops_role == 'legacy')
+        timeout-minutes: ${{ fromJSON(env.OPS_OBLIGATIONS_STEP_TIMEOUT_MINUTES) }}
         env:
           YUEBOARD_MONEY_SCHEMA_FIXTURE: ${{ github.workspace }}/.ci-yueboard/test/fixtures/schema.sql
         run: |
@@ -1525,12 +1557,14 @@ jobs:
 
       - name: Validate yueops frontend
         if: matrix.validation == 'yueops' && (matrix.ops_role == 'native' || matrix.ops_role == 'legacy')
+        timeout-minutes: ${{ fromJSON(env.OPS_FRONTEND_STEP_TIMEOUT_MINUTES) }}
         working-directory: frontend
         run: |
           bash "$GITHUB_WORKSPACE/.ci-policy/scripts/ops-validation-frontend.sh"
 
       - name: Validate Yue mini app
         if: matrix.validation == 'yueops' && (matrix.ops_role == 'native' || matrix.ops_role == 'legacy')
+        timeout-minutes: ${{ fromJSON(env.OPS_MINIAPP_STEP_TIMEOUT_MINUTES) }}
         working-directory: telegram-bot/yue/miniapp
         run: |
           bash "$GITHUB_WORKSPACE/.ci-policy/scripts/ops-validation-miniapp.sh"
@@ -1540,6 +1574,7 @@ jobs:
       # a red one. Same lens as the rest of validate-yueops (TZ=UTC, Linux).
       - name: Run yueops node unit tests (Mini App, console, site)
         if: matrix.validation == 'yueops' && (matrix.ops_role == 'native' || matrix.ops_role == 'legacy')
+        timeout-minutes: ${{ fromJSON(env.OPS_NODE_TEST_STEP_TIMEOUT_MINUTES) }}
         run: |
           bash "$GITHUB_WORKSPACE/.ci-policy/scripts/ops-validation-node.sh"
 
@@ -1572,6 +1607,7 @@ jobs:
       # and "Validate yueboard frontends".
       - name: Validate UI static unit
         if: startsWith(matrix.validation, 'ui-')
+        timeout-minutes: ${{ fromJSON(env.UI_STATIC_STEP_TIMEOUT_MINUTES) }}
         env:
           UI_VALIDATION: ${{ matrix.validation }}
         run: |
@@ -2014,6 +2050,7 @@ jobs:
       - name: Build & push
         id: build
         if: steps.reuse.outputs.reuse != 'true'
+        timeout-minutes: ${{ fromJSON(env.IMAGE_BUILD_STEP_TIMEOUT_MINUTES) }}
         uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
         with:
           context: ${{ matrix.context }}

@@ -110,6 +110,7 @@ class TimingRunTest(unittest.TestCase):
             shutil.copy2(ROOT / "scripts" / name, scripts)
         (scripts / "check_flag_manifest.py").write_text("print('flag output')\n")
         (scripts / "check_workflow_security.py").write_text("print('workflow security output')\n")
+        (scripts / "check_step_timeouts.py").write_text("print('step timeouts output')\n")
         (self.root / "requirements-policy.txt").touch()
         workflows = self.root / ".github/workflows"
         workflows.mkdir(parents=True)
@@ -181,6 +182,7 @@ class TimingRunTest(unittest.TestCase):
                 "toolchain",
                 "flag-manifest",
                 "workflow-security",
+                "step-timeouts",
                 "policy-tests",
                 "python-syntax",
                 "shell-syntax",
@@ -189,7 +191,7 @@ class TimingRunTest(unittest.TestCase):
                 "test_pass",
             ],
         )
-        self.assertEqual([r["exit_code"] for r in rows], [0] * 7 + [7, 0])
+        self.assertEqual([r["exit_code"] for r in rows], [0] * 8 + [7, 0])
         self.assertTrue(all(0 <= r["duration_seconds"] <= report["elapsed_seconds"] for r in rows))
         self.assertEqual(len(report["slowest"]), 2)
         replay = self.invoke(sys.executable, PROFILER, "summary", path, "--json")
@@ -207,6 +209,7 @@ class TimingRunTest(unittest.TestCase):
                 ("toolchain", 0),
                 ("flag-manifest", 0),
                 ("workflow-security", 0),
+                ("step-timeouts", 0),
                 ("policy-tests", 1),
                 ("test_bad", 1),
                 ("test_pass", 0),
