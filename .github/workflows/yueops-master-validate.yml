@@ -3,7 +3,7 @@ name: Validate yueops master
 # Private yueops has no hosted Actions. Native + ordinary validate used to
 # run only inside the ship-time "Build & publish images" dispatch, so a large
 # pile of merges could stay red until the next official ship. This workflow
-# runs that same validation_only path against origin/master (nightly, and on
+# runs that same validation_only path against origin/master (hourly, and on
 # demand) so those reds show up at merge time rather than at ship time.
 #
 # It does not build, sign, or promote images. It never interrupts an in-flight
@@ -11,7 +11,6 @@ name: Validate yueops master
 # a pass.
 on:
   schedule:
-    - cron: '30 16 * * *' # 00:30 Asia/Singapore nightly catch-all
     - cron: '7 * * * *' # hourly; never re-dispatches a SHA that already ran (green, red or in flight)
   workflow_dispatch:
     inputs:

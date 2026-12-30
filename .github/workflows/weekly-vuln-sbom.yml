@@ -9,7 +9,7 @@ name: Weekly dependency vulnerability and SBOM report
 on:
   schedule:
     - cron: '17 3 * * *'
-    - cron: '17 3 * * 1'
+    - cron: '47 1 * * 1'
   workflow_dispatch:
 
 permissions:
@@ -24,7 +24,7 @@ concurrency:
 
 jobs:
   report:
-    if: github.event_name == 'workflow_dispatch' || github.event.schedule == '17 3 * * 1'
+    if: github.event_name == 'workflow_dispatch' || github.event.schedule == '47 1 * * 1'
     name: Scan first-party sources
     runs-on: ubuntu-24.04
     timeout-minutes: 90

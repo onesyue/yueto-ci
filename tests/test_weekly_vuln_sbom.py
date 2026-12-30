@@ -415,7 +415,7 @@ class WorkflowPolicyTest(unittest.TestCase):
         self.code = uncomment(self.text)
 
     def test_report_only_hosted_shape(self) -> None:
-        self.assertIn("cron: '17 3 * * 1'", self.text)
+        self.assertIn("cron: '47 1 * * 1'", self.text)
         self.assertIn("workflow_dispatch:", self.text)
         self.assertIn("permissions:\n  contents: read", self.code)
         self.assertIn("runs-on: ubuntu-24.04", self.code)

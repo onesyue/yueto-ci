@@ -2,6 +2,7 @@
 
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -126,7 +127,8 @@ class TimingRunTest(unittest.TestCase):
             'if [[ $1 == -version ]]; then echo "$ACTIONLINT_VERSION"; exit 0; fi\n'
             'echo "lint output"\nexit "${LINT_EXIT:-0}"\n'
         )
-        for name in ("shellcheck", "actionlint"):
+        (self.root / "python3").write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} "$@"\n')
+        for name in ("shellcheck", "actionlint", "python3"):
             (self.root / name).chmod(0o755)
         self.env = dict(
             os.environ,

@@ -301,4 +301,11 @@ class PlanYueopsMasterValidateTest(unittest.TestCase):
         self.assertIn("python3 scripts/flake-ledger.py", summary["run"])
         self.assertIn('cat "$ledger_dir/ledger.md" >> "$GITHUB_STEP_SUMMARY"', summary["run"])
 
+    def test_workflow_uses_single_hourly_schedule(self) -> None:
+        import yaml
+
+        document = yaml.safe_load((ROOT / ".github/workflows/yueops-master-validate.yml").read_text())
+        triggers = document.get("on") or document[True]
+        self.assertEqual(triggers["schedule"], [{"cron": "7 * * * *"}])
+
 

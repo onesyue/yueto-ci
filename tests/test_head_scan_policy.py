@@ -154,9 +154,12 @@ class WorkflowShapeTest(unittest.TestCase):
         self.assertEqual(jobs["report"]["timeout-minutes"], 90)
         self.assertIsInstance(jobs["head-scan"]["timeout-minutes"], int)
         self.assertIn("cron: '17 3 * * *'", text)
-        self.assertIn("cron: '17 3 * * 1'", text)
-        self.assertIn("17 3 * * 1", jobs["report"]["if"])
+        self.assertIn("cron: '47 1 * * 1'", text)
+        self.assertIn("47 1 * * 1", jobs["report"]["if"])
         self.assertIn("17 3 * * *", jobs["head-scan"]["if"])
+        triggers = document.get("on") or document[True]
+        schedules = [entry["cron"] for entry in triggers["schedule"]]
+        self.assertEqual(len({tuple(expr.split()[:2]) for expr in schedules}), len(schedules))
         self.assertNotIn("ref: master", code)
         self.assertEqual(set(re.findall(r"secrets\.([A-Z0-9_]+)", text)), {"YUETO_CI_PAT"})
         self.assertNotIn("aquasecurity/trivy-action@", text)
