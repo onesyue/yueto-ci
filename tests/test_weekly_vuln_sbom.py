@@ -368,6 +368,23 @@ class ReportOnlyScanTest(unittest.TestCase):
             SCAN.cmd_scan(args, runner=self.runner())
         self.assertIn("GOVULNCHECK_ZIP_SHA256", str(raised.exception))
 
+    def test_truncated_pnpm_package_manager_sha512_fails_closed(self) -> None:
+        pins = self.root / "scanner-tool-versions.sh"
+        pins.write_text(
+            re.sub(
+                r"^readonly PNPM_PACKAGE_MANAGER='pnpm@([^+]+)\+sha512\.[0-9a-f]{128}'",
+                r"readonly PNPM_PACKAGE_MANAGER='pnpm@\1+sha512." + ("a" * 119) + "'",
+                SCANNER_PINS.read_text(encoding="utf-8"),
+                flags=re.MULTILINE,
+            ),
+            encoding="utf-8",
+        )
+        args = self.args()
+        args.scanner_pins = str(pins)
+        with self.assertRaises(SCAN.ScanError) as raised:
+            SCAN.cmd_scan(args, runner=self.runner())
+        self.assertIn("PNPM_PACKAGE_MANAGER", str(raised.exception))
+
     def test_main_returns_two_on_infrastructure_failure(self) -> None:
         shutil.rmtree(self.sources / "yue-node")
         stderr = io.StringIO()
@@ -415,7 +432,7 @@ class WorkflowPolicyTest(unittest.TestCase):
         self.code = uncomment(self.text)
 
     def test_report_only_hosted_shape(self) -> None:
-        self.assertIn("cron: '17 3 * * 1'", self.text)
+        self.assertIn("cron: '11 0 * * 1'", self.text)
         self.assertIn("workflow_dispatch:", self.text)
         self.assertIn("permissions:\n  contents: read", self.code)
         self.assertIn("runs-on: ubuntu-24.04", self.code)

@@ -50,6 +50,7 @@ REQUIRED_PINS = (
     "PNPM_PACKAGE_MANAGER",
 )
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
+HEX128 = re.compile(r"^[0-9a-f]{128}$")
 REPO_NAME = re.compile(r"^[a-z][a-z0-9-]*$")
 FULL_SHA = re.compile(r"^[0-9a-f]{40}$")
 PIN_LINE = re.compile(r"^readonly ([A-Z0-9_]+)='([^']*)'$")
@@ -91,6 +92,10 @@ def require_pins(pins: dict[str, str]) -> None:
     for name in ("GOVULNCHECK_ZIP_SHA256", "DART_SDK_SHA256"):
         if HEX64.fullmatch(pins[name]) is None:
             raise ScanError(f"{name} is not 64 hex digits")
+    pnpm_prefix = f"pnpm@{pins['PNPM_VERSION']}+sha512."
+    pnpm_pm = pins["PNPM_PACKAGE_MANAGER"]
+    if not pnpm_pm.startswith(pnpm_prefix) or HEX128.fullmatch(pnpm_pm.removeprefix(pnpm_prefix)) is None:
+        raise ScanError("PNPM_PACKAGE_MANAGER must match pnpm@<PNPM_VERSION>+sha512.<128 hex>")
 
 
 def load_catalog(path: Path) -> dict:

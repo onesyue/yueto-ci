@@ -49,6 +49,7 @@
         "telegram-bot/yue/gambling/battle_pass.py",
         "telegram-bot/yue/gambling/chicken_box_shared.py",
         "telegram-bot/yue/gambling/config.py",
+        "telegram-bot/yue/gambling/rng.py",
         "telegram-bot/yue/help_links/",
         "telegram-bot/yue/help_links.g.json",
         "telegram-bot/yue/i18n/",

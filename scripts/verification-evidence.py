@@ -108,6 +108,7 @@ POST_VALIDATION_PATHS = frozenset({
     "scripts/run-policy-docker.sh",
     "scripts/run-policy-tests.py",
     "scripts/scan-yueto-ci-gitleaks.sh",
+    "scripts/scanner-tool-versions.sh",
     "scripts/select-existing-yueops-validate-run.py",
     "scripts/sign-release-blob.sh",
     "scripts/verify-promoted-supply-chain.sh",

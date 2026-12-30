@@ -146,7 +146,7 @@ class WeeklyScanDeadmanTest(unittest.TestCase):
         code = "\n".join(
             line for line in text.splitlines() if not line.lstrip().startswith("#")
         )
-        self.assertIn("cron: '17 4 * * *'", text)
+        self.assertIn("cron: '53 5 * * *'", text)
         self.assertIn("permissions:\n  contents: read\n  actions: read", code)
         self.assertIn("runs-on: ubuntu-24.04", code)
         self.assertIn("scripts/weekly_scan_deadman.py", code)

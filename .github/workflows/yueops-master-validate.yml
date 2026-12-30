@@ -11,7 +11,6 @@ name: Validate yueops master
 # a pass.
 on:
   schedule:
-    - cron: '30 16 * * *' # 00:30 Asia/Singapore nightly catch-all
     - cron: '7 * * * *' # hourly; never re-dispatches a SHA that already ran (green, red or in flight)
   workflow_dispatch:
     inputs:

@@ -74,3 +74,24 @@ class PolicyHelperFailureTests(unittest.TestCase):
             )
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertIn("invalid uv version authority", result.stderr)
+
+    def test_scanner_authority_rejects_truncated_pnpm_sha512(self):
+        text = (SCRIPTS / "scanner-tool-versions.sh").read_text()
+        drifted, replacements = re.subn(
+            r"^readonly PNPM_PACKAGE_MANAGER='pnpm@([^+]+)\+sha512\.[0-9a-f]{128}'",
+            r"readonly PNPM_PACKAGE_MANAGER='pnpm@\1+sha512." + ("a" * 119) + "'",
+            text,
+            flags=re.M,
+        )
+        self.assertEqual(replacements, 1)
+        with tempfile.TemporaryDirectory() as directory:
+            authority = Path(directory) / "scanner-tool-versions.sh"
+            authority.write_text(drifted)
+            result = self.run_command(
+                "bash", "-c",
+                'unset SCANNER_TOOL_VERSIONS_READY; source "$1"; rc=$?; '
+                'test -z "${SCANNER_TOOL_VERSIONS_READY:-}" || exit 99; exit "$rc"',
+                "--", str(authority),
+            )
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("invalid pnpm packageManager authority", result.stderr)

@@ -272,7 +272,13 @@ def changed_modules(root: Path) -> list[str]:
     paths = (git("diff", "--no-renames", "--name-only", "-z", revision) +
              git("ls-files", "--others", "--exclude-standard", "-z"))
     changed = {Path(os.fsdecode(path)) for path in paths.split(b"\0") if path}
-    names = {path.name for path in changed}
+    changed_dirs = {path.parent for path in changed}
+    changed_packages = {
+        path.parts[1]
+        for path in changed
+        if len(path.parts) >= 3 and path.parts[0] == "scripts"
+    }
+    names = {path.name for path in changed} | changed_packages
     selected = {"test_check_policy_entry"}
     for module in (root / "tests").glob("test_*.py"):
         if module.relative_to(root) in changed:
@@ -283,7 +289,7 @@ def changed_modules(root: Path) -> list[str]:
             selected.add(module.stem)
     for rel in discovered_script_tests(root):
         script_test = root / rel
-        if Path(rel) in changed or script_test.parent.name in names:
+        if Path(rel) in changed or Path(rel).parent in changed_dirs:
             selected.add(rel)
             continue
         source = script_test.read_text(encoding="utf-8")

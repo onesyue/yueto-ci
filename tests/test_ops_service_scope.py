@@ -519,6 +519,10 @@ class OpsServiceScopeTest(unittest.TestCase):
             scope._path_scope(["scripts/ai-eval-regression.py"], manifest),
             (["checkin-api", "yue-bot"], False),
         )
+        self.assertEqual(
+            scope._path_scope(["telegram-bot/yue/gambling/rng.py"], manifest),
+            (["checkin-api", "yue-bot"], False),
+        )
         self.assertEqual(scope._path_scope(["scripts/cn-admission.py"], manifest), (["yueops-web"], False))
         self.assertEqual(scope._path_scope(["scripts/ONEOFF-ARCHIVE-INDEX.json"], manifest), ([], False))
 

@@ -90,6 +90,19 @@ def _seed(directory: Path) -> tuple[Path, Path, str]:
     return root, repo, sha
 
 
+def _commit_present(repo: Path, sha: str) -> bool:
+    if not repo.is_dir():
+        return False
+    probe = subprocess.run(
+        ["git", "-C", str(repo), "cat-file", "-e", f"{sha}^{{commit}}"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=15,
+        check=False,
+    )
+    return probe.returncode == 0
+
+
 def test_public_copy_matches_the_named_yueops_sha() -> None:
     result = _run(["--check"])
     assert result.returncode == 0, result.stderr
@@ -102,9 +115,20 @@ def test_public_copy_matches_the_named_yueops_sha() -> None:
         row for row in pin["copies"] if row["source"] == "scripts/alert-chain-deadman-check.py"
     )
     assert checker["sha256"] == contract["canonical"]["checker_sha256"]
-    if YUEOPS.is_dir():
+    if _commit_present(YUEOPS, pin["sha"]):
         live = _run(["--check", "--repo", str(YUEOPS)])
         assert live.returncode == 0, live.stderr
+
+
+def test_commit_present_guards_against_shallow_or_nongit_sibling_checkouts() -> None:
+    with tempfile.TemporaryDirectory() as directory:
+        root, repo, sha = _seed(Path(directory))
+        assert _commit_present(repo, sha)
+        assert not _commit_present(repo, "0" * 40)
+        empty = Path(directory) / "not-a-git-repo"
+        empty.mkdir()
+        assert not _commit_present(empty, sha)
+        assert not _commit_present(root / "missing", sha)
 
 
 def test_hand_edited_copy_fails_check() -> None:

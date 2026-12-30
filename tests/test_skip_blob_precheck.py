@@ -80,9 +80,11 @@ def _git(repo, *args, input_text=None):
         ["git", "-C", str(repo), *args], input=input_text, text=True, env=env).strip()
 
 
-def _object_present(revision):
+def _object_present(revision, repo=ROOT):
+    if not Path(repo).is_dir():
+        return False
     completed = subprocess.run(
-        ["git", "-C", str(ROOT), "cat-file", "-e", revision],
+        ["git", "-C", str(repo), "cat-file", "-e", revision],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
     return completed.returncode == 0
 
@@ -278,6 +280,8 @@ class SkipBlobPrecheck(unittest.TestCase):
     def test_replay_historical_pairs_are_not_blob_rejections(self):
         if not OPS_CHECKOUT.is_dir():
             self.skipTest("local yueops checkout is not present")
+        if not _object_present(OPS_REV, OPS_CHECKOUT):
+            self.skipTest("historical yueops commit is not in this clone")
         if not (_object_present(REJECTED_CI) and _object_present(ACCEPTED_CI)):
             self.skipTest("historical yueto-ci commits are not in this clone")
         for revision in (REJECTED_CI, ACCEPTED_CI):
@@ -285,6 +289,18 @@ class SkipBlobPrecheck(unittest.TestCase):
                 result = self._command(OPS_CHECKOUT, OPS_REV, revision)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout.strip(), "skip-blob-precheck ok")
+
+    def test_object_present_rejects_nongit_or_missing_commit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            non_git = root / "empty"
+            non_git.mkdir()
+            self.assertFalse(_object_present(OPS_REV, non_git))
+            repo = root / "repo"
+            repo.mkdir()
+            sha = _ops_commit(repo, {RESTORE: RESTORE_SOURCE})
+            self.assertTrue(_object_present(sha, repo))
+            self.assertFalse(_object_present("0" * 40, repo))
 
     def test_ops_commit_evidence_accepts_only_the_sealed_restore_blob(self):
         with tempfile.TemporaryDirectory() as directory:

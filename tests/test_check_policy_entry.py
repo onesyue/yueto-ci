@@ -121,6 +121,28 @@ class PolicyEntryTest(unittest.TestCase):
         self.assertEqual(runner.changed_modules(self.root),
                          ["test_check_policy_entry", "test_new", "test_staged", "test_tool"])
 
+        pkg = self.root / "scripts" / "demo_pkg"
+        pkg.mkdir(parents=True)
+        (pkg / "helper.py").write_text("VALUE = 1\n", encoding="utf-8")
+        (pkg / "test_helper.py").write_text(
+            "from demo_pkg import helper\ndef test_ok(): assert helper.VALUE == 1\n",
+            encoding="utf-8",
+        )
+        (tests / "test_pkg_consumer.py").write_text("# imports demo_pkg\n", encoding="utf-8")
+        git("add", "scripts/demo_pkg/helper.py", "scripts/demo_pkg/test_helper.py", "tests/test_pkg_consumer.py")
+        commit()
+        git("update-ref", "refs/remotes/origin/master", "HEAD")
+        (pkg / "helper.py").write_text("VALUE = 2\n", encoding="utf-8")
+        self.assertEqual(
+            runner.changed_modules(self.root),
+            [
+                "scripts/demo_pkg/test_helper.py",
+                "test_check_policy_entry",
+                "test_new",
+                "test_pkg_consumer",
+            ],
+        )
+
 
 def official_compileall_body(entry: str) -> str:
     lines = []
